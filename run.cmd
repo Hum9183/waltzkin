@@ -1,0 +1,22 @@
+@echo off
+setlocal
+call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul
+if errorlevel 1 exit /b 1
+
+cd /d "%~dp0"
+if not exist "build" mkdir "build"
+if errorlevel 1 exit /b 1
+cd /d "build"
+if errorlevel 1 exit /b 1
+
+set "WALTZKIN_IMGUI=..\third_party\imgui"
+cl /nologo /I"%WALTZKIN_IMGUI%" /I"%WALTZKIN_IMGUI%\backends" /std:c++17 /O2 /EHsc /W4 /utf-8 ^
+    ..\src\main.cpp ..\src\brdf.cpp ..\src\environment.cpp ..\src\viewport.cpp ^
+    "%WALTZKIN_IMGUI%\imgui.cpp" "%WALTZKIN_IMGUI%\imgui_draw.cpp" ^
+    "%WALTZKIN_IMGUI%\imgui_tables.cpp" "%WALTZKIN_IMGUI%\imgui_widgets.cpp" ^
+    "%WALTZKIN_IMGUI%\backends\imgui_impl_win32.cpp" "%WALTZKIN_IMGUI%\backends\imgui_impl_dx11.cpp" ^
+    /Fe:waltzkin.exe user32.lib gdi32.lib advapi32.lib d3d11.lib dxgi.lib d3dcompiler.lib /link /SUBSYSTEM:WINDOWS
+if errorlevel 1 exit /b 1
+if /i "%~1"=="--build-only" exit /b 0
+start "" "%CD%\waltzkin.exe"
+exit /b %errorlevel%
