@@ -8,7 +8,7 @@
 
 class Environment {
 public:
-    bool load(const std::filesystem::path& path, const std::filesystem::path& cache);
+    bool load(const std::filesystem::path& path, const std::filesystem::path& cache, double radianceScale);
     waltzkin::Vec3 sample(waltzkin::Vec3 direction) const;
     bool hasImportanceDistribution() const { return rowCdf.back() > 0; }
     waltzkin::Vec3 sampleDirection(float u, float v, float& pdf) const;

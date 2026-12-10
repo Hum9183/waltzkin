@@ -25,6 +25,7 @@ HDRIの変換結果、ラスタ用の事前積分済み環境光、BRDF LUTは `
 
 - `id` は空白を含まない一意の識別子、`name` は画面に表示する名前です。ファイルの相対パスは `assets/` を基準にします。
 - `hdr` は線形sRGBの2:1緯度経度パノラマをRadiance RGBE形式で指定します。
+- `unitLuminance` はHDRIの線形値1.0に対応する輝度（cd/m²）です。省略時は1000です。読み込み時に `unitLuminance / 1000` を掛けてL1000に揃えます。
 - `lightData` は任意の指向性ライト用CSVです。TrueHDRIのLightData互換形式を使います。クリップ済みHDRIに対応するCSVを指定すると、切り出した光を別のライトとして加えます。
 - `cameraEV` は環境ごとの基準露出です。省略時は10.295で、初期表示の Stops は `10.295 - cameraEV` から求めます。起動時は先頭から読み込み可能な環境を選びます。
 - `yawDegrees` と `pitchDegrees` は、ワールド方向から HDRI 内の方向を求めるときの回転オフセットです。省略時はそれぞれ0度です。背景と環境光はこの回転で参照し、`lightData` の方向は逆変換でワールド空間に合わせます。環境を切り替えてもカメラと球の配置は維持します。
@@ -56,6 +57,9 @@ waltzkinのウィンドウを開いた状態で、リポジトリのルートか
 .\control.ps1 exposure -4.5
 .\control.ps1 knee 0.8
 .\control.ps1 softclip 1
+.\control.ps1 skybox 0
+.\control.ps1 fov 50
+.\control.ps1 resolution '900 900'
 .\control.ps1 capture
 .\control.ps1 path
 .\control.ps1 capture 32

@@ -247,7 +247,7 @@ bool Viewport::prepareEnvironment(const Environment& skybox, const std::filesyst
 }
 
 bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const float (*scene)[4], bool raster,
-                    const ViewportPixel* pixels, int imageSize, bool upload,
+                    ImageSize renderSize, const ViewportPixel* pixels, ImageSize imageSize, bool upload,
                     const std::filesystem::path* capture, bool& captured)
 {
     if (w != width || h != height || !target) {
@@ -274,7 +274,8 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         sphere.Reset();
         sphereTexture.Reset();
         D3D11_TEXTURE2D_DESC image{};
-        image.Width = image.Height = imageSize;
+        image.Width = imageSize.width;
+        image.Height = imageSize.height;
         image.MipLevels = image.ArraySize = image.SampleDesc.Count = 1;
         image.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
         image.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -285,15 +286,15 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
     }
     if (pixels && upload) {
         context->UpdateSubresource(sphereTexture.Get(), 0, nullptr, pixels,
-                                   static_cast<UINT>(imageSize * sizeof(ViewportPixel)), 0);
+                                   static_cast<UINT>(imageSize.width * sizeof(ViewportPixel)), 0);
     }
 
     const float black[4]{};
     context->ClearRenderTargetView(target.Get(), black);
     context->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
-    const int side = std::min(w, h);
-    const D3D11_VIEWPORT viewport{static_cast<float>((w-side)/2), static_cast<float>((h-side)/2),
-                                  static_cast<float>(side), static_cast<float>(side), 0, 1};
+    const auto fitted = fitImage(renderSize, {w, h});
+    const D3D11_VIEWPORT viewport{static_cast<float>((w-fitted.width)/2), static_cast<float>((h-fitted.height)/2),
+                                  static_cast<float>(fitted.width), static_cast<float>(fitted.height), 0, 1};
     context->RSSetViewports(1, &viewport);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->IASetInputLayout(nullptr);

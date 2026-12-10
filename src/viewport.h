@@ -1,6 +1,7 @@
 #pragma once
 #define NOMINMAX
 #include <windows.h>
+#include <algorithm>
 #include <cstdint>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -12,9 +13,24 @@ struct ViewportPixel {
     float red, green, blue, alpha;
 };
 
+struct ImageSize {
+    int width;
+    int height;
+    bool operator==(ImageSize other) const { return width == other.width && height == other.height; }
+    bool operator!=(ImageSize other) const { return !(*this == other); }
+};
+
+inline ImageSize fitImage(ImageSize image, ImageSize bounds)
+{
+    const double scale = (std::min)(static_cast<double>(bounds.width) / image.width,
+                                    static_cast<double>(bounds.height) / image.height);
+    return {(std::max)(1, static_cast<int>(image.width * scale)),
+            (std::max)(1, static_cast<int>(image.height * scale))};
+}
+
 class Viewport {
 public:
-    static constexpr unsigned viewConstantCount = 12;
+    static constexpr unsigned viewConstantCount = 16;
     static constexpr unsigned sceneConstantCount = 40;
     struct EnvironmentTextures {
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> sky, diffuse, specular, mips;
@@ -24,7 +40,7 @@ public:
                             EnvironmentTextures& textures) const;
     void setEnvironment(const EnvironmentTextures& textures) { environmentTextures = textures; }
     bool draw(int width, int height, const float (&view)[viewConstantCount], const float (*scene)[4], bool raster,
-              const ViewportPixel* pixels, int imageSize, bool upload,
+              ImageSize renderSize, const ViewportPixel* pixels, ImageSize imageSize, bool upload,
               const std::filesystem::path* capture, bool& captured);
 
 private:
@@ -53,5 +69,6 @@ private:
     Ptr<ID3D11SamplerState> environmentMipSampler;
     Ptr<ID3D11Texture2D> sphereTexture;
     Ptr<ID3D11ShaderResourceView> sphere;
-    int width = 0, height = 0, sphereSize = 0;
+    int width = 0, height = 0;
+    ImageSize sphereSize{};
 };

@@ -16,6 +16,8 @@ cbuffer View : register(b0) {
     float softClip;
     float knee;
     float4 environmentRotation;
+    float showSkybox;
+    float2 rayScale;
 };
 struct Vertex {
     float4 position : SV_POSITION;
@@ -53,7 +55,7 @@ float3 sampleSky(float3 dir) {
     return sky.SampleLevel(skySampler, skyUV(toEnvironment(dir)), 0).rgb;
 }
 float3 viewRay(float2 uv) {
-    float2 p = uv * float2(2,-2) + float2(-1,1);
+    float2 p = (uv * float2(2,-2) + float2(-1,1)) * rayScale;
     float sy = rotation.x, cy = rotation.y, sp = rotation.z, cp = rotation.w;
     float z = cp-sp*p.y;
     return normalize(float3(cy*p.x+sy*z, cp*p.y+sp, -sy*p.x+cy*z));
@@ -64,11 +66,12 @@ float4 ps(Vertex input) : SV_TARGET {
         sphere.GetDimensions(w, h);
         int2 xy = min(int2(input.uv * float2(w,h)), int2(w-1,h-1));
         float4 overlay = sphere.Load(int3(xy, 0));
-        if (overlay.a >= 1.0) return display(overlay.rgb);
+        if (showSkybox == 0 || overlay.a >= 1.0) return display(overlay.rgb);
         // The foreground radiance is already weighted by camera-ray coverage.
         if (overlay.a > 0.0)
             return display(overlay.rgb + (1.0 - overlay.a) * sampleSky(viewRay(input.uv)));
     }
+    if (showSkybox == 0) return float4(0, 0, 0, 1);
     return display(sampleSky(viewRay(input.uv)));
 }
 
@@ -136,7 +139,7 @@ MeshVertex sphereVS(float3 normal : POSITION, uint id : SV_InstanceID) {
     float3 p = float3(dot(delta,float3(cy,0,-sy)),
                       dot(delta,float3(-sy*sp,cp,-cy*sp)),
                       dot(delta,float3(sy*cp,sp,cy*cp)));
-    output.position = float4(p.xy, p.z * (100.0/99.99) - (1.0/99.99), p.z);
+    output.position = float4(p.xy / rayScale, p.z * (100.0/99.99) - (1.0/99.99), p.z);
     return output;
 }
 

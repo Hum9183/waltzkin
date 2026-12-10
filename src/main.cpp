@@ -19,6 +19,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 #include <atomic>
 #include <condition_variable>
 #include <chrono>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <string>
@@ -29,6 +30,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <locale>
 #include <fstream>
 #include <cfloat>
 #include <iterator>
@@ -93,7 +95,9 @@ void saveImGuiLayout()
     const char* layout = ImGui::SaveIniSettingsToMemory(&size);
     output.write(layout, static_cast<std::streamsize>(size));
 }
-constexpr float referenceCameraEV = 10.295f;
+constexpr float pi = 3.14159265358979323846f;
+constexpr double sceneUnitLuminance = 1000.0;
+const float referenceCameraEV = static_cast<float>(std::log2(sceneUnitLuminance * pi / 2.5));
 
 struct EnvironmentPreset {
     std::string name;
@@ -101,13 +105,13 @@ struct EnvironmentPreset {
     std::filesystem::path hdr;
     std::filesystem::path lightData;
     float cameraEV;
+    double unitLuminance = sceneUnitLuminance;
     float yawDegrees = 0.0f, pitchDegrees = 0.0f;
 
     float initialStops() const { return referenceCameraEV - cameraEV; }
 };
 std::vector<EnvironmentPreset> environmentPresets;
 std::size_t activeEnvironment = 0;
-constexpr float pi = 3.14159265358979323846f;
 constexpr float minExposureStops = -10.0f;
 constexpr float maxExposureStops = 12.0f;
 
@@ -160,6 +164,8 @@ bool directF0 = true;
 bool directF90 = true;
 bool interObjectBounces = false;
 bool shadowsEnabled = true;
+bool skyboxVisible = true;
+std::atomic<unsigned> shadowRevision{0};
 bool exposureEnabled = true;
 float exposureEV = 0.0f;
 float knee = 0.8f;
@@ -229,7 +235,13 @@ IndirectSample indirectSobolSample(unsigned index, std::uint32_t pixelSeed, unsi
     return {environment, (x >> 8) * unit, (y >> 8) * unit};
 }
 
-float yaw = pi, pitch = 0, distanceToSphere = 5.5f;
+constexpr float defaultVerticalFov = 50.0f;
+constexpr ImageSize defaultRenderSize{900, 900};
+constexpr int minRenderDimension = 16;
+constexpr int maxRenderDimension = 1920;
+float verticalFov = defaultVerticalFov;
+ImageSize renderSize = defaultRenderSize;
+float yaw = pi, pitch = 0, distanceToSphere = 9.0f;
 enum class Drag { none, orbit, pan, dolly };
 Drag drag = Drag::none;
 bool preview = false;
@@ -243,6 +255,7 @@ struct Camera {
     float sy, cy, sp, cp;
     float distance, offsetX, offsetY;
     waltzkin::Vec3 pivot;
+    float scaleX, scaleY;
     waltzkin::Vec3 rotate(float x, float y, float z) const
     {
         return {cy*x + sy*(cp*z-sp*y), cp*y+sp*z, -sy*x + cy*(cp*z-sp*y)};
@@ -256,12 +269,34 @@ struct Camera {
 
 Camera currentCamera()
 {
+    const float scaleY = std::tan(verticalFov * pi / 360.0f);
+    const float scaleX = scaleY * renderSize.width / renderSize.height;
     return {std::sin(yaw), std::cos(yaw), std::sin(pitch), std::cos(pitch),
-            distanceToSphere, panX, panY, orbitPivot};
+            distanceToSphere, panX, panY, orbitPivot, scaleX, scaleY};
+}
+
+void setCameraPose(waltzkin::Vec3 position, float pitchDegrees, float yawDegrees)
+{
+    yaw = std::remainder(pi - yawDegrees * pi / 180.0f, 2.0f * pi);
+    pitch = pitchDegrees * pi / 180.0f;
+    const auto camera = currentCamera();
+    // Present the same world-space convention as the Maya rig.
+    const waltzkin::Vec3 offset{-position.x-orbitPivot.x, position.y-orbitPivot.y, position.z-orbitPivot.z};
+    panX = dot(offset, camera.rotate(1, 0, 0));
+    panY = dot(offset, camera.rotate(0, 1, 0));
+    distanceToSphere = -dot(offset, camera.rotate(0, 0, 1));
 }
 void redrawView(HWND window)
 {
     ++viewRevision;
+    InvalidateRect(window, nullptr, FALSE);
+}
+
+void setShadows(HWND window, bool enabled)
+{
+    if (shadowsEnabled == enabled) return;
+    shadowsEnabled = enabled;
+    ++shadowRevision;
     InvalidateRect(window, nullptr, FALSE);
 }
 
@@ -357,6 +392,20 @@ void pollAutomation(HWND window)
             directF0 = value <= 2;
             directF90 = value == 0 || value == 1 || value == 3;
         } else valid = false;
+    } else if (action == "fov") {
+        float degrees;
+        if ((args >> degrees) && degrees >= 1.0f && degrees <= 170.0f) {
+            verticalFov = degrees;
+            redrawView(window);
+        } else valid = false;
+    } else if (action == "resolution") {
+        ImageSize size{};
+        if ((args >> size.width >> size.height) &&
+            size.width >= minRenderDimension && size.width <= maxRenderDimension &&
+            size.height >= minRenderDimension && size.height <= maxRenderDimension) {
+            renderSize = size;
+            redrawView(window);
+        } else valid = false;
     } else if (action == "orbit") {
         float degrees;
         if ((args >> degrees) && std::isfinite(degrees)) {
@@ -387,14 +436,14 @@ void pollAutomation(HWND window)
         int value;
         if ((args >> value) && (value == 0 || value == 1)) softClip = value != 0;
         else valid = false;
+    } else if (action == "skybox") {
+        int value;
+        if ((args >> value) && (value == 0 || value == 1)) skyboxVisible = value != 0;
+        else valid = false;
     } else if (action == "shadows") {
         int value;
         if ((args >> value) && (value == 0 || value == 1)) {
-            const bool enabled = value != 0;
-            if (shadowsEnabled != enabled) {
-                shadowsEnabled = enabled;
-                redrawView(window);
-            }
+            setShadows(window, value != 0);
         } else valid = false;
     } else if (action == "bounces") {
         int value;
@@ -488,12 +537,12 @@ const Sphere* intersectScene(waltzkin::Vec3 origin, waltzkin::Vec3 ray,
     return closest;
 }
 
-const Sphere* primaryHit(int x, int y, int imageSize, const Camera& camera,
+const Sphere* primaryHit(int x, int y, ImageSize imageSize, const Camera& camera,
                          waltzkin::Vec3& normal, waltzkin::Vec3& wo, waltzkin::Vec3& position,
                          float subpixelX = 0.5f, float subpixelY = 0.5f)
 {
-    const float dx = 2.0f * (x + subpixelX) / imageSize - 1.0f;
-    const float dy = 1.0f - 2.0f * (y + subpixelY) / imageSize;
+    const float dx = (2.0f * (x + subpixelX) / imageSize.width - 1.0f) * camera.scaleX;
+    const float dy = (1.0f - 2.0f * (y + subpixelY) / imageSize.height) * camera.scaleY;
     const float invLength = 1.0f / std::sqrt(dx * dx + dy * dy + 1.0f);
     const auto ray = camera.rotate(dx * invLength, dy * invLength, invLength);
     wo = {-ray.x, -ray.y, -ray.z};
@@ -506,14 +555,15 @@ void selectSphere(HWND window, int x, int y)
 {
     RECT client{};
     GetClientRect(window, &client);
-    const int side = std::min(client.right, client.bottom);
-    x -= (client.right - side) / 2;
-    y -= (client.bottom - side) / 2;
+    if (client.right <= 0 || client.bottom <= 0) return;
+    const auto fitted = fitImage(renderSize, {static_cast<int>(client.right), static_cast<int>(client.bottom)});
+    x -= (client.right - fitted.width) / 2;
+    y -= (client.bottom - fitted.height) / 2;
     const auto camera = currentCamera();
     waltzkin::Vec3 normal{}, wo{}, hit{};
     const Sphere* sphere = nullptr;
-    if (x >= 0 && y >= 0 && x < side && y < side) {
-        sphere = primaryHit(x, y, side, camera, normal, wo, hit);
+    if (x >= 0 && y >= 0 && x < fitted.width && y < fitted.height) {
+        sphere = primaryHit(x, y, fitted, camera, normal, wo, hit);
     }
     const auto eye = camera.eye();
     selectedSphere = sphere ? static_cast<int>(sphere - spheres.data()) : -1;
@@ -627,10 +677,11 @@ bool loadEnvironmentPresets()
             preset.hdr = std::wstring_view(object.GetNamedString(L"hdr"));
             preset.lightData = std::wstring_view(object.GetNamedString(L"lightData", L""));
             preset.cameraEV = static_cast<float>(object.GetNamedNumber(L"cameraEV", referenceCameraEV));
+            preset.unitLuminance = object.GetNamedNumber(L"unitLuminance", sceneUnitLuminance);
             preset.yawDegrees = static_cast<float>(object.GetNamedNumber(L"yawDegrees", 0.0));
             preset.pitchDegrees = static_cast<float>(object.GetNamedNumber(L"pitchDegrees", 0.0));
             if (preset.id.empty() || preset.id.find_first_of(" \t\r\n") != std::string::npos || preset.name.empty() ||
-                !std::isfinite(preset.cameraEV) ||
+                !std::isfinite(preset.cameraEV) || !std::isfinite(preset.unitLuminance) || preset.unitLuminance <= 0.0 ||
                 !std::isfinite(preset.yawDegrees) || !std::isfinite(preset.pitchDegrees) ||
                 preset.initialStops() < minExposureStops || preset.initialStops() > maxExposureStops ||
                 preset.hdr.extension() != L".hdr" || (!preset.lightData.empty() && preset.lightData.extension() != L".csv") ||
@@ -673,13 +724,22 @@ std::optional<EnvironmentLighting> prepareEnvironment(std::size_t index)
     auto decoded = key;
     auto filtered = key;
     if (!key.empty()) {
+        if (preset.unitLuminance != sceneUnitLuminance) {
+            std::wostringstream unit;
+            unit.imbue(std::locale::classic());
+            unit.precision(std::numeric_limits<double>::max_digits10);
+            unit << preset.unitLuminance;
+            decoded += L"-unit-" + unit.str();
+            filtered = decoded;
+        }
         decoded += L".rgb";
         // Advance this version when environment filtering changes.
         filtered += L".ibl-v2";
     }
     EnvironmentLighting lighting;
     if ((!preset.lightData.empty() && !lighting.direct.load(assetsDirectory / preset.lightData)) ||
-        !lighting.sky.load(hdr, decoded) || !viewport.prepareEnvironment(lighting.sky, filtered, lighting.textures)) {
+        !lighting.sky.load(hdr, decoded, preset.unitLuminance / sceneUnitLuminance) ||
+        !viewport.prepareEnvironment(lighting.sky, filtered, lighting.textures)) {
         return std::nullopt;
     }
     const float environmentYaw = std::remainder(preset.yawDegrees, 360.0f) * (pi / 180.0f);
@@ -888,7 +948,7 @@ Lighting traceSurface(const EnvironmentLighting& lighting, waltzkin::Vec3 positi
         (!castShadows || !intersectScene(origin, directDirection, blockerNormal, blockerPosition))) {
 
         // L1000 HDRI stores 1000 cd/m^2 as 1. Apply the same scale to lux.
-        const float weight = directCosine / (1000.0f * axialCosine);
+        const float weight = directCosine / (static_cast<float>(sceneUnitLuminance) * axialCosine);
         const float nv = std::clamp(dot(normal, wo), 0.0f, 1.0f);
         if (cacheDirect && (active & 2u) && nv > 0) {
             const auto l = directDirection;
@@ -1037,14 +1097,20 @@ struct RenderJob {
     bool allowBounces = false;
     bool castShadows = true;
     Camera camera{};
-    int size = 0;
+    ImageSize size{};
     int samples = 0;
     int cameraSamples = 1;
     unsigned revision = 0;
+    unsigned shadowGeneration = 0;
+
+    bool current() const
+    {
+        return revision == viewRevision && shadowGeneration == shadowRevision;
+    }
 };
 
 struct Frame {
-    int size = 0;
+    ImageSize size{};
     unsigned revision = 0;
     int samples = 0;
     int targetSamples = 0;
@@ -1057,21 +1123,26 @@ std::condition_variable renderRequested;
 RenderJob nextJob;
 bool pendingJob = false;
 bool stopping = false;
-Frame completedFrame;
+std::array<std::shared_ptr<const Frame>, 2> shadowFrames;
 
 void renderWorker(HWND window)
 {
     for (;;) {
         RenderJob job;
+        std::shared_ptr<const Frame> previous;
         {
             std::unique_lock<std::mutex> lock(renderMutex);
             renderRequested.wait(lock, [] { return pendingJob || stopping; });
             if (stopping) return;
             job = nextJob;
             pendingJob = false;
+            const auto& cached = shadowFrames[job.castShadows];
+            if (cached && cached->revision == job.revision) previous = cached;
         }
+        const int start = previous ? previous->samples : 0;
+        if (!job.current() || start >= job.samples) continue;
 
-        const auto pixelCount = static_cast<std::size_t>(job.size) * job.size;
+        const auto pixelCount = static_cast<std::size_t>(job.size.width) * job.size.height;
         struct SurfacePixel {
             std::size_t index;
             std::uint64_t hits = 0;
@@ -1086,9 +1157,9 @@ void renderWorker(HWND window)
         };
         std::vector<SurfacePixel> surfaces;
         const std::vector<Lighting> transparent(pixelCount);
-        for (int y = 0; y < job.size && viewRevision == job.revision; ++y) {
-            for (int x = 0; x < job.size; ++x) {
-                const auto index = static_cast<std::size_t>(y) * job.size + x;
+        for (int y = 0; y < job.size.height && job.current(); ++y) {
+            for (int x = 0; x < job.size.width; ++x) {
+                const auto index = static_cast<std::size_t>(y) * job.size.width + x;
                 SurfacePixel pixel{index};
                 for (int sample = 0; sample < cameraSampleCount; ++sample) {
                     waltzkin::Vec3 normal{}, wo{}, position{};
@@ -1097,25 +1168,29 @@ void renderWorker(HWND window)
                         pixel.sum.coverage += 1.0f / cameraSampleCount;
                     }
                 }
-                if (pixel.sum.coverage > 0.0f) surfaces.push_back(std::move(pixel));
+                if (pixel.hits != 0) {
+                    if (previous) pixel.sum = previous->pixels[index];
+                    surfaces.push_back(std::move(pixel));
+                }
             }
         }
+        previous.reset();
 
         // Each full pass divides the existing spp budget across the camera rays.
-        for (int done = 0; done < job.samples && viewRevision == job.revision;) {
+        for (int done = start; done < job.samples && job.current();) {
             const int batch = std::min(job.samples - done, std::max(16, cameraSampleCount));
             const int total = done + batch;
             unsigned active = 0;
             for (unsigned i = 0; i < job.limits.size(); ++i) {
                 if (done < job.limits[i]) active |= 1u << i;
             }
-            Frame frame{job.size, job.revision, total, job.samples, transparent};
-            for (unsigned i = 0; i < job.limits.size(); ++i) frame.counts[i] = std::min(total, job.limits[i]);
+            auto frame = std::make_shared<Frame>(Frame{job.size, job.revision, total, job.samples, transparent});
+            for (unsigned i = 0; i < job.limits.size(); ++i) frame->counts[i] = std::min(total, job.limits[i]);
 
             for (auto& pixel : surfaces) {
-                if (viewRevision != job.revision) break;
-                const int x = static_cast<int>(pixel.index % job.size);
-                const int y = static_cast<int>(pixel.index / job.size);
+                if (!job.current()) break;
+                const int x = static_cast<int>(pixel.index % job.size.width);
+                const int y = static_cast<int>(pixel.index / job.size.width);
                 const auto seed = static_cast<std::uint32_t>(pixel.index);
                 for (int sample = 0; sample < cameraSampleCount; ++sample) {
                     if ((pixel.hits & (std::uint64_t{1} << sample)) == 0) continue;
@@ -1126,12 +1201,12 @@ void renderWorker(HWND window)
                         sphere->material, done / cameraSampleCount, batch / cameraSampleCount,
                         seed, rng, job.allowBounces, job.castShadows, active, sample, cameraSampleCount));
                 }
-                frame.pixels[pixel.index] = pixel.sum;
+                frame->pixels[pixel.index] = pixel.sum;
             }
 
             std::lock_guard<std::mutex> lock(renderMutex);
-            if (viewRevision != job.revision || stopping) break;
-            completedFrame = std::move(frame);
+            if (!job.current() || stopping) break;
+            shadowFrames[job.castShadows] = std::move(frame);
             PostMessageW(window, frameReady, 0, 0);
             done = total;
         }
@@ -1189,8 +1264,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             } else if (drag == Drag::pan) {
                 RECT client{};
                 GetClientRect(window, &client);
-                const float scale = 2.0f * distanceToSphere /
-                    std::max(1L, std::min(client.right, client.bottom));
+                const auto fitted = fitImage(renderSize, {static_cast<int>(client.right), static_cast<int>(client.bottom)});
+                const float scale = 2.0f * currentCamera().scaleY * distanceToSphere / fitted.height;
                 panX -= dx * scale;
                 panY += dy * scale;
             } else {
@@ -1232,7 +1307,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         InvalidateRect(window, nullptr, FALSE);
         return 0;
     case WM_SIZE:
-        redrawView(window);
+        InvalidateRect(window, nullptr, FALSE);
         return 0;
     case WM_ERASEBKGND:
         return 1;
@@ -1243,16 +1318,17 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         // A 32-bit Windows bitmap stores each pixel as blue, green, red, unused.
         RECT client{};
         GetClientRect(window, &client);
-        const int side = client.right < client.bottom ? client.right : client.bottom;
-        if (side <= 0) {
+        if (client.right <= 0 || client.bottom <= 0) {
             EndPaint(window, &paint);
             return 0;
         }
-        static Frame displayed;
-        static int requestedSize = 0;
+        static std::shared_ptr<const Frame> displayed;
+        static ImageSize requestedSize{};
         static unsigned requestedRevision = 0;
-        const int resolution = preview ? std::min(side, 128) : side;
+        static unsigned requestedShadowRevision = 0;
+        const auto resolution = preview ? fitImage(renderSize, {128, 128}) : renderSize;
         const unsigned revision = viewRevision.load();
+        const unsigned shadow = shadowRevision.load();
         const auto& lighting = *environments[activeEnvironment];
         const auto& preset = environmentPresets[activeEnvironment];
         const Camera camera = currentCamera();
@@ -1260,43 +1336,51 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         bool upload = false;
         if (!raster) {
             std::lock_guard<std::mutex> lock(renderMutex);
-            if (completedFrame.size != 0) {
-                Frame ready = std::exchange(completedFrame, {});
-                if (ready.revision == revision) {
-                    displayed = std::move(ready);
-                    upload = true;
-                }
+            for (auto& cached : shadowFrames) {
+                if (cached && cached->revision != revision) cached.reset();
             }
-            if (requestedSize != resolution || requestedRevision != revision) {
-                nextJob = {&lighting, preview ? SampleLimits{2,2,2,2} : sampleLimits, interObjectBounces, shadowsEnabled,
-                           camera, resolution, preview ? 2 : targetSamples, preview ? 1 : cameraAaSamples, revision};
-                pendingJob = true;
+            const auto& cached = shadowFrames[shadowsEnabled];
+            if (displayed != cached) {
+                displayed = cached;
+                upload = true;
+            }
+            if (requestedSize != resolution || requestedRevision != revision || requestedShadowRevision != shadow) {
                 requestedSize = resolution;
                 requestedRevision = revision;
-                renderRequested.notify_one();
+                requestedShadowRevision = shadow;
+                const int samples = preview ? 2 : targetSamples;
+                if (!cached || cached->samples < samples) {
+                    nextJob = {&lighting, preview ? SampleLimits{2,2,2,2} : sampleLimits, interObjectBounces,
+                               shadowsEnabled, camera, resolution, samples, preview ? 1 : cameraAaSamples,
+                               revision, shadow};
+                    pendingJob = true;
+                    renderRequested.notify_one();
+                }
             }
         }
 
         if (raster) {
             SetWindowTextW(window, L"waltzkin | Raster");
-        } else if (displayed.size != 0 && displayed.revision == revision) {
-            const auto title = L"waltzkin | " + std::to_wstring(displayed.samples) +
-                L" / " + std::to_wstring(displayed.targetSamples) + (softClip ? L" spp | Soft Clip" : L" spp | Hard Clip");
+        } else if (displayed) {
+            const auto title = L"waltzkin | " + std::to_wstring(displayed->samples) +
+                L" / " + std::to_wstring(displayed->targetSamples) + (softClip ? L" spp | Soft Clip" : L" spp | Hard Clip");
             SetWindowTextW(window, title.c_str());
         }
         // Trace a small frame immediately for this camera. The worker replaces it
         // with a sharper frame for the same revision as soon as one is available.
         static Frame immediate;
-        const Frame* frame = &displayed;
-        if (!raster && (displayed.size == 0 || displayed.revision != revision)) {
-            if (immediate.size == 0 || immediate.revision != revision) {
-                const int size = std::min(side, 64);
+        static unsigned immediateShadowRevision = 0;
+        const Frame* frame = displayed ? displayed.get() : &immediate;
+        if (!raster && !displayed) {
+            if (immediate.pixels.empty() || immediate.revision != revision || immediateShadowRevision != shadow) {
+                const auto size = fitImage(renderSize, {64, 64});
                 constexpr int samples = 2;
                 immediate = {size, revision, samples, samples,
-                             std::vector<Lighting>(static_cast<std::size_t>(size) * size)};
-                for (int y = 0; y < size; ++y) {
-                    for (int x = 0; x < size; ++x) {
-                        auto index = static_cast<std::uint32_t>(y * size + x);
+                             std::vector<Lighting>(static_cast<std::size_t>(size.width) * size.height)};
+                immediateShadowRevision = shadow;
+                for (int y = 0; y < size.height; ++y) {
+                    for (int x = 0; x < size.width; ++x) {
+                        auto index = static_cast<std::uint32_t>(y * size.width + x);
                         waltzkin::Vec3 normal{}, wo{}, position{};
                         if (const Sphere* sphere = primaryHit(x, y, size, camera, normal, wo, position)) {
                             auto rng = index;
@@ -1314,17 +1398,55 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
         bool layoutAppeared = false;
+        ImGui::SetNextWindowPos(ImVec2(12, 232), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Camera", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            layoutAppeared = ImGui::IsWindowAppearing();
+            const auto eye = camera.eye();
+            float position[]{-eye.x, eye.y, eye.z};
+            float angles[]{pitch * 180.0f / pi, std::remainder(pi - yaw, 2.0f * pi) * 180.0f / pi};
+            bool poseChanged = ImGui::InputFloat3("Position (X, Y, Z)", position, "%.3f");
+            poseChanged |= ImGui::InputFloat2("Rotation (Pitch, Yaw)", angles, "%.2f");
+            if (poseChanged && std::isfinite(position[0]) && std::isfinite(position[1]) &&
+                std::isfinite(position[2]) && std::isfinite(angles[0]) && std::isfinite(angles[1])) {
+                setCameraPose({position[0], position[1], position[2]}, std::remainder(angles[0], 360.0f),
+                              std::remainder(angles[1], 360.0f));
+                redrawView(window);
+            }
+            float fov = verticalFov;
+            if (ImGui::InputFloat("Vertical FOV (deg)", &fov, 0, 0, "%.2f") && std::isfinite(fov)) {
+                verticalFov = std::clamp(fov, 1.0f, 170.0f);
+                redrawView(window);
+            }
+            int dimensions[]{renderSize.width, renderSize.height};
+            if (ImGui::InputInt2("Resolution (W, H)", dimensions)) {
+                renderSize = {std::clamp(dimensions[0], minRenderDimension, maxRenderDimension),
+                              std::clamp(dimensions[1], minRenderDimension, maxRenderDimension)};
+                redrawView(window);
+            }
+            if (ImGui::Button("Reset")) {
+                orbitPivot = {};
+                selectedSphere = -1;
+                setCameraPose({0, 0, 9}, 0, 0);
+                verticalFov = defaultVerticalFov;
+                renderSize = defaultRenderSize;
+                redrawView(window);
+            }
+        }
+        ImGui::End();
         ImVec2 rendererPosition{}, rendererSize{};
         ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowSizeConstraints(ImVec2(300, 0), ImVec2(FLT_MAX, FLT_MAX));
         if (ImGui::Begin("Renderer", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            layoutAppeared = ImGui::IsWindowAppearing();
+            layoutAppeared = ImGui::IsWindowAppearing() || layoutAppeared;
             bool rasterPreview = raster;
             if (ImGui::Checkbox("Raster preview", &rasterPreview)) {
                 renderMode = rasterPreview ? RenderMode::Rasterization : RenderMode::PathTracing;
                 InvalidateRect(window, nullptr, FALSE);
             }
-            if (ImGui::Checkbox("Shadows", &shadowsEnabled)) redrawView(window);
+            bool shadows = shadowsEnabled;
+            if (ImGui::Checkbox("Shadows", &shadows)) setShadows(window, shadows);
+            ImGui::SameLine();
+            ImGui::Checkbox("Skybox", &skyboxVisible);
             ImGui::BeginDisabled(environmentPending());
             if (ImGui::BeginCombo("Environment", environmentPending() ? "Loading..." : preset.name.c_str())) {
                 for (std::size_t i = 0; i < environmentPresets.size(); ++i) {
@@ -1385,7 +1507,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             if (checkboxHeader("Exposure", exposureEnabled)) {
                 ImGui::Indent(checkboxRowIndent);
                 ImGui::BeginDisabled(!exposureEnabled);
-                constexpr float exposureOffset = referenceCameraEV;
+                const float exposureOffset = referenceCameraEV;
                 float cameraEV = exposureOffset - exposureEV;
                 if (ImGui::SliderFloat("Camera EV", &cameraEV, exposureOffset - maxExposureStops,
                                        exposureOffset - minExposureStops, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
@@ -1484,13 +1606,13 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                             targetSamples = *std::max_element(sampleLimits.begin(), sampleLimits.end());
                             redrawView(window);
                         }
-                        if (!preview && frame == &displayed)
+                        if (!preview && frame == displayed.get())
                             ImGui::TextDisabled("%d / %d", frame->counts[i], sampleLimits[i]);
                     }
                     ImGui::TreePop();
                 }
                 ImGui::Separator();
-                const bool fullFrame = !preview && frame == &displayed;
+                const bool fullFrame = !preview && frame == displayed.get();
                 const int target = preview || fullFrame ? frame->targetSamples : targetSamples;
                 const int done = preview || fullFrame ? frame->samples : 0;
                 const bool complete = fullFrame && done >= target;
@@ -1614,7 +1736,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         const float view[Viewport::viewConstantCount]{
             camera.sy, camera.cy, camera.sp, camera.cp, exposureEnabled ? std::exp2(exposureEV) : 1.0f,
             raster ? 0.0f : 1.0f, softClip ? 1.0f : 0.0f, knee,
-            rotation.sy, rotation.cy, rotation.sp, rotation.cp};
+            rotation.sy, rotation.cy, rotation.sp, rotation.cp, skyboxVisible ? 1.0f : 0.0f,
+            camera.scaleX, camera.scaleY};
         float scene[Viewport::sceneConstantCount][4]{};
         if (raster || selectedSphere >= 0) {
             const auto& directLight = lighting.direct;
@@ -1627,9 +1750,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             scene[1][1] = directLight.direction.y;
             scene[1][2] = directLight.direction.z;
             scene[1][3] = static_cast<float>(directSpecularDebugMask());
-            scene[2][0] = directLight.illuminanceLux.x / 1000.0f;
-            scene[2][1] = directLight.illuminanceLux.y / 1000.0f;
-            scene[2][2] = directLight.illuminanceLux.z / 1000.0f;
+            scene[2][0] = directLight.illuminanceLux.x / static_cast<float>(sceneUnitLuminance);
+            scene[2][1] = directLight.illuminanceLux.y / static_cast<float>(sceneUnitLuminance);
+            scene[2][2] = directLight.illuminanceLux.z / static_cast<float>(sceneUnitLuminance);
             const unsigned componentMask = directLight.enabled() ? visibleComponents : visibleComponents & 12u;
             scene[2][3] = static_cast<float>(componentMask | (shadowsEnabled ? 16u : 0u));
             scene[Viewport::sceneConstantCount - 1][0] = static_cast<float>(specularIblMode);
@@ -1671,7 +1794,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (pixel.coverage > 0.0f) {
                     for (unsigned term = 0; term < 4; ++term) {
                         if ((visibleComponents & (1u << term)) == 0) continue;
-                        const int count = frame == &displayed ? frame->counts[term] : frame->samples;
+                        const int count = frame == displayed.get() ? frame->counts[term] : frame->samples;
                         const auto sum = pixel.sum(1u << term, debug);
                         color.x += sum.x / count;
                         color.y += sum.y / count;
@@ -1686,24 +1809,26 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         const bool presented = viewport.draw(client.right, client.bottom, view,
             raster || selectedSphere >= 0 ? scene : nullptr, raster,
-            raster ? nullptr : composed.data(), frame->size, upload,
+            renderSize, raster ? nullptr : composed.data(), frame->size, upload,
             automationReady && automationCapture ? &capture : nullptr, captured);
         if (automationReady) {
             std::ofstream reply(directory / L"control.reply");
             reply << (presented && (!automationCapture || captured) ? "ok" : "error")
                   << " mode=" << (raster ? "raster" : "path")
                   << " environment=" << preset.id
+                  << " resolution=" << renderSize.width << 'x' << renderSize.height << " fov=" << verticalFov
+                  << " camera=" << -camera.eye().x << ',' << camera.eye().y << ',' << camera.eye().z
                   << " spp=" << (raster ? 0 : frame->samples)
                   << " mask=" << std::hex << visibleComponents << std::dec
                   << " exposure=" << exposureEV << " exposureenabled=" << exposureEnabled << " knee=" << knee
                   << " softclip=" << softClip << " selected=" << selectedSphere << " bounces=" << interObjectBounces
-                  << " shadows=" << shadowsEnabled
+                  << " shadows=" << shadowsEnabled << " skybox=" << skyboxVisible
                   << " filteredspecular=" << (filteredSpecularSampleCount() != 0)
                   << " specularibl=" << static_cast<int>(specularIblMode)
                   << " filteredsamples=" << filteredSpecularSampleCount() << " specularmipbias=" << specularMipBias
                   << " specularlobes=" << specularLobeCount << " cameraaa=" << cameraAaSamples;
             if (captured) reply << " capture=viewport.bmp";
-            if (!raster && frame == &displayed) {
+            if (!raster && frame == displayed.get()) {
                 reply << " counts=" << frame->counts[0] << ',' << frame->counts[1]
                       << ',' << frame->counts[2] << ',' << frame->counts[3];
             }

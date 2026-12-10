@@ -22,7 +22,7 @@ int sampleInterval(const double* cdf, int count, float sample, double& fraction)
 }
 }
 
-bool Environment::load(const std::filesystem::path& path, const std::filesystem::path& cache)
+bool Environment::load(const std::filesystem::path& path, const std::filesystem::path& cache, double radianceScale)
 {
     std::ifstream file(path, std::ios::binary);
     if (!file) return false;
@@ -91,6 +91,14 @@ bool Environment::load(const std::filesystem::path& path, const std::filesystem:
                     pixel.z += scanline[2 * columns + x] * scale;
                 }
             }
+        }
+    }
+    if (radianceScale != 1.0) {
+        for (auto& pixel : image) {
+            pixel = {static_cast<float>(pixel.x * radianceScale),
+                     static_cast<float>(pixel.y * radianceScale),
+                     static_cast<float>(pixel.z * radianceScale)};
+            if (!std::isfinite(pixel.x) || !std::isfinite(pixel.y) || !std::isfinite(pixel.z)) return false;
         }
     }
     renderCache::write(cache, [&](auto& cached) { return renderCache::writeValues(cached, image); });
