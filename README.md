@@ -19,8 +19,8 @@ VS Codeでは **Ctrl+Shift+B**、PowerShellでは `.\run.cmd` でビルドして
 
 - **Alt＋左ドラッグ**で回転、**Alt＋中ドラッグ**で平行移動、**Alt＋右ドラッグ**でドリー。
 - 視点を動かすと古い集積を中断し、新しい視点の低解像度パストレを表示します。操作を止めると表示領域の解像度で最大256 sppまで集積します。Skyboxは操作中も表示領域の解像度です。
-- **LookDev** パネルから露出、Soft Clip、Kneeを変更できます。表示の変更では集積をリセットしません。初期値は−3.735 EV、Knee 0.80です。
-- **Raster preview** を切り替えると、D3D11のラスタ版とCPUパストレ版を比較できます。ラスタ版は球同士の映り込みや間接反射を計算しません。
+- **Post Process** パネルのExposure欄ではCamera EV、Stops、Multiplier（線形倍率）を変更できます。3つの値は連動します。Soft ClipとKneeも調整できます。表示の変更では集積をリセットしません。初期値はCamera EV 14.03、Stops −3.735、Knee 0.80です。
+- **Renderer** パネルで **Rasterization** と **Path Tracing** を選び、D3D11のラスタ版とCPUパストレ版を比較できます。ラスタ版は球同士の映り込みや間接反射を計算しません。
 
 ## 開発用の操作窓口
 

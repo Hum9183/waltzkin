@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory=$true, Position=0)]
-    [ValidateSet('status','raster','path','mask','exposure','knee','softclip','bounces','select','capture','fresnel','orbit','distribution','visibility','geometry','denominator')]
+    [ValidateSet('status','raster','path','mask','exposure','exposureenabled','knee','softclip','bounces','select','capture','fresnel','orbit','distribution','visibility','geometry','denominator','samples')]
     [string]$Action,
     [Parameter(Position=1)][string]$Value,
     [int]$TimeoutSeconds = 90
