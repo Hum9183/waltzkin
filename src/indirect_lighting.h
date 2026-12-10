@@ -1,11 +1,13 @@
 #pragma once
 #include "environment.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <vector>
 
 namespace indirect {
 constexpr int width = 256, height = 128, levels = 9, lutSize = 64;
+constexpr int specularLobeCounts[]{1, 2, 4, 8};
 constexpr float pi = 3.14159265358979323846f;
 using waltzkin::Vec3;
 
@@ -22,9 +24,11 @@ inline float radicalInverse(unsigned bits)
 struct Sample { Vec3 direction; float weight; float solidAngle; };
 
 class SourceMips {
-    static constexpr int baseWidth = 1024;
     std::vector<std::vector<Vec3>> images;
 public:
+    static constexpr int baseWidth = 1024;
+    const std::vector<std::vector<Vec3>>& mipLevels() const { return images; }
+
     explicit SourceMips(const Environment& env)
     {
         int w = baseWidth;
@@ -174,5 +178,141 @@ inline std::vector<float> integrateBrdf()
         }
     }
     return lut;
+}
+
+// Fit a small set of round lobes to the cosine-weighted GGX response for each view angle.
+// Inspired by Kautz and McCool (GI 2000); use the existing GGX-filtered maps as the lobe basis.
+template<int lobeCount>
+inline std::array<std::vector<float>, lobeCount * 2> fitSpecularLobes()
+{
+    constexpr unsigned sampleCount = 512;
+    const auto dot = [](Vec3 a, Vec3 b) { return a.x*b.x + a.y*b.y + a.z*b.z; };
+    const auto normalize = [&dot](Vec3 v) {
+        const float length = std::sqrt(dot(v, v));
+        return length > 0 ? Vec3{v.x/length, v.y/length, v.z/length} : Vec3{0, 0, 1};
+    };
+    struct WeightedDirection { Vec3 direction; float base, grazing; };
+    struct Cluster { Vec3 sum{}; float base = 0, grazing = 0; };
+    std::array<std::vector<float>, lobeCount * 2> layers;
+    for (auto& layer : layers) layer.resize(lutSize * lutSize * 4);
+
+    // Match the mean cosine of each fitted lobe to that of the radial GGX filter.
+    std::array<float, levels> filterSpread{};
+    for (int level = 1; level < levels; ++level) {
+        const float r = static_cast<float>(level) / (levels - 1);
+        const float a2 = r*r*r*r;
+        float weightedSpread = 0, total = 0;
+        for (unsigned i = 0; i < sampleCount; ++i) {
+            const float u = (i + 0.5f) / sampleCount;
+            const float nl = 2 * (1-u) / (1+(a2-1)*u) - 1;
+            if (nl > 0) {
+                weightedSpread += nl * (1-nl);
+                total += nl;
+            }
+        }
+        filterSpread[level] = weightedSpread / total;
+    }
+
+    for (int y = 0; y < lutSize; ++y) {
+        const float r = std::max(0.045f, (y + 0.5f) / lutSize);
+        const float a2 = r*r*r*r;
+        std::array<Vec3, sampleCount> halfVectors;
+        for (unsigned i = 0; i < sampleCount; ++i) {
+            const float u = (i + 0.5f) / sampleCount;
+            const float nh = std::sqrt((1-u)/(1+(a2-1)*u));
+            const float radial = std::sqrt(1-nh*nh);
+            const float phi = 2*pi*radicalInverse(i);
+            halfVectors[i] = {radial*std::cos(phi), radial*std::sin(phi), nh};
+        }
+        for (int x = 0; x < lutSize; ++x) {
+            const float nv = (x + 0.5f) / lutSize;
+            const Vec3 view{std::sqrt(1-nv*nv), 0, nv};
+            const float gv = std::sqrt(a2+(1-a2)*nv*nv);
+            std::vector<WeightedDirection> samples;
+            samples.reserve(sampleCount);
+            for (const auto h : halfVectors) {
+                const float vh = dot(view, h);
+                const Vec3 light{2*vh*h.x-view.x, 2*vh*h.y, 2*vh*h.z-nv};
+                if (vh <= 0 || light.z <= 0) continue;
+                const float gl = std::sqrt(a2+(1-a2)*light.z*light.z);
+                const float weight = 2*light.z*vh/(h.z*(nv*gl+light.z*gv)*sampleCount);
+                const float m = 1-vh;
+                const float f = m*m*m*m*m;
+                samples.push_back({light, weight*(1-f), weight*f});
+            }
+
+            // Start from stable, labelled offsets so adjacent LUT cells can be interpolated.
+            const float offset = std::min(0.6f, 2*r*r);
+            const Vec3 mirror{-view.x, 0, nv};
+            const Vec3 alongView{nv, 0, view.x};
+            std::array<Vec3, lobeCount> centers;
+            for (int i = 0; i < lobeCount; ++i) {
+                const float angle = 2*pi*i/lobeCount;
+                const float along = offset * std::cos(angle);
+                const float across = offset * std::sin(angle);
+                centers[i] = normalize({mirror.x + along*alongView.x, across,
+                                        mirror.z + along*alongView.z});
+            }
+            std::array<Cluster, lobeCount> clusters;
+            constexpr int fitIterations = lobeCount == 1 ? 1 : 8;
+            // Small lobes are sensitive to samples jumping across cluster boundaries.
+            const float blendWidth = 0.18f * offset * offset;
+            for (int iteration = 0; iteration < fitIterations; ++iteration) {
+                clusters = {};
+                for (const auto& sample : samples) {
+                    const auto accumulate = [&sample](Cluster& cluster, float share) {
+                        const float weight = share * (sample.base + sample.grazing);
+                        cluster.sum.x += sample.direction.x * weight;
+                        cluster.sum.y += sample.direction.y * weight;
+                        cluster.sum.z += sample.direction.z * weight;
+                        cluster.base += sample.base * share;
+                        cluster.grazing += sample.grazing * share;
+                    };
+                    if constexpr (lobeCount >= 8) {
+                        std::array<float, lobeCount> scores;
+                        for (int i = 0; i < lobeCount; ++i) scores[i] = dot(sample.direction, centers[i]);
+                        const float best = *std::max_element(scores.begin(), scores.end());
+                        float totalShare = 0.0f;
+                        for (auto& score : scores) {
+                            const float share = std::max(0.0f, 1.0f - (best - score) / blendWidth);
+                            score = share * share;
+                            totalShare += score;
+                        }
+                        for (int i = 0; i < lobeCount; ++i) accumulate(clusters[i], scores[i] / totalShare);
+                    } else {
+                        int closest = 0;
+                        for (int i = 1; i < lobeCount; ++i) {
+                            if (dot(sample.direction, centers[i]) > dot(sample.direction, centers[closest])) closest = i;
+                        }
+                        accumulate(clusters[closest], 1.0f);
+                    }
+                }
+                for (int i = 0; i < lobeCount; ++i) {
+                    if (clusters[i].base + clusters[i].grazing > 0) centers[i] = normalize(clusters[i].sum);
+                }
+            }
+            for (int i = 0; i < lobeCount; ++i) {
+                const auto& cluster = clusters[i];
+                const float weight = cluster.base + cluster.grazing;
+                const float spread = weight > 0 ? std::max(0.0f, 1-dot(centers[i], cluster.sum)/weight) : 0;
+                const auto next = std::lower_bound(filterSpread.begin()+1, filterSpread.end(), spread);
+                float level = levels - 1;
+                if (next != filterSpread.end()) {
+                    const float lower = *(next-1);
+                    level = static_cast<float>(next-filterSpread.begin()-1) + (spread-lower)/(*next-lower);
+                }
+                const int index = 4*(y*lutSize+x);
+                auto* shape = &layers[i*2][index];
+                auto* energy = &layers[i*2+1][index];
+                shape[0] = centers[i].x;
+                shape[1] = centers[i].y;
+                shape[2] = centers[i].z;
+                shape[3] = level;
+                energy[0] = cluster.base;
+                energy[1] = cluster.grazing;
+            }
+        }
+    }
+    return layers;
 }
 }

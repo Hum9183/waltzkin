@@ -14,6 +14,7 @@ struct ViewportPixel {
 
 class Viewport {
 public:
+    static constexpr unsigned sceneConstantCount = 40;
     bool initialize(HWND window, const Environment& skybox, const std::filesystem::path& shader);
     bool draw(int width, int height, const float (&view)[8], const float (*scene)[4], bool raster,
               const ViewportPixel* pixels, int imageSize, bool upload,
@@ -41,6 +42,9 @@ private:
     Ptr<ID3D11ShaderResourceView> sky;
     Ptr<ID3D11ShaderResourceView> indirectDiffuse, indirectSpecular, brdfLut;
     Ptr<ID3D11SamplerState> lutSampler;
+    Ptr<ID3D11ShaderResourceView> environmentMips;
+    Ptr<ID3D11ShaderResourceView> specularLobeLut;
+    Ptr<ID3D11SamplerState> environmentMipSampler;
     Ptr<ID3D11Texture2D> sphereTexture;
     Ptr<ID3D11ShaderResourceView> sphere;
     int width = 0, height = 0, sphereSize = 0;

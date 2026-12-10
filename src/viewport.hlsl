@@ -5,7 +5,10 @@ SamplerState skySampler : register(s0);
 Texture2D indirectDiffuse : register(t2);
 Texture2DArray indirectSpecular : register(t3);
 Texture2D brdfLut : register(t4);
+Texture2D environmentMips : register(t5);
+Texture2DArray specularLobeLut : register(t6);
 SamplerState lutSampler : register(s1);
+SamplerState environmentMipSampler : register(s2);
 cbuffer View : register(b0) {
     float4 rotation;
     float exposure;
@@ -65,6 +68,7 @@ cbuffer Scene : register(b1) {
     float4 sphereGeometry[12];
     float4 sphereMaterial[12];
     float4 sphereRoughness[12];
+    float4 rasterSettings;
 };
 
 float sphereDistance(float3 direction, float4 sphere)
@@ -123,6 +127,86 @@ MeshVertex sphereVS(float3 normal : POSITION, uint id : SV_InstanceID) {
                       dot(delta,float3(sy*cp,sp,cy*cp)));
     output.position = float4(p.xy, p.z * (100.0/99.99) - (1.0/99.99), p.z);
     return output;
+}
+
+float3 filteredSpecularIBL(float3 n, float3 wo, float nv, float roughness, float3 f0, uint sampleCount) {
+    if (nv <= 0.0) return 0.0;
+
+    const float clampedRoughness = clamp(roughness, 0.045, 1.0);
+    const float alpha = clampedRoughness * clampedRoughness;
+    const float alphaSquared = alpha * alpha;
+    const float3 tangent = normalize(cross(abs(n.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0), n));
+    const float3 bitangent = cross(n, tangent);
+    const float3 localView = float3(dot(wo, tangent), dot(wo, bitangent), nv);
+    const float3 stretchedView = normalize(float3(alpha * localView.xy, nv));
+    const float stretchXY = dot(stretchedView.xy, stretchedView.xy);
+    const float3 diskX = stretchXY > 0.0
+        ? float3(-stretchedView.y, stretchedView.x, 0.0) * rsqrt(stretchXY) : float3(1.0, 0.0, 0.0);
+    const float3 diskY = cross(stretchedView, diskX);
+    const float diskBlend = 0.5 * (1.0 + stretchedView.z);
+    const float smithView = sqrt(alphaSquared + (1.0 - alphaSquared) * nv * nv);
+
+    uint mipWidth, mipHeight;
+    environmentMips.GetDimensions(mipWidth, mipHeight);
+    const float equatorTexelAngle = (2.0 * pi * pi) / (float(mipWidth) * float(mipHeight));
+    float3 radiance = 0.0;
+    [loop] for (uint i = 0; i < sampleCount; ++i) {
+        const float radius = sqrt((i + 0.5) / sampleCount);
+        const float phi = 2.0 * pi * (reversebits(i) * (1.0 / 4294967296.0));
+        const float x = radius * cos(phi);
+        const float y = lerp(sqrt(saturate(1.0 - x * x)), radius * sin(phi), diskBlend);
+        // Heitz 2018: sample a projected disk, then undo the GGX stretch.
+        const float3 stretchedNormal = x * diskX + y * diskY + sqrt(saturate(1.0 - x*x - y*y)) * stretchedView;
+        const float3 h = normalize(float3(alpha * stretchedNormal.xy, max(0.0, stretchedNormal.z)));
+        const float vh = saturate(dot(localView, h));
+        const float3 localLight = reflect(-localView, h);
+        const float nl = saturate(localLight.z);
+        if (nl <= 0.0) continue;
+
+        const float3 direction = localLight.x * tangent + localLight.y * bitangent + localLight.z * n;
+        // GGX VNDF PDF in light-direction solid angle, including the reflection Jacobian.
+        const float pdf = ggxDistribution(saturate(h.z), alphaSquared) / (2.0 * (nv + smithView));
+        const float latitudeScale = max(0.02, sqrt(saturate(1.0 - direction.y * direction.y)));
+        const float texelAngle = equatorTexelAngle * latitudeScale;
+        // Křivánek and Colbert 2008: use a wider footprint for lower-probability samples.
+        const float lod = max(0.0, 0.5 * log2(4.0 / (sampleCount * pdf * texelAngle)) + rasterSettings.z);
+        const float3 light = environmentMips.SampleLevel(environmentMipSampler, skyUV(direction), lod).rgb;
+        const float m = 1.0 - vh;
+        const float3 fresnel = lerp(f0, 1.0, m*m*m*m*m);
+        // The GGX distribution cancels in BRDF * NdotL / PDF.
+        const float weight = 2.0 * smithVisibility(nl, nv, alphaSquared) * nl * (nv + smithView);
+        radiance += light * fresnel * weight;
+    }
+    return radiance / sampleCount;
+}
+
+float3 sampleSpecularPrefilter(float3 direction, float level) {
+    const float2 uv = skyUV(direction);
+    const float low = floor(level);
+    const float3 sharp = low == 0 ? sampleSky(direction)
+        : indirectSpecular.SampleLevel(skySampler, float3(uv, low-1), 0).rgb;
+    const float3 blurred = indirectSpecular.SampleLevel(skySampler, float3(uv, min(low,7)), 0).rgb;
+    return lerp(sharp, blurred, frac(level));
+}
+
+float3 multilobeSpecularIBL(float3 n, float3 wo, float nv, float roughness, float3 f0) {
+    const float3 viewPlane = wo - nv * n;
+    const float sinView = length(viewPlane);
+    const float3 tangent = sinView > 1e-5 ? viewPlane / sinView
+        : normalize(cross(n, abs(n.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0)));
+    const float3 bitangent = cross(n, tangent);
+    const uint lobeCount = (uint)rasterSettings.w;
+    // The LUT stores two layers per lobe, with the 1-, 2-, 4-, and 8-lobe fits packed in order.
+    const uint firstLayer = 2 * (lobeCount - 1);
+    float3 result = 0.0;
+    [loop] for (uint i = 0; i < lobeCount; ++i) {
+        const uint layer = firstLayer + 2*i;
+        const float4 lobe = specularLobeLut.SampleLevel(lutSampler, float3(nv, roughness, layer), 0);
+        const float2 energy = specularLobeLut.SampleLevel(lutSampler, float3(nv, roughness, layer+1), 0).xy;
+        const float3 direction = normalize(lobe.x*tangent + lobe.y*bitangent + lobe.z*n);
+        result += sampleSpecularPrefilter(direction, lobe.w) * (f0*energy.x + energy.y);
+    }
+    return result;
 }
 
 float4 spherePS(MeshVertex input) : SV_TARGET {
@@ -190,11 +274,26 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
                    * material.rgb * (1-material.w) * (1-f0) * (1-lut.z);
     if ((mask & 4u) != 0) direct += diffuse;
     if ((mask & 8u) == 0) return display(direct);
-    float2 uv = skyUV(reflect(-wo,n));
-    float level = roughness * 8;
-    float low = floor(level);
-    float3 sharp = low == 0 ? sampleSky(reflect(-wo,n))
-        : indirectSpecular.SampleLevel(skySampler,float3(uv,low-1),0).rgb;
-    float3 blurred = indirectSpecular.SampleLevel(skySampler,float3(uv,min(low,7)),0).rgb;
-    return display(direct + lerp(sharp,blurred,frac(level))*response);
+    [branch] if (rasterSettings.y > 0.0) {
+        return display(direct + filteredSpecularIBL(n, wo, nv, roughness, f0, (uint)rasterSettings.y));
+    }
+    // Frostbite's dominant direction approximation uses GGX alpha.
+    const float alpha = roughness * roughness;
+    const float smoothness = 1.0 - alpha;
+    const float mirrorWeight = smoothness * (sqrt(smoothness) + alpha);
+    const float3 reflectionDirection = normalize(lerp(n, reflect(-wo, n), mirrorWeight));
+    [branch] if (rasterSettings.x == 3.0) {
+        // Near normal incidence the fitted lobes have no stable azimuth. Blend to
+        // the rotationally symmetric prefilter there and for near-mirror materials.
+        const float lobeWeight = smoothstep(0.15, 0.45, roughness) * (1.0 - smoothstep(0.75, 0.98, nv));
+        [branch] if (lobeWeight >= 1.0) {
+            return display(direct + multilobeSpecularIBL(n, wo, nv, roughness, f0));
+        }
+        const float3 splitSum = sampleSpecularPrefilter(reflectionDirection, roughness * 8) * response;
+        [branch] if (lobeWeight > 0.0) {
+            return display(direct + lerp(splitSum, multilobeSpecularIBL(n, wo, nv, roughness, f0), lobeWeight));
+        }
+        return display(direct + splitSum);
+    }
+    return display(direct + sampleSpecularPrefilter(reflectionDirection, roughness * 8) * response);
 }

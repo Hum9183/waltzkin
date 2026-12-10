@@ -4,6 +4,7 @@
 
 #include "brdf.h"
 #include "environment.h"
+#include "indirect_lighting.h"
 #include "viewport.h"
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
@@ -90,12 +91,41 @@ constexpr float referenceCameraEV = 14.03f;
 constexpr float pi = 3.14159265358979323846f;
 
 enum class RenderMode { Rasterization, PathTracing };
-RenderMode renderMode = RenderMode::Rasterization;
+RenderMode renderMode = RenderMode::PathTracing;
+enum class SpecularIblMode {
+    SplitSum = 0, Filtered64 = 1, Multilobe = 3, Filtered4 = 4, Filtered8 = 8, Filtered16 = 16, Filtered32 = 32
+};
+constexpr SpecularIblMode filteredSpecularModes[]{SpecularIblMode::Filtered4, SpecularIblMode::Filtered8,
+    SpecularIblMode::Filtered16, SpecularIblMode::Filtered32, SpecularIblMode::Filtered64};
+SpecularIblMode specularIblMode = SpecularIblMode::Multilobe;
+int specularLobeCount = 4;
+float specularMipBias = -1.0f;
+
+int filteredSpecularSampleCount(SpecularIblMode mode)
+{
+    switch (mode) {
+    case SpecularIblMode::Filtered4: return 4;
+    case SpecularIblMode::Filtered8: return 8;
+    case SpecularIblMode::Filtered16: return 16;
+    case SpecularIblMode::Filtered32: return 32;
+    case SpecularIblMode::Filtered64: return 64;
+    default: return 0;
+    }
+}
+
+int filteredSpecularSampleCount()
+{
+    return filteredSpecularSampleCount(specularIblMode);
+}
 bool softClip = true;
 using SampleLimits = std::array<int, 4>;
 SampleLimits sampleLimits{256, 256, 256, 256};
 int targetSamples = 256;
 unsigned lightingComponents = 0xF;
+constexpr unsigned diffuseComponents = 1u | 4u;
+constexpr unsigned specularComponents = 2u | 8u;
+bool diffuseEnabled = true;
+bool specularEnabled = true;
 bool directFresnel = true;
 bool directDistribution = true;
 bool directVisibility = true;
@@ -107,6 +137,13 @@ bool interObjectBounces = false;
 bool exposureEnabled = true;
 float exposureEV = referenceExposureEV;
 float knee = 0.8f;
+
+unsigned visibleLightingComponents()
+{
+    const unsigned enabledGroups = (diffuseEnabled ? diffuseComponents : 0u)
+                                 | (specularEnabled ? specularComponents : 0u);
+    return lightingComponents & enabledGroups;
+}
 
 float dot(waltzkin::Vec3 a, waltzkin::Vec3 b)
 {
@@ -184,6 +221,33 @@ void pollAutomation(HWND window)
     automationMinSamples = 0;
     if (action == "raster" || action == "path") {
         renderMode = action == "raster" ? RenderMode::Rasterization : RenderMode::PathTracing;
+    } else if (action == "filteredspecular") {
+        int value;
+        if ((args >> value) && (value == 0 || value == 1)) {
+            specularIblMode = value == 1 ? SpecularIblMode::Filtered64 : SpecularIblMode::SplitSum;
+        } else valid = false;
+    } else if (action == "specularibl") {
+        std::string mode;
+        args >> mode;
+        if (mode == "split") specularIblMode = SpecularIblMode::SplitSum;
+        else if (mode == "filtered4") specularIblMode = SpecularIblMode::Filtered4;
+        else if (mode == "filtered8") specularIblMode = SpecularIblMode::Filtered8;
+        else if (mode == "filtered16") specularIblMode = SpecularIblMode::Filtered16;
+        else if (mode == "filtered32") specularIblMode = SpecularIblMode::Filtered32;
+        else if (mode == "filtered" || mode == "filtered64") specularIblMode = SpecularIblMode::Filtered64;
+        else if (mode == "multilobe") specularIblMode = SpecularIblMode::Multilobe;
+        else valid = false;
+    } else if (action == "specularlobes") {
+        int count;
+        if ((args >> count) && std::find(std::begin(indirect::specularLobeCounts),
+            std::end(indirect::specularLobeCounts), count) != std::end(indirect::specularLobeCounts)) {
+            specularLobeCount = count;
+        } else valid = false;
+    } else if (action == "specularmipbias") {
+        float value;
+        if ((args >> value) && value >= -4.0f && value <= 0.0f) {
+            specularMipBias = value;
+        } else valid = false;
     } else if (action == "visibility" || action == "geometry" || action == "denominator") {
         int value;
         if ((args >> value) && (value == 0 || value == 1)) {
@@ -212,6 +276,8 @@ void pollAutomation(HWND window)
         unsigned value;
         if ((args >> std::hex >> value) && value <= 0xF) {
             lightingComponents = value;
+            diffuseEnabled = true;
+            specularEnabled = true;
         }
         else valid = false;
     } else if (action == "exposure") {
@@ -870,26 +936,21 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         ImGui::SetNextWindowSizeConstraints(ImVec2(300, 0), ImVec2(FLT_MAX, FLT_MAX));
         if (ImGui::Begin("Renderer", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
             layoutAppeared = ImGui::IsWindowAppearing();
-            const RenderMode previousMode = renderMode;
-            if (ImGui::RadioButton("Rasterization", previousMode == RenderMode::Rasterization)) {
-                renderMode = RenderMode::Rasterization;
-            }
-            ImGui::SameLine();
-            if (ImGui::RadioButton("Path Tracing", previousMode == RenderMode::PathTracing)) {
-                renderMode = RenderMode::PathTracing;
-            }
-            if (renderMode != previousMode) {
+            bool rasterPreview = raster;
+            if (ImGui::Checkbox("Raster preview", &rasterPreview)) {
+                renderMode = rasterPreview ? RenderMode::Rasterization : RenderMode::PathTracing;
                 InvalidateRect(window, nullptr, FALSE);
             }
         }
         ImGui::End();
         const float checkboxRowIndent = ImGui::GetTreeNodeToLabelSpacing();
         const float checkboxInset = std::min(1.0f, ImGui::GetStyle().FramePadding.y);
-        const auto checkboxHeader = [checkboxRowIndent, checkboxInset](const char* label, bool& enabled) {
+        const auto checkboxHeader = [checkboxRowIndent, checkboxInset](const char* label, bool& enabled,
+                                                                    ImGuiTreeNodeFlags flags = 0) {
             ImGui::PushID(label);
             const ImGuiStyle& style = ImGui::GetStyle();
             const ImVec2 rowStart = ImGui::GetCursorScreenPos();
-            const bool open = ImGui::CollapsingHeader("##Settings", ImGuiTreeNodeFlags_AllowOverlap);
+            const bool open = ImGui::CollapsingHeader("##Settings", flags | ImGuiTreeNodeFlags_AllowOverlap);
             const float rowHeight = ImGui::GetItemRectSize().y;
             ImGui::SameLine();
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
@@ -947,10 +1008,47 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             }
         }
         ImGui::End();
-        if (!raster) {
-            ImGui::SetNextWindowPos(ImVec2(static_cast<float>(std::max(12L, client.right - 332)), 12),
-                                    ImGuiCond_FirstUseEver);
-            ImGui::SetNextWindowSizeConstraints(ImVec2(320, 0), ImVec2(FLT_MAX, FLT_MAX));
+        ImGui::SetNextWindowPos(ImVec2(static_cast<float>(std::max(12L, client.right - 332)), 12),
+                                ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(320, 0), ImVec2(FLT_MAX, FLT_MAX));
+        if (raster) {
+            if (ImGui::Begin("Rasterization", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+                layoutAppeared = ImGui::IsWindowAppearing() || layoutAppeared;
+                static SpecularIblMode lastFilteredMode = SpecularIblMode::Filtered16;
+                if (filteredSpecularSampleCount() != 0) lastFilteredMode = specularIblMode;
+                constexpr const char* modes[]{"Split-Sum", "Filtered", "Precomputed"};
+                const SpecularIblMode modeValues[]{SpecularIblMode::SplitSum, lastFilteredMode, SpecularIblMode::Multilobe};
+                int mode = static_cast<int>(std::find(std::begin(modeValues), std::end(modeValues), specularIblMode)
+                                            - std::begin(modeValues));
+                if (ImGui::Combo("Specular IBL", &mode, modes, IM_ARRAYSIZE(modes))) {
+                    specularIblMode = modeValues[mode];
+                }
+                ImGui::Indent();
+                if (filteredSpecularSampleCount() != 0) {
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted("Samples");
+                    for (const auto filteredMode : filteredSpecularModes) {
+                        ImGui::SameLine();
+                        const std::string label = std::to_string(filteredSpecularSampleCount(filteredMode));
+                        if (ImGui::RadioButton(label.c_str(), specularIblMode == filteredMode)) {
+                            specularIblMode = filteredMode;
+                        }
+                    }
+                    ImGui::SetNextItemWidth(128.0f);
+                    ImGui::SliderFloat("Mip Bias", &specularMipBias, -4.0f, 0.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+                } else if (specularIblMode == SpecularIblMode::Multilobe) {
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted("Lobes");
+                    for (const int count : indirect::specularLobeCounts) {
+                        ImGui::SameLine();
+                        const std::string label = std::to_string(count);
+                        if (ImGui::RadioButton(label.c_str(), specularLobeCount == count)) specularLobeCount = count;
+                    }
+                }
+                ImGui::Unindent();
+            }
+            ImGui::End();
+        } else {
             if (ImGui::Begin("Path Tracing", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
                 layoutAppeared = ImGui::IsWindowAppearing() || layoutAppeared;
                 if (ImGui::Checkbox("Inter-object bounces", &interObjectBounces)) {
@@ -1008,43 +1106,38 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         {
             ImGui::SetNextWindowPos(ImVec2(12, 220), ImGuiCond_FirstUseEver);
+            ImGui::SetNextWindowCollapsed(false, ImGuiCond_Once);
             if (ImGui::Begin("Debug", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
                 layoutAppeared = ImGui::IsWindowAppearing() || layoutAppeared;
-                const auto groupHeader = [&checkboxHeader](const char* label, unsigned bits) {
-                    const bool wasEnabled = (lightingComponents & bits) != 0;
-                    bool enabled = wasEnabled;
-                    const bool open = checkboxHeader(label, enabled);
-                    if (enabled != wasEnabled) {
-                        if (enabled) lightingComponents |= bits;
-                        else lightingComponents &= ~bits;
-                    }
-                    return open;
-                };
                 const float groupIndent = checkboxRowIndent - checkboxInset;
                 const float treeIndent = checkboxRowIndent + ImGui::GetStyle().ItemSpacing.x;
                 const auto alignLeaf = [treeIndent] {
                     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + treeIndent);
                 };
-                if (groupHeader("Diffuse", 1u | 4u)) {
+                if (checkboxHeader("Diffuse", diffuseEnabled, ImGuiTreeNodeFlags_DefaultOpen)) {
                     ImGui::Indent(groupIndent);
+                    ImGui::BeginDisabled(!diffuseEnabled);
                     alignLeaf();
                     ImGui::CheckboxFlags("Direct##Diffuse", &lightingComponents, 1u);
                     alignLeaf();
                     ImGui::CheckboxFlags("Indirect##Diffuse", &lightingComponents, 4u);
+                    ImGui::EndDisabled();
                     ImGui::Unindent(groupIndent);
                 }
-                if (groupHeader("Specular", 2u | 8u)) {
+                if (checkboxHeader("Specular", specularEnabled, ImGuiTreeNodeFlags_DefaultOpen)) {
                     const auto disclosure = [](const char* id) {
                         const bool open = ImGui::TreeNodeEx(id, ImGuiTreeNodeFlags_NoTreePushOnOpen |
-                            ImGuiTreeNodeFlags_OpenOnArrow, "%s", "");
+                            ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_FramePadding, "%s", "");
                         ImGui::SameLine();
                         return open;
                     };
                     ImGui::Indent(groupIndent);
+                    ImGui::BeginDisabled(!specularEnabled);
                     const bool specularOpen = disclosure("##DirectSpecular");
                     ImGui::CheckboxFlags("Direct##Specular", &lightingComponents, 2u);
                     if (specularOpen) {
                         ImGui::Indent(treeIndent);
+                        ImGui::BeginDisabled((lightingComponents & 2u) == 0);
                         alignLeaf();
                         ImGui::Checkbox("D (GGX Distribution)", &directDistribution);
                         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Off: use D = 1.");
@@ -1073,17 +1166,23 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                             ImGui::EndDisabled();
                             ImGui::Unindent(treeIndent);
                         }
+                        ImGui::EndDisabled();
                         ImGui::Unindent(treeIndent);
                     }
                     alignLeaf();
                     ImGui::CheckboxFlags("Indirect##Specular", &lightingComponents, 8u);
+                    ImGui::EndDisabled();
                     ImGui::Unindent(groupIndent);
                 }
-                if (ImGui::Button("All")) lightingComponents = 0xF;
+                if (ImGui::Button("All")) {
+                    lightingComponents = 0xF;
+                    diffuseEnabled = true;
+                    specularEnabled = true;
+                }
                 ImGui::SameLine();
                 if (ImGui::Button("None")) lightingComponents = 0;
                 ImGui::SameLine();
-                ImGui::Text("Mask 0x%X", lightingComponents);
+                ImGui::Text("Mask 0x%X", visibleLightingComponents());
             }
             ImGui::End();
         }
@@ -1093,9 +1192,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             ImGui::GetIO().WantSaveIniSettings = false;
         }
 
+        const unsigned visibleComponents = visibleLightingComponents();
         const float view[8]{camera.sy, camera.cy, camera.sp, camera.cp, exposureEnabled ? std::exp2(exposureEV) : 1.0f,
                             raster ? 0.0f : 1.0f, softClip ? 1.0f : 0.0f, knee};
-        float scene[39][4]{};
+        float scene[Viewport::sceneConstantCount][4]{};
         if (raster || selectedSphere >= 0) {
             const auto eye = camera.eye();
             scene[0][0] = eye.x;
@@ -1109,7 +1209,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             scene[2][0] = directLight.illuminanceLux.x / 1000.0f;
             scene[2][1] = directLight.illuminanceLux.y / 1000.0f;
             scene[2][2] = directLight.illuminanceLux.z / 1000.0f;
-            scene[2][3] = static_cast<float>(lightingComponents);
+            scene[2][3] = static_cast<float>(visibleComponents);
+            scene[Viewport::sceneConstantCount - 1][0] = static_cast<float>(specularIblMode);
+            scene[Viewport::sceneConstantCount - 1][1] = static_cast<float>(filteredSpecularSampleCount());
+            scene[Viewport::sceneConstantCount - 1][2] = specularMipBias;
+            scene[Viewport::sceneConstantCount - 1][3] = static_cast<float>(specularLobeCount);
             for (std::size_t i = 0; i < spheres.size(); ++i) {
                 const auto& ball = spheres[i];
                 auto& geometry = scene[3 + i];
@@ -1136,7 +1240,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         static unsigned shownMask = 0;
         static unsigned shownDebug = 0;
         const unsigned debug = directSpecularDebugMask();
-        if (!raster && (upload || shownMask != lightingComponents || shownDebug != debug)) {
+        if (!raster && (upload || shownMask != visibleComponents || shownDebug != debug)) {
             composed.resize(frame->pixels.size());
 
             for (std::size_t i = 0; i < composed.size(); ++i) {
@@ -1144,7 +1248,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 waltzkin::Vec3 color{};
                 if (pixel.hit) {
                     for (unsigned term = 0; term < 4; ++term) {
-                        if ((lightingComponents & (1u << term)) == 0) continue;
+                        if ((visibleComponents & (1u << term)) == 0) continue;
                         const int count = frame == &displayed ? frame->counts[term] : frame->samples;
                         const auto sum = pixel.sum(1u << term, debug);
                         color.x += sum.x / count;
@@ -1155,7 +1259,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 composed[i] = {color.x, color.y, color.z,
                                pixel.hit ? 1.0f : 0.0f};
             }
-            shownMask = lightingComponents;
+            shownMask = visibleComponents;
             shownDebug = debug;
             upload = true;
         }
@@ -1168,9 +1272,13 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             reply << (presented && (!automationCapture || captured) ? "ok" : "error")
                   << " mode=" << (raster ? "raster" : "path")
                   << " spp=" << (raster ? 0 : frame->samples)
-                  << " mask=" << std::hex << lightingComponents << std::dec
+                  << " mask=" << std::hex << visibleComponents << std::dec
                   << " exposure=" << exposureEV << " exposureenabled=" << exposureEnabled << " knee=" << knee
-                  << " softclip=" << softClip << " selected=" << selectedSphere << " bounces=" << interObjectBounces;
+                  << " softclip=" << softClip << " selected=" << selectedSphere << " bounces=" << interObjectBounces
+                  << " filteredspecular=" << (filteredSpecularSampleCount() != 0)
+                  << " specularibl=" << static_cast<int>(specularIblMode)
+                  << " filteredsamples=" << filteredSpecularSampleCount() << " specularmipbias=" << specularMipBias
+                  << " specularlobes=" << specularLobeCount;
             if (captured) reply << " capture=viewport.bmp";
             if (!raster && frame == &displayed) {
                 reply << " counts=" << frame->counts[0] << ',' << frame->counts[1]
