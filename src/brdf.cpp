@@ -19,9 +19,19 @@ float dot(float3 a, float3 b)
 
 } // namespace
 
+float ggxDistributionValue(float nDotH, float alphaSquared)
+{
+    return ggxDistribution(nDotH, alphaSquared);
+}
+
+float smithVisibilityValue(float nDotI, float nDotO, float alphaSquared)
+{
+    return smithVisibility(nDotI, nDotO, alphaSquared);
+}
+
 Vec3 evaluateBrdf(const Material& material, Vec3 normal, Vec3 wi, Vec3 wo)
 {
-    return evaluateStandardBrdf(material.baseColor, material.metallic, material.roughness,
+    return evaluateStandardBrdf(material.baseColor, material.metallic, material.roughness, material.ior,
                                 normal, wi, wo);
 }
 

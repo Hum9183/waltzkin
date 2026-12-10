@@ -18,15 +18,27 @@ float smithVisibility(float nDotI, float nDotO, float alphaSquared)
     return 0.5f / (nDotO * i + nDotI * o);
 }
 
-float evaluateChannel(float baseColor, float metallic, float grazing, float specularScale)
+float dielectricF0(float ior)
 {
-    const float f0 = (1.0f - metallic) * 0.04f + metallic * baseColor;
-    const float fresnel = f0 + (1.0f - f0) * grazing;
-    const float diffuse = (1.0f - fresnel) * (1.0f - metallic) * baseColor / pi;
-    return diffuse + specularScale * fresnel;
+    const float ratio = (ior - 1.0f) / (ior + 1.0f);
+    return ratio * ratio;
 }
 
-float3 evaluateStandardBrdf(float3 baseColor, float metallic, float perceptualRoughness,
+float evaluateDiffuseChannel(float baseColor, float metallic, float ior, float grazing)
+{
+    const float f0 = (1.0f - metallic) * dielectricF0(ior) + metallic * baseColor;
+    const float fresnel = f0 + (1.0f - f0) * grazing;
+    return (1.0f - fresnel) * (1.0f - metallic) * baseColor / pi;
+}
+
+float evaluateChannel(float baseColor, float metallic, float ior, float grazing, float specularScale)
+{
+    const float f0 = (1.0f - metallic) * dielectricF0(ior) + metallic * baseColor;
+    const float fresnel = f0 + (1.0f - f0) * grazing;
+    return evaluateDiffuseChannel(baseColor, metallic, ior, grazing) + specularScale * fresnel;
+}
+
+float3 evaluateStandardBrdf(float3 baseColor, float metallic, float perceptualRoughness, float ior,
                             float3 normal, float3 wi, float3 wo)
 {
     const float nDotI = clamp(dot(normal, wi), 0.0f, 1.0f);
@@ -51,9 +63,9 @@ float3 evaluateStandardBrdf(float3 baseColor, float metallic, float perceptualRo
     const float m = 1.0f - iDotH;
     const float grazing = m * m * m * m * m;
     const float3 result = {
-        evaluateChannel(baseColor.x, metallic, grazing, specularScale),
-        evaluateChannel(baseColor.y, metallic, grazing, specularScale),
-        evaluateChannel(baseColor.z, metallic, grazing, specularScale)
+        evaluateChannel(baseColor.x, metallic, ior, grazing, specularScale),
+        evaluateChannel(baseColor.y, metallic, ior, grazing, specularScale),
+        evaluateChannel(baseColor.z, metallic, ior, grazing, specularScale)
     };
     return result;
 }

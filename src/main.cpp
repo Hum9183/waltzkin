@@ -18,6 +18,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 #include <mutex>
 #include <thread>
 #include <string>
+#include <sstream>
 #include <utility>
 #include <vector>
 #include <cmath>
@@ -25,6 +26,8 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 #include <filesystem>
 #include <limits>
 #include <fstream>
+#include <cfloat>
+#include <iterator>
 #include <sstream>
 
 namespace {
@@ -56,10 +59,42 @@ void showWindowAtPreviousPosition(HWND window, int showCommand)
 
 Environment environment;
 Viewport viewport;
+std::filesystem::path imguiSettingsPath;
+constexpr UINT_PTR automationTimer = 42;
+bool automationRequest = false;
+bool automationCapture = false;
+unsigned automationMinSamples = 0;
+
+void loadImGuiLayout()
+{
+    std::ifstream input(imguiSettingsPath, std::ios::binary);
+    if (!input) return;
+    const std::string layout{std::istreambuf_iterator<char>(input), {}};
+    ImGui::LoadIniSettingsFromMemory(layout.data(), layout.size());
+}
+
+void saveImGuiLayout()
+{
+    std::ofstream output(imguiSettingsPath, std::ios::binary);
+    if (!output) return;
+    std::size_t size = 0;
+    const char* layout = ImGui::SaveIniSettingsToMemory(&size);
+    output.write(layout, static_cast<std::streamsize>(size));
+}
 constexpr float referenceExposureEV = -3.735f;
 constexpr float pi = 3.14159265358979323846f;
 
 bool softClip = true;
+bool rasterMode = true;
+unsigned lightingComponents = 0xF;
+bool directFresnel = true;
+bool directDistribution = true;
+bool directVisibility = true;
+bool directMasking = true;
+bool directVisibilityDenominator = true;
+bool directF0 = true;
+bool directF90 = true;
+bool interObjectBounces = false;
 float exposureEV = referenceExposureEV;
 float knee = 0.8f;
 
@@ -80,26 +115,130 @@ float random01(std::uint32_t& state)
     return ((word ^ (word >> 22)) >> 8) * (1.0f / 16777216.0f);
 }
 
-float yaw = 0, pitch = 0, distanceToSphere = 5.5f;
+float yaw = pi, pitch = 0, distanceToSphere = 5.5f;
 enum class Drag { none, orbit, pan, dolly };
 Drag drag = Drag::none;
 bool preview = false;
 float panX = 0.0f, panY = 0.0f;
+waltzkin::Vec3 orbitPivot{};
+int selectedSphere = -1;
 POINT lastMouse{};
 std::atomic<unsigned> viewRevision{0};
 
 struct Camera {
     float sy, cy, sp, cp;
     float distance, offsetX, offsetY;
+    waltzkin::Vec3 pivot;
     waltzkin::Vec3 rotate(float x, float y, float z) const
     {
         return {cy*x + sy*(cp*z-sp*y), cp*y+sp*z, -sy*x + cy*(cp*z-sp*y)};
     }
+    waltzkin::Vec3 eye() const
+    {
+        const auto offset = rotate(offsetX, offsetY, -distance);
+        return {pivot.x + offset.x, pivot.y + offset.y, pivot.z + offset.z};
+    }
 };
 
+Camera currentCamera()
+{
+    return {std::sin(yaw), std::cos(yaw), std::sin(pitch), std::cos(pitch),
+            distanceToSphere, panX, panY, orbitPivot};
+}
 void redrawView(HWND window)
 {
     ++viewRevision;
+    InvalidateRect(window, nullptr, FALSE);
+}
+
+void selectSphere(HWND window, int x, int y);
+
+void pollAutomation(HWND window)
+{
+    if (automationRequest) return;
+    const auto directory = imguiSettingsPath.parent_path();
+    const auto request = directory / L"control.request";
+    std::ifstream input(request);
+    if (!input) return;
+    std::string command;
+    std::getline(input, command);
+    input.close();
+    std::error_code ec;
+    if (!std::filesystem::remove(request, ec)) return;
+
+    std::istringstream args(command);
+    std::string action;
+    args >> action;
+    bool valid = true;
+    automationCapture = false;
+    automationMinSamples = 0;
+    if (action == "raster" || action == "path") {
+        rasterMode = action == "raster";
+    } else if (action == "visibility" || action == "geometry" || action == "denominator") {
+        int value;
+        if ((args >> value) && (value == 0 || value == 1)) {
+            auto& enabled = action == "visibility" ? directVisibility
+                : action == "geometry" ? directMasking : directVisibilityDenominator;
+            enabled = value != 0;
+        } else valid = false;
+    } else if (action == "distribution") {
+        int value;
+        if ((args >> value) && (value == 0 || value == 1)) directDistribution = value != 0;
+        else valid = false;
+    } else if (action == "fresnel") {
+        int value;
+        if ((args >> value) && value >= 0 && value <= 4) {
+            directFresnel = value != 0;
+            directF0 = value <= 2;
+            directF90 = value == 0 || value == 1 || value == 3;
+        } else valid = false;
+    } else if (action == "orbit") {
+        float degrees;
+        if ((args >> degrees) && std::isfinite(degrees)) {
+            yaw = std::remainder(yaw + std::remainder(degrees, 360.0f) * pi / 180.0f, 2.0f * pi);
+            redrawView(window);
+        } else valid = false;
+    } else if (action == "mask") {
+        unsigned value;
+        if ((args >> std::hex >> value) && value <= 0xF) {
+            lightingComponents = value;
+        }
+        else valid = false;
+    } else if (action == "exposure") {
+        float value;
+        if ((args >> value) && value >= -10 && value <= 3) exposureEV = value;
+        else valid = false;
+    } else if (action == "knee") {
+        float value;
+        if ((args >> value) && value >= 0 && value <= 0.99f) knee = value;
+        else valid = false;
+    } else if (action == "softclip") {
+        int value;
+        if ((args >> value) && (value == 0 || value == 1)) softClip = value != 0;
+        else valid = false;
+    } else if (action == "bounces") {
+        int value;
+        if ((args >> value) && (value == 0 || value == 1)) {
+            const bool enabled = value != 0;
+            if (interObjectBounces != enabled) redrawView(window);
+            interObjectBounces = enabled;
+        } else valid = false;
+    } else if (action == "select") {
+        int x, y;
+        if (args >> x >> y) selectSphere(window, x, y);
+        else valid = false;
+    } else if (action == "capture") {
+        automationCapture = true;
+        args >> std::ws;
+        if (!args.eof() && (!(args >> automationMinSamples) || automationMinSamples > 256)) valid = false;
+    } else if (action != "status") {
+        valid = false;
+    }
+    if (!valid) {
+        std::ofstream(directory / L"control.reply") << "error invalid command or argument\n";
+        return;
+    }
+    automationRequest = true;
     InvalidateRect(window, nullptr, FALSE);
 }
 
@@ -110,17 +249,20 @@ struct Sphere {
 };
 
 constexpr auto spheres = [] {
-    constexpr float roughnessByRow[]{0.10f, 0.50f, 0.80f};
-    constexpr float baseColorByColumn[]{0.85f, 0.18f, 0.02f, 0.95f};
+    constexpr float roughnessByRow[]{0.10f, 0.50f, 0.90f};
+    constexpr waltzkin::Vec3 baseColorByColumn[]{
+        {0.85f, 0.85f, 0.85f}, {0.18f, 0.18f, 0.18f},
+        {0.02f, 0.02f, 0.02f}, {0.95f, 0.95f, 0.95f}
+    };
     constexpr float spacing = 1.65f;
     std::array<Sphere, 12> grid{};
     for (int row = 0; row < 3; ++row) {
         for (int column = 0; column < 4; ++column) {
-            const float baseColor = baseColorByColumn[column];
+            const auto baseColor = baseColorByColumn[column];
             grid[row * 4 + column] = {
-                {(column - 1.5f) * spacing, (1 - row) * spacing, 0.0f},
+                {(1.5f - column) * spacing, (1 - row) * spacing, 0.0f},
                 0.72f,
-                {{baseColor, baseColor, baseColor}, column == 3 ? 1.0f : 0.0f,
+                {baseColor, column == 3 ? 1.0f : 0.0f,
                  roughnessByRow[row]}
             };
         }
@@ -162,12 +304,35 @@ const Sphere* primaryHit(int x, int y, int imageSize, const Camera& camera,
     const float invLength = 1.0f / std::sqrt(dx * dx + dy * dy + 1.0f);
     const auto ray = camera.rotate(dx * invLength, dy * invLength, invLength);
     wo = {-ray.x, -ray.y, -ray.z};
-    const auto origin = camera.rotate(camera.offsetX, camera.offsetY, -camera.distance);
+    const auto origin = camera.eye();
 
     return intersectScene(origin, ray, normal, position);
 }
 
-struct SunLight {
+void selectSphere(HWND window, int x, int y)
+{
+    RECT client{};
+    GetClientRect(window, &client);
+    const int side = std::min(client.right, client.bottom);
+    x -= (client.right - side) / 2;
+    y -= (client.bottom - side) / 2;
+    const auto camera = currentCamera();
+    waltzkin::Vec3 normal{}, wo{}, hit{};
+    const Sphere* sphere = nullptr;
+    if (x >= 0 && y >= 0 && x < side && y < side) {
+        sphere = primaryHit(x, y, side, camera, normal, wo, hit);
+    }
+    const auto eye = camera.eye();
+    selectedSphere = sphere ? static_cast<int>(sphere - spheres.data()) : -1;
+    orbitPivot = sphere ? sphere->center : waltzkin::Vec3{};
+    const waltzkin::Vec3 offset{eye.x-orbitPivot.x, eye.y-orbitPivot.y, eye.z-orbitPivot.z};
+    panX = dot(offset, camera.rotate(1, 0, 0));
+    panY = dot(offset, camera.rotate(0, 1, 0));
+    distanceToSphere = -dot(offset, camera.rotate(0, 0, 1));
+    InvalidateRect(window, nullptr, FALSE);
+}
+
+struct DirectLight {
     waltzkin::Vec3 direction{}, tangent{}, bitangent{};
     waltzkin::Vec3 illuminanceLux{};
     static constexpr float angularRadius = 0.265f * pi / 180.0f;
@@ -220,10 +385,89 @@ struct SunLight {
     }
 };
 
-SunLight sun;
+DirectLight directLight;
 
-waltzkin::Vec3 traceSurface(waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
-                        const waltzkin::Material& material, bool specular, int depth, std::uint32_t& rng)
+waltzkin::Vec3 selectBrdf(const waltzkin::Material& material, waltzkin::Vec3 n,
+                          waltzkin::Vec3 wi, waltzkin::Vec3 wo, unsigned lobes)
+{
+    if (lobes == 0) return {};
+    const auto full = waltzkin::evaluateBrdf(material, n, wi, wo);
+    if (lobes == 3) return full;
+    if (dot(n,wi) <= 0 || dot(n,wo) <= 0) return {};
+    const waltzkin::Vec3 sum{wi.x+wo.x,wi.y+wo.y,wi.z+wo.z};
+    const float vh = std::clamp(dot(wi,sum)/std::sqrt(dot(sum,sum)),0.0f,1.0f);
+    const float m = 1-vh;
+    const float grazing = m*m*m*m*m;
+    const float ratio = (material.ior-1)/(material.ior+1);
+    const auto diffuse = [&](float base) {
+        const float f0 = (1-material.metallic)*ratio*ratio + material.metallic*base;
+        const float f = f0 + (1-f0)*grazing;
+        return (1-f)*(1-material.metallic)*base/pi;
+    };
+    const waltzkin::Vec3 d{diffuse(material.baseColor.x), diffuse(material.baseColor.y),
+                           diffuse(material.baseColor.z)};
+    return lobes == 1 ? d : waltzkin::Vec3{
+        std::max(0.0f,full.x-d.x), std::max(0.0f,full.y-d.y), std::max(0.0f,full.z-d.z)};
+}
+
+unsigned directSpecularDebugMask()
+{
+    return (directFresnel ? 4u + (directF0 ? 1u : 0u) + (directF90 ? 2u : 0u) : 0u)
+         | (directDistribution ? 0u : 8u) | (directVisibility ? 0u : 16u)
+         | (directMasking ? 0u : 32u) | (directVisibilityDenominator ? 0u : 64u);
+}
+
+struct Lighting {
+    std::array<waltzkin::Vec3, 4> terms{};
+    // D on/off times four visibility variants. Each pair stores the weighted
+    // Schlick endpoints, so F0/F90 can be recombined after sampling.
+    std::array<float, 16> directSpecular{};
+    const waltzkin::Material* material = nullptr;
+    bool hit = false;
+
+    void add(const Lighting& other)
+    {
+        for (std::size_t i = 0; i < directSpecular.size(); ++i)
+            directSpecular[i] += other.directSpecular[i];
+        for (std::size_t i = 0; i < terms.size(); ++i) {
+            terms[i].x += other.terms[i].x;
+            terms[i].y += other.terms[i].y;
+            terms[i].z += other.terms[i].z;
+        }
+    }
+
+    waltzkin::Vec3 sum(unsigned mask, unsigned debug = 7u) const
+    {
+        waltzkin::Vec3 result{};
+        for (std::size_t i = 0; i < terms.size(); ++i) {
+            if ((mask & (1u << i)) == 0) continue;
+            if (i == 1 && material && debug != 7u) {
+                const unsigned visibility = (debug & 16u) ? 3u : (debug >> 5) & 3u;
+                const unsigned index = ((debug & 8u ? 4u : 0u) + visibility) * 2u;
+                const unsigned fresnel = debug & 7u;
+                const float base = fresnel == 0 || (fresnel & 1u) ? directSpecular[index] : 0;
+                const float grazing = fresnel == 0 || (fresnel & 2u) ? directSpecular[index+1] : 0;
+                const float ratio = (material->ior-1)/(material->ior+1);
+                const auto channel = [&](float color) {
+                    const float f0 = (1-material->metallic)*ratio*ratio + material->metallic*color;
+                    return base * (fresnel ? f0 : 1.0f) + grazing;
+                };
+                result.x += channel(material->baseColor.x) * directLight.illuminanceLux.x;
+                result.y += channel(material->baseColor.y) * directLight.illuminanceLux.y;
+                result.z += channel(material->baseColor.z) * directLight.illuminanceLux.z;
+                continue;
+            }
+            result.x += terms[i].x;
+            result.y += terms[i].y;
+            result.z += terms[i].z;
+        }
+        return result;
+    }
+};
+
+Lighting traceSurface(waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
+                        const waltzkin::Material& material, bool specular, int depth, std::uint32_t& rng,
+                        bool allowBounces, bool cacheDirect = false)
 {
 
     // Sample a mixture of cosine-weighted diffuse and GGX half vectors.
@@ -235,29 +479,53 @@ waltzkin::Vec3 traceSurface(waltzkin::Vec3 position, waltzkin::Vec3 normal, walt
     const auto bitangent = cross(normal, tangent);
     const float alpha = material.roughness * material.roughness;
     const float alphaSquared = alpha * alpha;
-    waltzkin::Vec3 color{};
+    Lighting color{};
     const float u = random01(rng);
     const float phi = 2.0f * pi * random01(rng);
-    // Sample the sun explicitly. Uniform projected-disk sampling gives
-    // L / pdf = perpendicular illuminance / cos(angle from the sun axis).
-    const float sunU = random01(rng);
-    const float sunV = random01(rng);
+    // Sample the direct light explicitly. Uniform projected-disk sampling gives
+    // L / pdf = perpendicular illuminance / cos(angle from the light axis).
+    const float directU = random01(rng);
+    const float directV = random01(rng);
     float axialCosine;
-    const auto sunDirection = sun.sample(sunU, sunV, axialCosine);
+    const auto directDirection = directLight.sample(directU, directV, axialCosine);
     // Offset toward the outgoing hemisphere to avoid hitting the origin surface.
     constexpr float offset = 0.0001f;
     const waltzkin::Vec3 origin{position.x + offset * normal.x,
                                 position.y + offset * normal.y,
                                 position.z + offset * normal.z};
     waltzkin::Vec3 blockerNormal{}, blockerPosition{};
-    const float sunCosine = dot(normal, sunDirection);
-    if (sunCosine > 0.0f && !intersectScene(origin, sunDirection, blockerNormal, blockerPosition)) {
-        const auto brdf = waltzkin::evaluateBrdf(material, normal, sunDirection, wo);
+    const float directCosine = dot(normal, directDirection);
+    if (directCosine > 0.0f && !intersectScene(origin, directDirection, blockerNormal, blockerPosition)) {
+
         // L1000 HDRI stores 1000 cd/m^2 as 1. Apply the same scale to lux.
-        const float weight = sunCosine / (1000.0f * axialCosine);
-        color.x += brdf.x * sun.illuminanceLux.x * weight;
-        color.y += brdf.y * sun.illuminanceLux.y * weight;
-        color.z += brdf.z * sun.illuminanceLux.z * weight;
+        const float weight = directCosine / (1000.0f * axialCosine);
+        const float nv = std::clamp(dot(normal, wo), 0.0f, 1.0f);
+        if (cacheDirect && nv > 0) {
+            const auto l = directDirection;
+            const waltzkin::Vec3 sum{l.x + wo.x, l.y + wo.y, l.z + wo.z};
+            const float inverseLength = 1.0f / std::sqrt(dot(sum, sum));
+            const float nh = std::clamp(dot(normal, sum) * inverseLength, 0.0f, 1.0f);
+            const float m = 1 - std::clamp(dot(l, sum) * inverseLength, 0.0f, 1.0f);
+            const float t = m*m*m*m*m;
+            const float roughness = std::clamp(material.roughness, 0.045f, 1.0f);
+            const float a2 = roughness*roughness*roughness*roughness;
+            const float nl = std::min(directCosine, 1.0f);
+            const float denominator = 4.0f * nl * nv;
+            const float v = waltzkin::smithVisibilityValue(nl, nv, a2);
+            const float visibility[]{v, 1.0f / denominator, v * denominator, 1.0f};
+            const float distribution = waltzkin::ggxDistributionValue(nh, a2);
+            for (unsigned i = 0; i < 8; ++i) {
+                const float scale = weight * visibility[i % 4] * (i < 4 ? distribution : 1.0f);
+                color.directSpecular[2*i] = scale * (1-t);
+                color.directSpecular[2*i+1] = scale * t;
+            }
+        }
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto brdf = selectBrdf(material, normal, directDirection, wo, 1u << i);
+            const auto lux = directLight.illuminanceLux;
+            color.terms[i] = {brdf.x * lux.x * weight, brdf.y * lux.y * weight,
+                              brdf.z * lux.z * weight};
+        }
     }
     if (depth == 0) return color;
     const float z = specular ? std::sqrt((1.0f-u)/(1.0f+(alphaSquared-1.0f)*u))
@@ -286,31 +554,33 @@ waltzkin::Vec3 traceSurface(waltzkin::Vec3 position, waltzkin::Vec3 normal, walt
     const float pdf = 0.5f * (cosine/pi + ggxPdf);
 
     waltzkin::Vec3 nextNormal{}, nextPosition{};
-    const Sphere* hit = intersectScene(origin, wi, nextNormal, nextPosition);
+    // In comparison mode, sample the environment without tracing object reflections.
+    const Sphere* hit = allowBounces ? intersectScene(origin, wi, nextNormal, nextPosition) : nullptr;
     const auto radiance = hit
         ? traceSurface(nextPosition, nextNormal, {-wi.x, -wi.y, -wi.z},
-                       hit->material, random01(rng) < 0.5f, depth - 1, rng)
+                       hit->material, random01(rng) < 0.5f, depth - 1, rng, allowBounces).sum(0xF)
         : environment.sample(wi);
-    const auto brdf = waltzkin::evaluateBrdf(material, normal, wi, wo);
     const float weight = cosine / pdf;
-    color.x += brdf.x * radiance.x * weight;
-    color.y += brdf.y * radiance.y * weight;
-    color.z += brdf.z * radiance.z * weight;
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto brdf = selectBrdf(material, normal, wi, wo, 1u << i);
+        color.terms[2+i] = {brdf.x * radiance.x * weight, brdf.y * radiance.y * weight,
+                            brdf.z * radiance.z * weight};
+    }
     return color;
 }
 
-waltzkin::Vec3 sampleSurface(waltzkin::Vec3 position, waltzkin::Vec3 normal,
+Lighting sampleSurface(waltzkin::Vec3 position, waltzkin::Vec3 normal,
                             waltzkin::Vec3 wo, const waltzkin::Material& material,
-                            int firstSample, int sampleCount, std::uint32_t& rng)
+                            int firstSample, int sampleCount, std::uint32_t& rng, bool allowBounces)
 {
     constexpr int maxBounces = 8;
-    waltzkin::Vec3 sum{};
+    Lighting sum{};
+    sum.hit = true;
+    sum.material = &material;
     for (int sample = 0; sample < sampleCount; ++sample) {
         const auto color = traceSurface(position, normal, wo, material,
-                                        (firstSample + sample) % 2 == 0, maxBounces, rng);
-        sum.x += color.x;
-        sum.y += color.y;
-        sum.z += color.z;
+                                        (firstSample + sample) % 2 == 0, maxBounces, rng, allowBounces, true);
+        sum.add(color);
     }
     return sum;
 }
@@ -318,6 +588,7 @@ waltzkin::Vec3 sampleSurface(waltzkin::Vec3 position, waltzkin::Vec3 normal,
 constexpr UINT frameReady = WM_APP + 1;
 
 struct RenderJob {
+    bool allowBounces = false;
     Camera camera{};
     int size = 0;
     int samples = 0;
@@ -329,7 +600,7 @@ struct Frame {
     unsigned revision = 0;
     int samples = 0;
     int targetSamples = 0;
-    std::vector<ViewportPixel> pixels;
+    std::vector<Lighting> pixels;
 };
 
 std::mutex renderMutex;
@@ -355,12 +626,12 @@ void renderWorker(HWND window)
         struct SurfacePixel {
             std::size_t index;
             waltzkin::Vec3 normal, wo, position;
-            waltzkin::Vec3 sum;
+            Lighting sum;
             std::uint32_t randomState;
             const Sphere* sphere;
         };
         std::vector<SurfacePixel> surfaces;
-        const std::vector<ViewportPixel> transparent(pixelCount);
+        const std::vector<Lighting> transparent(pixelCount);
         for (int y = 0; y < job.size && viewRevision == job.revision; ++y) {
             for (int x = 0; x < job.size; ++x) {
                 const auto index = static_cast<std::size_t>(y) * job.size + x;
@@ -376,15 +647,14 @@ void renderWorker(HWND window)
             const int batch = job.samples <= 8 ? job.samples : std::min(std::max(2, done), 16);
             const int total = done + batch;
             Frame frame{job.size, job.revision, total, job.samples, transparent};
-            const float inverseTotal = 1.0f / total;
+
             for (auto& pixel : surfaces) {
                 if (viewRevision != job.revision) break;
-                const auto batchSum = sampleSurface(pixel.position, pixel.normal, pixel.wo, pixel.sphere->material, done, batch, pixel.randomState);
-                pixel.sum.x += batchSum.x;
-                pixel.sum.y += batchSum.y;
-                pixel.sum.z += batchSum.z;
-                frame.pixels[pixel.index] = {pixel.sum.x * inverseTotal, pixel.sum.y * inverseTotal,
-                                             pixel.sum.z * inverseTotal, 1.0f};
+                const auto batchSum = sampleSurface(pixel.position, pixel.normal, pixel.wo, pixel.sphere->material, done, batch, pixel.randomState, job.allowBounces);
+                pixel.sum.add(batchSum);
+                pixel.sum.hit = true;
+                pixel.sum.material = &pixel.sphere->material;
+                frame.pixels[pixel.index] = pixel.sum;
             }
 
             std::lock_guard<std::mutex> lock(renderMutex);
@@ -413,9 +683,16 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             (keyboard && io.WantCaptureKeyboard)) return 0;
     }
     switch (message) {
+    case WM_TIMER:
+        if (wParam == automationTimer) pollAutomation(window);
+        return 0;
     case WM_LBUTTONDOWN:
     case WM_MBUTTONDOWN:
     case WM_RBUTTONDOWN:
+        if (message == WM_LBUTTONDOWN && drag == Drag::none && !cameraPress) {
+            selectSphere(window, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            return 0;
+        }
         if (drag == Drag::none && (GetKeyState(VK_MENU) & 0x8000)) {
             drag = message == WM_LBUTTONDOWN ? Drag::orbit
                  : message == WM_MBUTTONDOWN ? Drag::pan : Drag::dolly;
@@ -497,10 +774,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         static unsigned requestedRevision = 0;
         const int resolution = preview ? std::min(side, 128) : side;
         const unsigned revision = viewRevision.load();
-        const Camera camera{std::sin(yaw), std::cos(yaw), std::sin(pitch),
-                            std::cos(pitch), distanceToSphere, panX, panY};
+        const Camera camera = currentCamera();
+        const bool raster = rasterMode;
         bool upload = false;
-        {
+        if (!raster) {
             std::lock_guard<std::mutex> lock(renderMutex);
             if (completedFrame.size != 0) {
                 Frame ready = std::exchange(completedFrame, {});
@@ -510,7 +787,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 }
             }
             if (requestedSize != resolution || requestedRevision != revision) {
-                nextJob = {camera, resolution, preview ? 2 : 256, revision};
+                nextJob = {interObjectBounces, camera, resolution, preview ? 2 : 256, revision};
                 pendingJob = true;
                 requestedSize = resolution;
                 requestedRevision = revision;
@@ -518,7 +795,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             }
         }
 
-        if (displayed.size != 0 && displayed.revision == revision) {
+        if (raster) {
+            SetWindowTextW(window, L"waltzkin | Raster");
+        } else if (displayed.size != 0 && displayed.revision == revision) {
             const auto title = L"waltzkin | " + std::to_wstring(displayed.samples) +
                 L" / " + std::to_wstring(displayed.targetSamples) + (softClip ? L" spp | Soft Clip" : L" spp | Hard Clip");
             SetWindowTextW(window, title.c_str());
@@ -527,20 +806,20 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         // with a sharper frame for the same revision as soon as one is available.
         static Frame immediate;
         const Frame* frame = &displayed;
-        if (displayed.size == 0 || displayed.revision != revision) {
+        if (!raster && (displayed.size == 0 || displayed.revision != revision)) {
             if (immediate.size == 0 || immediate.revision != revision) {
                 const int size = std::min(side, 64);
                 constexpr int samples = 2;
                 immediate = {size, revision, samples, samples,
-                             std::vector<ViewportPixel>(static_cast<std::size_t>(size) * size)};
+                             std::vector<Lighting>(static_cast<std::size_t>(size) * size)};
                 for (int y = 0; y < size; ++y) {
                     for (int x = 0; x < size; ++x) {
                         auto index = static_cast<std::uint32_t>(y * size + x);
                         waltzkin::Vec3 normal{}, wo{}, position{};
                         if (const Sphere* sphere = primaryHit(x, y, size, camera, normal, wo, position)) {
                             auto rng = index;
-                            const auto sum = sampleSurface(position, normal, wo, sphere->material, 0, samples, rng);
-                            immediate.pixels[index] = {sum.x / samples, sum.y / samples, sum.z / samples, 1.0f};
+                            const auto sum = sampleSurface(position, normal, wo, sphere->material, 0, samples, rng, interObjectBounces);
+                            immediate.pixels[index] = sum;
                         }
                     }
                 }
@@ -551,9 +830,14 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
-        ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_Once);
-        ImGui::SetNextWindowSize(ImVec2(300, 0), ImGuiCond_Once);
-        if (ImGui::Begin("LookDev")) {
+        bool layoutAppeared = false;
+        ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(300, 0), ImVec2(FLT_MAX, FLT_MAX));
+        if (ImGui::Begin("LookDev", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            layoutAppeared = ImGui::IsWindowAppearing();
+            if (ImGui::Checkbox("Raster preview", &rasterMode)) {
+                InvalidateRect(window, nullptr, FALSE);
+            }
             ImGui::SliderFloat("Exposure (EV)", &exposureEV, -10.0f, 3.0f, "%.3f",
                                ImGuiSliderFlags_AlwaysClamp);
             ImGui::Checkbox("Soft Clip", &softClip);
@@ -565,21 +849,168 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 knee = 0.8f;
                 softClip = true;
             }
-            ImGui::Text("%d / %d spp", frame->samples, preview ? 2 : 256);
+            if (!raster) {
+                ImGui::Separator();
+                const bool fullFrame = !preview && frame == &displayed;
+                const int target = preview || fullFrame ? frame->targetSamples : 256;
+                const int done = preview || fullFrame ? frame->samples : 0;
+                const bool complete = fullFrame && done >= target;
+                const ImVec4 color = complete ? ImVec4(0.40f, 0.85f, 0.48f, 1.0f)
+                    : preview ? ImVec4(0.45f, 0.72f, 1.0f, 1.0f)
+                              : ImVec4(1.0f, 0.43f, 0.35f, 1.0f);
+                const auto pos = ImGui::GetCursorScreenPos();
+                const float lineHeight = ImGui::GetTextLineHeight();
+                ImGui::GetWindowDrawList()->AddCircleFilled(
+                    ImVec2(pos.x + 4.0f, pos.y + lineHeight * 0.5f), 4.0f,
+                    ImGui::GetColorU32(color));
+                ImGui::Dummy(ImVec2(8.0f, lineHeight));
+                ImGui::SameLine();
+                ImGui::TextColored(color, "%s", complete ? "Complete"
+                                    : preview ? "Camera preview" : "Accumulating");
+                if (!preview) {
+                    const float labelWidth = ImGui::CalcTextSize("000 / 000 spp").x;
+                    const float barWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x
+                        - ImGui::GetStyle().ItemSpacing.x - labelWidth);
+                    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, color);
+                    ImGui::ProgressBar(static_cast<float>(done) / target, ImVec2(barWidth, 0.0f), "");
+                    ImGui::PopStyleColor();
+                    ImGui::SameLine();
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::Text("%3d / %d spp", done, target);
+                }
+            }
         }
         ImGui::End();
+        {
+            ImGui::SetNextWindowPos(ImVec2(12, 220), ImGuiCond_FirstUseEver);
+            if (ImGui::Begin("Debug", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+                layoutAppeared = ImGui::IsWindowAppearing() || layoutAppeared;
+                ImGui::CheckboxFlags("Direct Diffuse", &lightingComponents, 1u);
+                ImGui::CheckboxFlags("Direct Specular", &lightingComponents, 2u);
+                {
+                    ImGui::Indent();
+                    ImGui::Checkbox("D (GGX Distribution)", &directDistribution);
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Off: use D = 1 for Direct Specular.");
+                    ImGui::Checkbox("F (Fresnel)", &directFresnel);
+                    ImGui::Indent();
+                    ImGui::BeginDisabled(!directFresnel);
+                    ImGui::Checkbox("F0 (Normal Incidence)", &directF0);
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Normal-incidence endpoint contribution.");
+                    ImGui::Checkbox("F90 (Grazing Incidence)", &directF90);
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Grazing-incidence endpoint contribution.");
+                    ImGui::EndDisabled();
+                    ImGui::Unindent();
+                    ImGui::Checkbox("V (Smith Visibility)", &directVisibility);
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Off: use V = 1.");
+                    ImGui::Indent();
+                    ImGui::BeginDisabled(!directVisibility);
+                    ImGui::Checkbox("G (Masking-Shadowing)", &directMasking);
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Off: use G = 1; keep the geometric denominator.");
+                    ImGui::Checkbox("Denominator", &directVisibilityDenominator);
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Off: omit division by 4 * (N dot L) * (N dot view).");
+                    ImGui::EndDisabled();
+                    ImGui::Unindent();
+                    ImGui::Unindent();
+                }
+                ImGui::CheckboxFlags("Indirect Diffuse", &lightingComponents, 4u);
+                ImGui::CheckboxFlags("Indirect Specular", &lightingComponents, 8u);
+                if (ImGui::Button("All")) lightingComponents = 0xF;
+                ImGui::SameLine();
+                if (ImGui::Button("None")) lightingComponents = 0;
+                ImGui::SameLine();
+                ImGui::Text("Mask 0x%X", lightingComponents);
+                if (!raster && ImGui::Checkbox("Inter-object bounces", &interObjectBounces)) {
+                    redrawView(window);
+                }
+            }
+            ImGui::End();
+        }
         ImGui::Render();
+        if (ImGui::GetIO().WantSaveIniSettings) {
+            saveImGuiLayout();
+            ImGui::GetIO().WantSaveIniSettings = false;
+        }
 
         const float view[8]{camera.sy, camera.cy, camera.sp, camera.cp, std::exp2(exposureEV),
-                            1.0f, softClip ? 1.0f : 0.0f, knee};
+                            raster ? 0.0f : 1.0f, softClip ? 1.0f : 0.0f, knee};
+        float scene[39][4]{};
+        if (raster || selectedSphere >= 0) {
+            const auto eye = camera.eye();
+            scene[0][0] = eye.x;
+            scene[0][1] = eye.y;
+            scene[0][2] = eye.z;
+            scene[0][3] = static_cast<float>(selectedSphere);
+            scene[1][0] = directLight.direction.x;
+            scene[1][1] = directLight.direction.y;
+            scene[1][2] = directLight.direction.z;
+            scene[1][3] = static_cast<float>(directSpecularDebugMask());
+            scene[2][0] = directLight.illuminanceLux.x / 1000.0f;
+            scene[2][1] = directLight.illuminanceLux.y / 1000.0f;
+            scene[2][2] = directLight.illuminanceLux.z / 1000.0f;
+            scene[2][3] = static_cast<float>(lightingComponents);
+            for (std::size_t i = 0; i < spheres.size(); ++i) {
+                const auto& ball = spheres[i];
+                auto& geometry = scene[3 + i];
+                geometry[0] = ball.center.x;
+                geometry[1] = ball.center.y;
+                geometry[2] = ball.center.z;
+                geometry[3] = ball.radius;
+                auto& material = scene[3 + spheres.size() + i];
+                material[0] = ball.material.baseColor.x;
+                material[1] = ball.material.baseColor.y;
+                material[2] = ball.material.baseColor.z;
+                material[3] = ball.material.metallic;
+                scene[3 + 2 * spheres.size() + i][0] = ball.material.roughness;
+                scene[3 + 2 * spheres.size() + i][1] = ball.material.ior;
+            }
+        }
+        const bool automationReady = automationRequest &&
+            (!automationCapture || raster ||
+             (!preview && static_cast<unsigned>(frame->samples) >= automationMinSamples));
+        const auto directory = imguiSettingsPath.parent_path();
+        const auto capture = directory / L"viewport.bmp";
+        bool captured = false;
+        static std::vector<ViewportPixel> composed;
+        static unsigned shownMask = 0;
+        static unsigned shownDebug = 0;
+        const unsigned debug = directSpecularDebugMask();
+        if (!raster && (upload || shownMask != lightingComponents || shownDebug != debug)) {
+            composed.resize(frame->pixels.size());
+            const float scale = 1.0f / frame->samples;
+            for (std::size_t i = 0; i < composed.size(); ++i) {
+                const auto& pixel = frame->pixels[i];
+                const auto color = pixel.sum(lightingComponents, debug);
+                composed[i] = {color.x * scale, color.y * scale, color.z * scale,
+                               pixel.hit ? 1.0f : 0.0f};
+            }
+            shownMask = lightingComponents;
+            shownDebug = debug;
+            upload = true;
+        }
         const bool presented = viewport.draw(client.right, client.bottom, view,
-            frame->pixels.data(), frame->size, upload);
+            raster || selectedSphere >= 0 ? scene : nullptr, raster,
+            raster ? nullptr : composed.data(), frame->size, upload,
+            automationReady && automationCapture ? &capture : nullptr, captured);
+        if (automationReady) {
+            std::ofstream reply(directory / L"control.reply");
+            reply << (presented && (!automationCapture || captured) ? "ok" : "error")
+                  << " mode=" << (raster ? "raster" : "path")
+                  << " spp=" << (raster ? 0 : frame->samples)
+                  << " mask=" << std::hex << lightingComponents << std::dec
+                  << " exposure=" << exposureEV << " knee=" << knee
+                  << " softclip=" << softClip << " selected=" << selectedSphere << " bounces=" << interObjectBounces;
+            if (captured) reply << " capture=viewport.bmp";
+            reply << '\n';
+            automationRequest = false;
+        }
 
         EndPaint(window, &paint);
+        if (layoutAppeared) InvalidateRect(window, nullptr, FALSE);
         if (!presented) PostMessageW(window, WM_CLOSE, 0, 0);
         return 0;
     }
     case WM_CLOSE:
+        if (ImGui::GetCurrentContext()) saveImGuiLayout();
         saveWindowPlacement(window);
         DestroyWindow(window);
         return 0;
@@ -605,9 +1036,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
                     L"waltzkin", MB_OK | MB_ICONERROR);
         return 1;
     }
-    if (!sun.load(std::filesystem::path(executable).parent_path().parent_path() /
+    if (!directLight.load(std::filesystem::path(executable).parent_path().parent_path() /
                   L"assets/truehdri/TrueHDRI_EitaiBridge_20190111_1215_LightData.csv")) {
-        MessageBoxW(nullptr, L"Could not load the TrueHDRI sunlight CSV in assets/truehdri.",
+        MessageBoxW(nullptr, L"Could not load the TrueHDRI direct light CSV in assets/truehdri.",
                     L"waltzkin", MB_OK | MB_ICONERROR);
         return 1;
     }
@@ -628,12 +1059,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         return 1;
     }
 
-    if (!viewport.initialize(window, environment)) {
+    const auto shader = std::filesystem::path(executable).parent_path() / L"viewport.hlsl";
+    if (!viewport.initialize(window, environment, shader)) {
         MessageBoxW(window, L"Could not initialize the GPU viewport.",
                     L"waltzkin", MB_OK | MB_ICONERROR);
         DestroyWindow(window);
         return 1;
     }
+    imguiSettingsPath = shader.parent_path() / L"imgui.ini";
+    loadImGuiLayout();
+    SetTimer(window, automationTimer, 100, nullptr);
     std::thread worker(renderWorker, window);
     showWindowAtPreviousPosition(window, showCommand);
     MSG message{};

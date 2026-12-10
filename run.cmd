@@ -17,6 +17,10 @@ cl /nologo /I"%WALTZKIN_IMGUI%" /I"%WALTZKIN_IMGUI%\backends" /std:c++17 /O2 /EH
     "%WALTZKIN_IMGUI%\backends\imgui_impl_win32.cpp" "%WALTZKIN_IMGUI%\backends\imgui_impl_dx11.cpp" ^
     /Fe:waltzkin.exe user32.lib gdi32.lib advapi32.lib d3d11.lib dxgi.lib d3dcompiler.lib /link /SUBSYSTEM:WINDOWS
 if errorlevel 1 exit /b 1
+copy /y "..\src\viewport.hlsl" "viewport.hlsl" >nul
+if errorlevel 1 exit /b 1
+copy /y "..\src\brdf.hlsli" "brdf.hlsli" >nul
+if errorlevel 1 exit /b 1
 if /i "%~1"=="--build-only" exit /b 0
 start "" "%CD%\waltzkin.exe"
 exit /b %errorlevel%
