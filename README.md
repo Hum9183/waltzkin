@@ -1,8 +1,8 @@
 ﻿# waltzkin
 
-CPUパストレーサーとリアルタイムレンダラーで同じシーンを比較するためのWindows向けLookDevプロジェクトです。
+同じシーンをCPUパストレーシングとD3D11ラスタライズで描画し、見た目を比較できるWindows向けレンダラーです。
 
-比較シーンは左から白・18%グレー・黒・クローム、上から粗さ0.10・0.50・0.90の4列×3行です。CPU版は球の映り込みと影を追跡します。ラスタ版はD3D11で球のメッシュを描き、太陽光と影を評価し、TrueHDRIの反射を近似します。どちらも同じカメラ、Skybox、露出、Soft Clipを使います。
+比較シーンは左から白・18%グレー・黒・クローム、上からラフネス0.10・0.50・0.90の4列×3行です。両方式でカメラ、BRDF、TrueHDRIの背景、表示変換を共有します。ラスタ版は指向性ライトと球の影を評価し、TrueHDRIから事前計算した環境光を使います。パストレ版では球同士の間接反射も有効にできます。
 
 ## 起動
 
@@ -18,9 +18,11 @@ VS Codeでは **Ctrl+Shift+B**、PowerShellでは `.\run.cmd` でビルドして
 ## 操作と表示
 
 - **Alt＋左ドラッグ**で回転、**Alt＋中ドラッグ**で平行移動、**Alt＋右ドラッグ**でドリー。
-- 視点を動かすと古い集積を中断し、新しい視点の低解像度パストレを表示します。操作を止めると表示領域の解像度で最大256 sppまで集積します。Skyboxは操作中も表示領域の解像度です。
-- **Post Process** パネルのExposure欄ではCamera EV、Stops、Multiplier（線形倍率）を変更できます。3つの値は連動します。Soft ClipとKneeも調整できます。表示の変更では集積をリセットしません。初期値はCamera EV 14.03、Stops −3.735、Knee 0.80です。
-- **Renderer** パネルで **Rasterization** と **Path Tracing** を選び、D3D11のラスタ版とCPUパストレ版を比較できます。ラスタ版は球同士の映り込みや間接反射を計算しません。
+- **Renderer** のラジオボタンで **Rasterization** と **Path Tracing** を切り替えます。視点とパストレの設定が同じなら、切り替えても集積を再利用します。
+- **Path Tracing** の **Sample limits** で Direct Diffuse、Direct Specular、Indirect Diffuse、Indirect Specular の上限を個別に設定できます。既定は各256 sppで、16〜4096 sppを2倍刻みで選べます。**Inter-object bounces** は既定でオフです。
+- パストレ中に視点を動かすと、新しい視点の低解像度プレビューが表示されます。操作を止めると表示領域の解像度で段階的に集積します。Skyboxは操作中も表示領域の解像度です。
+- **Post Process** の **Exposure** と **Soft Clip** は、見出しのチェックボックスで適用を切り替えます。**Camera EV**、**Stops**、**Multiplier** は同じ露出を連動して編集する欄です。初期値は Camera EV 14.03、Stops −3.735、Soft Clip の Knee 0.80 です。**Reset** で表示設定を初期値に戻します。
+- **Debug** では Diffuse と Specular をそれぞれ一括で切り替え、展開すると Direct と Indirect を個別に選べます。Direct Specular では D、F、V も確認できます。Post Process と Debug の変更では既存の集積を使います。
 
 ## 開発用の操作窓口
 
@@ -36,9 +38,12 @@ waltzkinのウィンドウを開いた状態で、リポジトリのルートか
 .\control.ps1 capture
 .\control.ps1 path
 .\control.ps1 capture 32
+.\control.ps1 samples '2 128'
 ```
 
 `mask` は16進数で、1はDirect Diffuse、2はDirect Specular、4はIndirect Diffuse、8はIndirect Specularです。変更はパネルにも反映されます。コマンドは一つずつ実行し、応答を待ちます。
+
+`samples` の引数は成分番号と上限を空白で区切った文字列です。成分番号は Direct Diffuse から順に0、1、2、3です。上の例では Indirect Diffuse の上限を128 sppに設定します。
 
 `capture` はImGui込みのGPU描画結果を `build/viewport.bmp` に上書き保存します。CPUパストレでは引数で最低サンプル数を指定できます。コマンドと応答も `build/` 内だけでやり取りします。
 
