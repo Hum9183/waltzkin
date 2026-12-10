@@ -1,6 +1,8 @@
 #define NOMINMAX
 #include <windows.h>
 #include <windowsx.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Data.Json.h>
 
 #include "brdf.h"
 #include "environment.h"
@@ -16,6 +18,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <chrono>
 #include <mutex>
 #include <thread>
 #include <string>
@@ -29,6 +32,8 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 #include <fstream>
 #include <cfloat>
 #include <iterator>
+#include <optional>
+#include <future>
 #include <sstream>
 
 namespace {
@@ -58,11 +63,13 @@ void showWindowAtPreviousPosition(HWND window, int showCommand)
     ShowWindow(window, showCommand);
 }
 
-Environment environment;
 Viewport viewport;
 std::filesystem::path imguiSettingsPath;
+std::filesystem::path assetsDirectory;
+std::filesystem::path renderCacheDirectory;
 constexpr UINT_PTR automationTimer = 42;
 bool automationRequest = false;
+bool automationWaitingForEnvironment = false;
 bool automationCapture = false;
 unsigned automationMinSamples = 0;
 
@@ -86,9 +93,23 @@ void saveImGuiLayout()
     const char* layout = ImGui::SaveIniSettingsToMemory(&size);
     output.write(layout, static_cast<std::streamsize>(size));
 }
-constexpr float referenceExposureEV = -3.735f;
-constexpr float referenceCameraEV = 14.03f;
+constexpr float referenceCameraEV = 10.295f;
+
+struct EnvironmentPreset {
+    std::string name;
+    std::string id;
+    std::filesystem::path hdr;
+    std::filesystem::path lightData;
+    float cameraEV;
+    float yawDegrees = 0.0f, pitchDegrees = 0.0f;
+
+    float initialStops() const { return referenceCameraEV - cameraEV; }
+};
+std::vector<EnvironmentPreset> environmentPresets;
+std::size_t activeEnvironment = 0;
 constexpr float pi = 3.14159265358979323846f;
+constexpr float minExposureStops = -10.0f;
+constexpr float maxExposureStops = 12.0f;
 
 enum class RenderMode { Rasterization, PathTracing };
 RenderMode renderMode = RenderMode::PathTracing;
@@ -120,7 +141,11 @@ int filteredSpecularSampleCount()
 bool softClip = true;
 using SampleLimits = std::array<int, 4>;
 SampleLimits sampleLimits{256, 256, 256, 256};
+constexpr int cameraAaOptions[]{4, 16, 64};
+int cameraAaSamples = cameraAaOptions[0];
 int targetSamples = 256;
+
+bool setCameraAa(HWND window, int samples);
 unsigned lightingComponents = 0xF;
 constexpr unsigned diffuseComponents = 1u | 4u;
 constexpr unsigned specularComponents = 2u | 8u;
@@ -134,8 +159,9 @@ bool directVisibilityDenominator = true;
 bool directF0 = true;
 bool directF90 = true;
 bool interObjectBounces = false;
+bool shadowsEnabled = true;
 bool exposureEnabled = true;
-float exposureEV = referenceExposureEV;
+float exposureEV = 0.0f;
 float knee = 0.8f;
 
 unsigned visibleLightingComponents()
@@ -155,11 +181,52 @@ waltzkin::Vec3 cross(waltzkin::Vec3 a, waltzkin::Vec3 b)
     return {a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x};
 }
 
-float random01(std::uint32_t& state)
+std::uint32_t randomBits(std::uint32_t& state)
 {
     state = state * 747796405u + 2891336453u;
     const auto word = ((state >> ((state >> 28) + 4)) ^ state) * 277803737u;
-    return ((word ^ (word >> 22)) >> 8) * (1.0f / 16777216.0f);
+    return word ^ (word >> 22);
+}
+
+float random01(std::uint32_t& state)
+{
+    return (randomBits(state) >> 8) * (1.0f / 16777216.0f);
+}
+
+struct IndirectSample {
+    bool environment;
+    float u, v;
+};
+
+IndirectSample indirectSobolSample(unsigned index, std::uint32_t pixelSeed, unsigned active,
+                                  bool hasEnvironment, unsigned cameraSample, unsigned cameraSampleCount)
+{
+    // Alternate between the environment and BRDF. Within BRDF samples,
+    // alternate lobes when both are active.
+    const bool environment = hasEnvironment && (index & 1u) != 0;
+    const unsigned techniqueIndex = index / (hasEnvironment ? 2u : 1u);
+    const bool bothLobes = (active & 12u) == 12u;
+    const unsigned localIndex = !environment && bothLobes ? techniqueIndex / 2u : techniqueIndex;
+    // Interleave camera rays in the same directional sequence so their combined
+    // samples cover the domain as one Sobol net. Shuffle which ray gets each lane.
+    const unsigned lane = cameraSample ^ (pixelSeed & (cameraSampleCount - 1u));
+    const unsigned sequenceIndex = localIndex * cameraSampleCount + lane;
+    const unsigned sequence = environment ? 1u : bothLobes ? 2u + (techniqueIndex & 1u) : 4u;
+
+    // The first two Sobol dimensions, digitally shifted per pixel and sequence.
+    std::uint32_t seed = pixelSeed ^ (sequence * 0x9e3779b9u);
+    std::uint32_t x = randomBits(seed), y = randomBits(seed);
+    std::uint32_t directionX = 1u << 31, directionY = directionX;
+    for (unsigned bits = sequenceIndex ^ (sequenceIndex >> 1); bits != 0; bits >>= 1) {
+        if (bits & 1u) {
+            x ^= directionX;
+            y ^= directionY;
+        }
+        directionX >>= 1;
+        directionY ^= directionY >> 1;
+    }
+    constexpr float unit = 1.0f / 16777216.0f;
+    return {environment, (x >> 8) * unit, (y >> 8) * unit};
 }
 
 float yaw = pi, pitch = 0, distanceToSphere = 5.5f;
@@ -198,7 +265,22 @@ void redrawView(HWND window)
     InvalidateRect(window, nullptr, FALSE);
 }
 
+bool setCameraAa(HWND window, int samples)
+{
+    if (std::find(std::begin(cameraAaOptions), std::end(cameraAaOptions), samples) == std::end(cameraAaOptions)) {
+        return false;
+    }
+    if (cameraAaSamples == samples) return true;
+    cameraAaSamples = samples;
+    for (auto& limit : sampleLimits) limit = std::max(limit, cameraAaSamples);
+    targetSamples = *std::max_element(sampleLimits.begin(), sampleLimits.end());
+    redrawView(window);
+    return true;
+}
+
 void selectSphere(HWND window, int x, int y);
+bool switchEnvironment(HWND window, std::size_t index);
+bool environmentPending();
 
 void pollAutomation(HWND window)
 {
@@ -221,6 +303,15 @@ void pollAutomation(HWND window)
     automationMinSamples = 0;
     if (action == "raster" || action == "path") {
         renderMode = action == "raster" ? RenderMode::Rasterization : RenderMode::PathTracing;
+    } else if (action == "environment") {
+        std::string id;
+        args >> id;
+        const auto preset = std::find_if(std::begin(environmentPresets), std::end(environmentPresets),
+            [&id](const EnvironmentPreset& item) { return id == item.id; });
+        valid = preset != std::end(environmentPresets) &&
+            switchEnvironment(window, static_cast<std::size_t>(preset - std::begin(environmentPresets)));
+        automationWaitingForEnvironment = valid && environmentPending() &&
+            static_cast<std::size_t>(preset - std::begin(environmentPresets)) != activeEnvironment;
     } else if (action == "filteredspecular") {
         int value;
         if ((args >> value) && (value == 0 || value == 1)) {
@@ -282,7 +373,7 @@ void pollAutomation(HWND window)
         else valid = false;
     } else if (action == "exposure") {
         float value;
-        if ((args >> value) && value >= -10 && value <= 3) exposureEV = value;
+        if ((args >> value) && value >= minExposureStops && value <= maxExposureStops) exposureEV = value;
         else valid = false;
     } else if (action == "exposureenabled") {
         int value;
@@ -296,6 +387,15 @@ void pollAutomation(HWND window)
         int value;
         if ((args >> value) && (value == 0 || value == 1)) softClip = value != 0;
         else valid = false;
+    } else if (action == "shadows") {
+        int value;
+        if ((args >> value) && (value == 0 || value == 1)) {
+            const bool enabled = value != 0;
+            if (shadowsEnabled != enabled) {
+                shadowsEnabled = enabled;
+                redrawView(window);
+            }
+        } else valid = false;
     } else if (action == "bounces") {
         int value;
         if ((args >> value) && (value == 0 || value == 1)) {
@@ -307,10 +407,13 @@ void pollAutomation(HWND window)
         int x, y;
         if (args >> x >> y) selectSphere(window, x, y);
         else valid = false;
+    } else if (action == "cameraaa") {
+        int value;
+        valid = (args >> value) && setCameraAa(window, value);
     } else if (action == "samples") {
         unsigned term;
         int value;
-        if ((args >> term >> value) && term < sampleLimits.size() && value >= 16 &&
+        if ((args >> term >> value) && term < sampleLimits.size() && value >= std::max(16, cameraAaSamples) &&
             value <= 4096 && (value & (value - 1)) == 0) {
             sampleLimits[term] = value;
             targetSamples = *std::max_element(sampleLimits.begin(), sampleLimits.end());
@@ -386,10 +489,11 @@ const Sphere* intersectScene(waltzkin::Vec3 origin, waltzkin::Vec3 ray,
 }
 
 const Sphere* primaryHit(int x, int y, int imageSize, const Camera& camera,
-                         waltzkin::Vec3& normal, waltzkin::Vec3& wo, waltzkin::Vec3& position)
+                         waltzkin::Vec3& normal, waltzkin::Vec3& wo, waltzkin::Vec3& position,
+                         float subpixelX = 0.5f, float subpixelY = 0.5f)
 {
-    const float dx = 2.0f * (x + 0.5f) / imageSize - 1.0f;
-    const float dy = 1.0f - 2.0f * (y + 0.5f) / imageSize;
+    const float dx = 2.0f * (x + subpixelX) / imageSize - 1.0f;
+    const float dy = 1.0f - 2.0f * (y + subpixelY) / imageSize;
     const float invLength = 1.0f / std::sqrt(dx * dx + dy * dy + 1.0f);
     const auto ray = camera.rotate(dx * invLength, dy * invLength, invLength);
     wo = {-ray.x, -ray.y, -ray.z};
@@ -425,6 +529,8 @@ struct DirectLight {
     waltzkin::Vec3 direction{}, tangent{}, bitangent{};
     waltzkin::Vec3 illuminanceLux{};
     static constexpr float angularRadius = 0.265f * pi / 180.0f;
+
+    bool enabled() const { return illuminanceLux.x + illuminanceLux.y + illuminanceLux.z > 0.0f; }
 
     bool load(const std::filesystem::path& path)
     {
@@ -474,7 +580,177 @@ struct DirectLight {
     }
 };
 
-DirectLight directLight;
+struct EnvironmentRotation {
+    float sy, cy, sp, cp;
+
+    waltzkin::Vec3 toEnvironment(waltzkin::Vec3 direction) const
+    {
+        const float z = cp * direction.z - sp * direction.y;
+        return {cy * direction.x + sy * z, cp * direction.y + sp * direction.z,
+                -sy * direction.x + cy * z};
+    }
+
+    waltzkin::Vec3 toWorld(waltzkin::Vec3 direction) const
+    {
+        const float z = sy * direction.x + cy * direction.z;
+        return {cy * direction.x - sy * direction.z, cp * direction.y - sp * z,
+                sp * direction.y + cp * z};
+    }
+};
+
+struct EnvironmentLighting {
+    Environment sky;
+    DirectLight direct;
+    Viewport::EnvironmentTextures textures;
+    EnvironmentRotation rotation{};
+};
+std::vector<std::optional<EnvironmentLighting>> environments;
+std::future<std::optional<EnvironmentLighting>> pendingEnvironment;
+std::size_t pendingEnvironmentIndex = 0;
+bool environmentLoadFailed = false;
+
+bool environmentPending() { return pendingEnvironment.valid(); }
+
+bool loadEnvironmentPresets()
+{
+    std::ifstream file(assetsDirectory / L"environments.json", std::ios::binary);
+    if (!file) return false;
+    const std::string json{std::istreambuf_iterator<char>(file), {}};
+    namespace jsonApi = winrt::Windows::Data::Json;
+    try {
+        const auto entries = jsonApi::JsonArray::Parse(winrt::to_hstring(json));
+        for (const auto& entry : entries) {
+            const auto object = entry.GetObject();
+            EnvironmentPreset preset;
+            preset.id = winrt::to_string(object.GetNamedString(L"id"));
+            preset.name = winrt::to_string(object.GetNamedString(L"name"));
+            preset.hdr = std::wstring_view(object.GetNamedString(L"hdr"));
+            preset.lightData = std::wstring_view(object.GetNamedString(L"lightData", L""));
+            preset.cameraEV = static_cast<float>(object.GetNamedNumber(L"cameraEV", referenceCameraEV));
+            preset.yawDegrees = static_cast<float>(object.GetNamedNumber(L"yawDegrees", 0.0));
+            preset.pitchDegrees = static_cast<float>(object.GetNamedNumber(L"pitchDegrees", 0.0));
+            if (preset.id.empty() || preset.id.find_first_of(" \t\r\n") != std::string::npos || preset.name.empty() ||
+                !std::isfinite(preset.cameraEV) ||
+                !std::isfinite(preset.yawDegrees) || !std::isfinite(preset.pitchDegrees) ||
+                preset.initialStops() < minExposureStops || preset.initialStops() > maxExposureStops ||
+                preset.hdr.extension() != L".hdr" || (!preset.lightData.empty() && preset.lightData.extension() != L".csv") ||
+                std::any_of(environmentPresets.begin(), environmentPresets.end(),
+                    [&preset](const EnvironmentPreset& existing) { return existing.id == preset.id; })) return false;
+            environmentPresets.push_back(std::move(preset));
+        }
+    } catch (const winrt::hresult_error&) {
+        return false;
+    }
+    environments.resize(environmentPresets.size());
+    return !environments.empty();
+}
+
+std::filesystem::path environmentCacheKey(const std::filesystem::path& hdr)
+{
+    std::error_code error;
+    const auto path = std::filesystem::canonical(hdr, error);
+    if (error) return {};
+    const auto size = std::filesystem::file_size(path, error);
+    if (error) return {};
+    const auto modified = std::filesystem::last_write_time(path, error);
+    if (error) return {};
+
+    std::uint64_t hash = 14695981039346656037ull;
+    for (const wchar_t character : path.native()) {
+        hash ^= static_cast<std::uint16_t>(character);
+        hash *= 1099511628211ull;
+    }
+    // Advance the version when HDR decoding changes.
+    return renderCacheDirectory / (L"env-v1-" + std::to_wstring(hash) + L"-" +
+        std::to_wstring(size) + L"-" + std::to_wstring(modified.time_since_epoch().count()));
+}
+
+std::optional<EnvironmentLighting> prepareEnvironment(std::size_t index)
+{
+    const auto& preset = environmentPresets[index];
+    const auto hdr = assetsDirectory / preset.hdr;
+    const auto key = environmentCacheKey(hdr);
+    auto decoded = key;
+    auto filtered = key;
+    if (!key.empty()) {
+        decoded += L".rgb";
+        // Advance this version when environment filtering changes.
+        filtered += L".ibl-v2";
+    }
+    EnvironmentLighting lighting;
+    if ((!preset.lightData.empty() && !lighting.direct.load(assetsDirectory / preset.lightData)) ||
+        !lighting.sky.load(hdr, decoded) || !viewport.prepareEnvironment(lighting.sky, filtered, lighting.textures)) {
+        return std::nullopt;
+    }
+    const float environmentYaw = std::remainder(preset.yawDegrees, 360.0f) * (pi / 180.0f);
+    const float environmentPitch = std::remainder(preset.pitchDegrees, 360.0f) * (pi / 180.0f);
+    lighting.rotation = {std::sin(environmentYaw), std::cos(environmentYaw),
+                         std::sin(environmentPitch), std::cos(environmentPitch)};
+    auto& light = lighting.direct;
+    light.direction = lighting.rotation.toWorld(light.direction);
+    light.tangent = lighting.rotation.toWorld(light.tangent);
+    light.bitangent = lighting.rotation.toWorld(light.bitangent);
+    return lighting;
+}
+
+bool environmentAvailable(std::size_t index)
+{
+    if (environments[index]) return true;
+    const auto& preset = environmentPresets[index];
+    std::error_code error;
+    return std::filesystem::is_regular_file(assetsDirectory / preset.hdr, error) &&
+           (preset.lightData.empty() || std::filesystem::is_regular_file(assetsDirectory / preset.lightData, error));
+}
+
+void applyEnvironment(std::size_t index)
+{
+    viewport.setEnvironment(environments[index]->textures);
+    activeEnvironment = index;
+    exposureEV = environmentPresets[index].initialStops();
+}
+
+bool switchEnvironment(HWND window, std::size_t index)
+{
+    if (index == activeEnvironment) return true;
+    if (environmentPending()) return pendingEnvironmentIndex == index;
+    if (environments[index]) {
+        applyEnvironment(index);
+        redrawView(window);
+        return true;
+    }
+    pendingEnvironmentIndex = index;
+    try {
+        pendingEnvironment = std::async(std::launch::async, prepareEnvironment, index);
+    } catch (const std::system_error&) {
+        return false;
+    }
+    InvalidateRect(window, nullptr, FALSE);
+    return true;
+}
+
+void finishEnvironmentSwitch(HWND window)
+{
+    if (!environmentPending() || pendingEnvironment.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    std::optional<EnvironmentLighting> lighting;
+    try {
+        lighting = pendingEnvironment.get();
+    } catch (const std::exception&) {
+        // Keep the active environment if preparation fails.
+    }
+    environmentLoadFailed = !lighting;
+    if (lighting) {
+        environments[pendingEnvironmentIndex] = std::move(lighting);
+        applyEnvironment(pendingEnvironmentIndex);
+        redrawView(window);
+    } else {
+        if (automationWaitingForEnvironment) {
+            std::ofstream(imguiSettingsPath.parent_path() / L"control.reply") << "error could not load environment\n";
+            automationRequest = false;
+        }
+        InvalidateRect(window, nullptr, FALSE);
+    }
+    automationWaitingForEnvironment = false;
+}
 
 waltzkin::Vec3 selectBrdf(const waltzkin::Material& material, waltzkin::Vec3 n,
                           waltzkin::Vec3 wi, waltzkin::Vec3 wo, unsigned lobes)
@@ -511,13 +787,18 @@ struct Lighting {
     // D on/off times four visibility variants. Each pair stores the weighted
     // Schlick endpoints, so F0/F90 can be recombined after sampling.
     std::array<float, 16> directSpecular{};
-    const waltzkin::Material* material = nullptr;
-    bool hit = false;
+    std::array<waltzkin::Vec3, 8> directSpecularF0{};
+    float coverage = 0.0f;
 
     void add(const Lighting& other)
     {
         for (std::size_t i = 0; i < directSpecular.size(); ++i)
             directSpecular[i] += other.directSpecular[i];
+        for (std::size_t i = 0; i < directSpecularF0.size(); ++i) {
+            directSpecularF0[i].x += other.directSpecularF0[i].x;
+            directSpecularF0[i].y += other.directSpecularF0[i].y;
+            directSpecularF0[i].z += other.directSpecularF0[i].z;
+        }
         for (std::size_t i = 0; i < terms.size(); ++i) {
             terms[i].x += other.terms[i].x;
             terms[i].y += other.terms[i].y;
@@ -530,20 +811,18 @@ struct Lighting {
         waltzkin::Vec3 result{};
         for (std::size_t i = 0; i < terms.size(); ++i) {
             if ((mask & (1u << i)) == 0) continue;
-            if (i == 1 && material && debug != 7u) {
+            if (i == 1 && debug != 7u) {
                 const unsigned visibility = (debug & 16u) ? 3u : (debug >> 5) & 3u;
                 const unsigned index = ((debug & 8u ? 4u : 0u) + visibility) * 2u;
                 const unsigned fresnel = debug & 7u;
-                const float base = fresnel == 0 || (fresnel & 1u) ? directSpecular[index] : 0;
                 const float grazing = fresnel == 0 || (fresnel & 2u) ? directSpecular[index+1] : 0;
-                const float ratio = (material->ior-1)/(material->ior+1);
-                const auto channel = [&](float color) {
-                    const float f0 = (1-material->metallic)*ratio*ratio + material->metallic*color;
-                    return base * (fresnel ? f0 : 1.0f) + grazing;
-                };
-                result.x += channel(material->baseColor.x) * directLight.illuminanceLux.x;
-                result.y += channel(material->baseColor.y) * directLight.illuminanceLux.y;
-                result.z += channel(material->baseColor.z) * directLight.illuminanceLux.z;
+                const float unweightedBase = directSpecular[index];
+                const auto base = fresnel == 0 ? waltzkin::Vec3{unweightedBase, unweightedBase, unweightedBase}
+                    : (fresnel & 1u) ? directSpecularF0[index / 2] : waltzkin::Vec3{};
+                const auto lux = environments[activeEnvironment]->direct.illuminanceLux;
+                result.x += (base.x + grazing) * lux.x;
+                result.y += (base.y + grazing) * lux.y;
+                result.z += (base.z + grazing) * lux.z;
                 continue;
             }
             result.x += terms[i].x;
@@ -554,25 +833,44 @@ struct Lighting {
     }
 };
 
-Lighting traceSurface(waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
-                        const waltzkin::Material& material, bool specular, int depth, std::uint32_t& rng,
-                        bool allowBounces, bool cacheDirect = false, unsigned active = 0xFu)
+waltzkin::Vec3 sampleVisibleGgx(waltzkin::Vec3 view, float alpha, float u, float phi)
 {
+    // Stretch the view to the unit hemisphere, then sample its visible projection.
+    waltzkin::Vec3 stretched{alpha * view.x, alpha * view.y, view.z};
+    const float inverseLength = 1.0f / std::sqrt(dot(stretched, stretched));
+    stretched = {stretched.x * inverseLength, stretched.y * inverseLength, stretched.z * inverseLength};
+    const float xySquared = stretched.x * stretched.x + stretched.y * stretched.y;
+    const auto tangent = xySquared > 0.0f
+        ? waltzkin::Vec3{-stretched.y / std::sqrt(xySquared), stretched.x / std::sqrt(xySquared), 0.0f}
+        : waltzkin::Vec3{1, 0, 0};
+    const auto bitangent = cross(stretched, tangent);
+    const float radius = std::sqrt(u);
+    const float x = radius * std::cos(phi);
+    const float diskY = radius * std::sin(phi);
+    const float blend = 0.5f * (1.0f + stretched.z);
+    const float y = (1.0f - blend) * std::sqrt(std::max(0.0f, 1.0f - x*x)) + blend * diskY;
+    const float z = std::sqrt(std::max(0.0f, 1.0f - x*x - y*y));
+    waltzkin::Vec3 halfway{
+        alpha * (x*tangent.x + y*bitangent.x + z*stretched.x),
+        alpha * (x*tangent.y + y*bitangent.y + z*stretched.y),
+        std::max(0.0f, y*bitangent.z + z*stretched.z)
+    };
+    const float inverseHalfwayLength = 1.0f / std::sqrt(dot(halfway, halfway));
+    return {halfway.x * inverseHalfwayLength, halfway.y * inverseHalfwayLength, halfway.z * inverseHalfwayLength};
+}
+
+Lighting traceSurface(const EnvironmentLighting& lighting, waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
+                        const waltzkin::Material& material, bool specular, int depth, std::uint32_t& rng,
+                        bool allowBounces, bool castShadows, bool cacheDirect = false, unsigned active = 0xFu,
+                        const IndirectSample* indirectSample = nullptr)
+{
+    const auto& directLight = lighting.direct;
 
     if ((active & 12u) == 4u) specular = false;
     if ((active & 12u) == 8u) specular = true;
-    // Sample the active indirect lobes.
-    const auto axis = std::abs(normal.y) < 0.99f
-    ? waltzkin::Vec3{0, 1, 0} : waltzkin::Vec3{1, 0, 0};
-    auto tangent = cross(axis, normal);
-    const float invLength = 1.0f / std::sqrt(dot(tangent, tangent));
-    tangent = {tangent.x * invLength, tangent.y * invLength, tangent.z * invLength};
-    const auto bitangent = cross(normal, tangent);
-    const float alpha = material.roughness * material.roughness;
-    const float alphaSquared = alpha * alpha;
     Lighting color{};
-    const float u = random01(rng);
-    const float phi = 2.0f * pi * random01(rng);
+    const float u = indirectSample ? indirectSample->u : random01(rng);
+    const float azimuthSample = indirectSample ? indirectSample->v : random01(rng);
     // Sample the direct light explicitly. Uniform projected-disk sampling gives
     // L / pdf = perpendicular illuminance / cos(angle from the light axis).
     const float directU = random01(rng);
@@ -586,7 +884,8 @@ Lighting traceSurface(waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::
                                 position.z + offset * normal.z};
     waltzkin::Vec3 blockerNormal{}, blockerPosition{};
     const float directCosine = dot(normal, directDirection);
-    if ((active & 3u) && directCosine > 0.0f && !intersectScene(origin, directDirection, blockerNormal, blockerPosition)) {
+    if ((active & 3u) && directLight.enabled() && directCosine > 0.0f &&
+        (!castShadows || !intersectScene(origin, directDirection, blockerNormal, blockerPosition))) {
 
         // L1000 HDRI stores 1000 cd/m^2 as 1. Apply the same scale to lux.
         const float weight = directCosine / (1000.0f * axialCosine);
@@ -620,19 +919,39 @@ Lighting traceSurface(waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::
         }
     }
     if (depth == 0 || (active & 12u) == 0) return color;
-    const float z = specular ? std::sqrt((1.0f-u)/(1.0f+(alphaSquared-1.0f)*u))
-                             : std::sqrt(1.0f-u);
-    const float r = std::sqrt(std::max(0.0f, 1.0f-z*z));
-    const float localX = r * std::cos(phi), localY = r * std::sin(phi);
-    waltzkin::Vec3 wi{
-        tangent.x*localX + bitangent.x*localY + normal.x*z,
-        tangent.y*localX + bitangent.y*localY + normal.y*z,
-        tangent.z*localX + bitangent.z*localY + normal.z*z
-    };
-    if (specular) {
-        const float twiceDot = 2.0f * dot(wo, wi);
-        if (twiceDot <= 0.0f) return color;
-        wi = {twiceDot*wi.x-wo.x, twiceDot*wi.y-wo.y, twiceDot*wi.z-wo.z};
+    const float roughness = std::clamp(material.roughness, 0.045f, 1.0f);
+    const float alpha = roughness * roughness;
+    const float alphaSquared = alpha * alpha;
+    const float nDotView = std::clamp(dot(normal, wo), 0.0f, 1.0f);
+    const float environmentProbability = lighting.sky.hasImportanceDistribution() ? 0.5f : 0.0f;
+    const bool sampleEnvironment = indirectSample ? indirectSample->environment : random01(rng) < environmentProbability;
+    waltzkin::Vec3 wi;
+    float environmentPdf = 0.0f;
+    if (sampleEnvironment) {
+        wi = lighting.rotation.toWorld(lighting.sky.sampleDirection(u, azimuthSample, environmentPdf));
+    } else {
+        const auto axis = std::abs(normal.y) < 0.99f
+            ? waltzkin::Vec3{0, 1, 0} : waltzkin::Vec3{1, 0, 0};
+        auto tangent = cross(axis, normal);
+        const float invLength = 1.0f / std::sqrt(dot(tangent, tangent));
+        tangent = {tangent.x * invLength, tangent.y * invLength, tangent.z * invLength};
+        const auto bitangent = cross(normal, tangent);
+        const float phi = 2.0f * pi * azimuthSample;
+        waltzkin::Vec3 local;
+        if (specular) {
+            local = sampleVisibleGgx({dot(tangent, wo), dot(bitangent, wo), nDotView}, alpha, u, phi);
+        } else {
+            const float radius = std::sqrt(u);
+            local = {radius * std::cos(phi), radius * std::sin(phi), std::sqrt(1.0f-u)};
+        }
+        wi = {tangent.x*local.x + bitangent.x*local.y + normal.x*local.z,
+              tangent.y*local.x + bitangent.y*local.y + normal.y*local.z,
+              tangent.z*local.x + bitangent.z*local.y + normal.z*local.z};
+        if (specular) {
+            const float twiceDot = 2.0f * dot(wo, wi);
+            if (twiceDot <= 0.0f) return color;
+            wi = {twiceDot*wi.x-wo.x, twiceDot*wi.y-wo.y, twiceDot*wi.z-wo.z};
+        }
     }
     const float cosine = dot(normal, wi);
     if (cosine <= 0.0f) return color;
@@ -640,19 +959,29 @@ Lighting traceSurface(waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::
     const waltzkin::Vec3 sum{wi.x+wo.x, wi.y+wo.y, wi.z+wo.z};
     const float length = std::sqrt(dot(sum, sum));
     const float nDotH = std::clamp(dot(normal, sum) / length, 0.0f, 1.0f);
-    const float h2 = nDotH * nDotH;
-    const float d = (1.0f-h2) + alphaSquared*h2;
-    const float ggxPdf = (alphaSquared / (pi*d*d)) * nDotH / (2.0f*length);
-    const float pdf = (active & 12u) == 4u ? cosine/pi
-                    : (active & 12u) == 8u ? ggxPdf : 0.5f * (cosine/pi + ggxPdf);
+    // VNDF divided by the reflection Jacobian. Algebraically cancel V dot H
+    // and evaluate G1 / (4 * N dot V) without dividing by a grazing cosine.
+    const float smithRoot = std::sqrt(alphaSquared + (1.0f-alphaSquared)*nDotView*nDotView);
+    const float ggxPdf = waltzkin::ggxDistributionValue(nDotH, alphaSquared) /
+                         (2.0f * (nDotView + smithRoot));
+    const float brdfPdf = (active & 12u) == 4u ? cosine/pi
+                        : (active & 12u) == 8u ? ggxPdf : 0.5f * (cosine/pi + ggxPdf);
 
     waltzkin::Vec3 nextNormal{}, nextPosition{};
     // In comparison mode, sample the environment without tracing object reflections.
     const Sphere* hit = allowBounces ? intersectScene(origin, wi, nextNormal, nextPosition) : nullptr;
+    if (hit && sampleEnvironment) return color;
+    float pdf = (1.0f - environmentProbability) * brdfPdf;
+    // Only sky hits can be generated by both techniques. Object paths continue via the BRDF.
+    if (!hit && environmentProbability > 0.0f) {
+        if (!sampleEnvironment) environmentPdf = lighting.sky.directionPdf(lighting.rotation.toEnvironment(wi));
+        pdf += environmentProbability * environmentPdf;
+    }
+    if (pdf <= 0.0f) return color;
     const auto radiance = hit
-        ? traceSurface(nextPosition, nextNormal, {-wi.x, -wi.y, -wi.z},
-                       hit->material, random01(rng) < 0.5f, depth - 1, rng, allowBounces).sum(0xF)
-        : environment.sample(wi);
+        ? traceSurface(lighting, nextPosition, nextNormal, {-wi.x, -wi.y, -wi.z},
+                       hit->material, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows).sum(0xF)
+        : lighting.sky.sample(lighting.rotation.toEnvironment(wi));
     const float weight = cosine / pdf;
     for (unsigned i = 0; i < 2; ++i) {
         if ((active & (4u << i)) == 0) continue;
@@ -663,30 +992,54 @@ Lighting traceSurface(waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::
     return color;
 }
 
-Lighting sampleSurface(waltzkin::Vec3 position, waltzkin::Vec3 normal,
+Lighting sampleSurface(const EnvironmentLighting& lighting, waltzkin::Vec3 position, waltzkin::Vec3 normal,
                             waltzkin::Vec3 wo, const waltzkin::Material& material,
-                            int firstSample, int sampleCount, std::uint32_t& rng, bool allowBounces, unsigned active = 0xFu)
+                            int firstSample, int sampleCount, std::uint32_t pixelSeed, std::uint32_t& rng,
+                            bool allowBounces, bool castShadows, unsigned active = 0xFu,
+                            unsigned cameraSample = 0, unsigned cameraSampleCount = 1)
 {
     constexpr int maxBounces = 8;
     Lighting sum{};
-    sum.hit = true;
-    sum.material = &material;
+    const bool hasEnvironment = lighting.sky.hasImportanceDistribution();
     for (int sample = 0; sample < sampleCount; ++sample) {
-        const auto color = traceSurface(position, normal, wo, material,
-                                        (firstSample + sample) % 2 == 0, maxBounces, rng, allowBounces, true, active);
+        const auto index = static_cast<unsigned>(firstSample + sample);
+        const bool progressiveSobol = sampleCount >= 4;
+        const unsigned brdfIndex = progressiveSobol && hasEnvironment ? index / 2u : index;
+        const bool specular = sampleCount == 1 ? random01(rng) < 0.5f : (brdfIndex & 1u) == 0;
+        const auto direction = indirectSobolSample(index, pixelSeed, active, hasEnvironment,
+                                                   cameraSample, cameraSampleCount);
+        const auto color = traceSurface(lighting, position, normal, wo, material,
+                                        specular, maxBounces, rng, allowBounces, castShadows, true, active,
+                                        progressiveSobol ? &direction : nullptr);
         sum.add(color);
     }
+    // Apply the material before combining camera samples that can hit different spheres.
+    if (active & 2u) {
+        const float ratio = (material.ior-1)/(material.ior+1);
+        const float dielectric = (1-material.metallic)*ratio*ratio;
+        const auto base = material.baseColor;
+        for (std::size_t i = 0; i < sum.directSpecularF0.size(); ++i) {
+            const float weight = sum.directSpecular[2*i];
+            sum.directSpecularF0[i] = {weight*(dielectric + material.metallic*base.x),
+                weight*(dielectric + material.metallic*base.y), weight*(dielectric + material.metallic*base.z)};
+        }
+    }
+    sum.coverage = 1.0f;
     return sum;
 }
 
 constexpr UINT frameReady = WM_APP + 1;
+constexpr UINT changeEnvironment = WM_APP + 2;
 
 struct RenderJob {
+    const EnvironmentLighting* lighting = nullptr;
     SampleLimits limits{};
     bool allowBounces = false;
+    bool castShadows = true;
     Camera camera{};
     int size = 0;
     int samples = 0;
+    int cameraSamples = 1;
     unsigned revision = 0;
 };
 
@@ -721,26 +1074,36 @@ void renderWorker(HWND window)
         const auto pixelCount = static_cast<std::size_t>(job.size) * job.size;
         struct SurfacePixel {
             std::size_t index;
-            waltzkin::Vec3 normal, wo, position;
-            Lighting sum;
-            std::uint32_t randomState;
-            const Sphere* sphere;
+            std::uint64_t hits = 0;
+            Lighting sum{};
+        };
+        const int cameraSampleCount = job.cameraSamples;
+        const int grid = static_cast<int>(std::sqrt(cameraSampleCount));
+        const auto traceCameraSample = [&](int x, int y, int sample, waltzkin::Vec3& normal,
+                                           waltzkin::Vec3& wo, waltzkin::Vec3& position) {
+            return primaryHit(x, y, job.size, job.camera, normal, wo, position,
+                              (sample % grid + 0.5f) / grid, (sample / grid + 0.5f) / grid);
         };
         std::vector<SurfacePixel> surfaces;
         const std::vector<Lighting> transparent(pixelCount);
         for (int y = 0; y < job.size && viewRevision == job.revision; ++y) {
             for (int x = 0; x < job.size; ++x) {
                 const auto index = static_cast<std::size_t>(y) * job.size + x;
-                waltzkin::Vec3 normal{}, wo{}, position{};
-                if (const Sphere* sphere = primaryHit(x, y, job.size, job.camera, normal, wo, position)) {
-                    surfaces.push_back({index, normal, wo, position, {}, static_cast<std::uint32_t>(index), sphere});
+                SurfacePixel pixel{index};
+                for (int sample = 0; sample < cameraSampleCount; ++sample) {
+                    waltzkin::Vec3 normal{}, wo{}, position{};
+                    if (traceCameraSample(x, y, sample, normal, wo, position)) {
+                        pixel.hits |= std::uint64_t{1} << sample;
+                        pixel.sum.coverage += 1.0f / cameraSampleCount;
+                    }
                 }
+                if (pixel.sum.coverage > 0.0f) surfaces.push_back(std::move(pixel));
             }
         }
 
-        // Publish each completed pass. Start with both BRDF sampling lobes.
+        // Each full pass divides the existing spp budget across the camera rays.
         for (int done = 0; done < job.samples && viewRevision == job.revision;) {
-            const int batch = job.samples <= 8 ? job.samples : std::min(std::max(2, done), 16);
+            const int batch = std::min(job.samples - done, std::max(16, cameraSampleCount));
             const int total = done + batch;
             unsigned active = 0;
             for (unsigned i = 0; i < job.limits.size(); ++i) {
@@ -751,10 +1114,18 @@ void renderWorker(HWND window)
 
             for (auto& pixel : surfaces) {
                 if (viewRevision != job.revision) break;
-                const auto batchSum = sampleSurface(pixel.position, pixel.normal, pixel.wo, pixel.sphere->material, done, batch, pixel.randomState, job.allowBounces, active);
-                pixel.sum.add(batchSum);
-                pixel.sum.hit = true;
-                pixel.sum.material = &pixel.sphere->material;
+                const int x = static_cast<int>(pixel.index % job.size);
+                const int y = static_cast<int>(pixel.index / job.size);
+                const auto seed = static_cast<std::uint32_t>(pixel.index);
+                for (int sample = 0; sample < cameraSampleCount; ++sample) {
+                    if ((pixel.hits & (std::uint64_t{1} << sample)) == 0) continue;
+                    waltzkin::Vec3 normal{}, wo{}, position{};
+                    const auto* sphere = traceCameraSample(x, y, sample, normal, wo, position);
+                    auto rng = seed ^ (0x9e3779b9u * (done + sample + 1u));
+                    pixel.sum.add(sampleSurface(*job.lighting, position, normal, wo,
+                        sphere->material, done / cameraSampleCount, batch / cameraSampleCount,
+                        seed, rng, job.allowBounces, job.castShadows, active, sample, cameraSampleCount));
+                }
                 frame.pixels[pixel.index] = pixel.sum;
             }
 
@@ -785,7 +1156,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
     switch (message) {
     case WM_TIMER:
-        if (wParam == automationTimer) pollAutomation(window);
+        if (wParam == automationTimer) {
+            finishEnvironmentSwitch(window);
+            pollAutomation(window);
+        }
         return 0;
     case WM_LBUTTONDOWN:
     case WM_MBUTTONDOWN:
@@ -853,6 +1227,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case frameReady:
         InvalidateRect(window, nullptr, FALSE);
         return 0;
+    case changeEnvironment:
+        environmentLoadFailed = !switchEnvironment(window, static_cast<std::size_t>(wParam));
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
     case WM_SIZE:
         redrawView(window);
         return 0;
@@ -875,6 +1253,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         static unsigned requestedRevision = 0;
         const int resolution = preview ? std::min(side, 128) : side;
         const unsigned revision = viewRevision.load();
+        const auto& lighting = *environments[activeEnvironment];
+        const auto& preset = environmentPresets[activeEnvironment];
         const Camera camera = currentCamera();
         const bool raster = renderMode == RenderMode::Rasterization;
         bool upload = false;
@@ -888,7 +1268,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 }
             }
             if (requestedSize != resolution || requestedRevision != revision) {
-                nextJob = {preview ? SampleLimits{2,2,2,2} : sampleLimits, interObjectBounces, camera, resolution, preview ? 2 : targetSamples, revision};
+                nextJob = {&lighting, preview ? SampleLimits{2,2,2,2} : sampleLimits, interObjectBounces, shadowsEnabled,
+                           camera, resolution, preview ? 2 : targetSamples, preview ? 1 : cameraAaSamples, revision};
                 pendingJob = true;
                 requestedSize = resolution;
                 requestedRevision = revision;
@@ -919,7 +1300,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                         waltzkin::Vec3 normal{}, wo{}, position{};
                         if (const Sphere* sphere = primaryHit(x, y, size, camera, normal, wo, position)) {
                             auto rng = index;
-                            const auto sum = sampleSurface(position, normal, wo, sphere->material, 0, samples, rng, interObjectBounces);
+                            const auto sum = sampleSurface(lighting, position, normal, wo, sphere->material,
+                                0, samples, index, rng, interObjectBounces, shadowsEnabled);
                             immediate.pixels[index] = sum;
                         }
                     }
@@ -932,6 +1314,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
         bool layoutAppeared = false;
+        ImVec2 rendererPosition{}, rendererSize{};
         ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowSizeConstraints(ImVec2(300, 0), ImVec2(FLT_MAX, FLT_MAX));
         if (ImGui::Begin("Renderer", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
@@ -941,7 +1324,25 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 renderMode = rasterPreview ? RenderMode::Rasterization : RenderMode::PathTracing;
                 InvalidateRect(window, nullptr, FALSE);
             }
+            if (ImGui::Checkbox("Shadows", &shadowsEnabled)) redrawView(window);
+            ImGui::BeginDisabled(environmentPending());
+            if (ImGui::BeginCombo("Environment", environmentPending() ? "Loading..." : preset.name.c_str())) {
+                for (std::size_t i = 0; i < environmentPresets.size(); ++i) {
+                    ImGui::PushID(environmentPresets[i].id.c_str());
+                    ImGui::BeginDisabled(!environmentAvailable(i));
+                    if (ImGui::Selectable(environmentPresets[i].name.c_str(), i == activeEnvironment)) {
+                        PostMessageW(window, changeEnvironment, static_cast<WPARAM>(i), 0);
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::PopID();
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::EndDisabled();
+            if (environmentLoadFailed) ImGui::TextUnformatted("Could not load the selected environment.");
         }
+        rendererPosition = ImGui::GetWindowPos();
+        rendererSize = ImGui::GetWindowSize();
         ImGui::End();
         const float checkboxRowIndent = ImGui::GetTreeNodeToLabelSpacing();
         const float checkboxInset = std::min(1.0f, ImGui::GetStyle().FramePadding.y);
@@ -968,24 +1369,33 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             ImGui::PopID();
             return open;
         };
-        ImGui::SetNextWindowPos(ImVec2(12, 75), ImGuiCond_FirstUseEver);
+        const float postProcessY = rendererPosition.y + rendererSize.y + 8.0f;
+        ImGui::SetNextWindowPos(ImVec2(12, postProcessY), ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowSizeConstraints(ImVec2(300, 0), ImVec2(FLT_MAX, FLT_MAX));
-        if (ImGui::Begin("Post Process", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        const bool showPostProcess = ImGui::Begin("Post Process", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+        const ImVec2 postPosition = ImGui::GetWindowPos();
+        if (ImGui::IsWindowAppearing() && postPosition.y > rendererPosition.y && postPosition.y < postProcessY &&
+            postPosition.x < rendererPosition.x + rendererSize.x &&
+            postPosition.x + ImGui::GetWindowWidth() > rendererPosition.x) {
+            ImGui::SetWindowPos(ImVec2(postPosition.x, postProcessY));
+        }
+        if (showPostProcess) {
             layoutAppeared = ImGui::IsWindowAppearing() || layoutAppeared;
             ImGui::PushItemWidth(128.0f);
             if (checkboxHeader("Exposure", exposureEnabled)) {
                 ImGui::Indent(checkboxRowIndent);
                 ImGui::BeginDisabled(!exposureEnabled);
-                constexpr float exposureOffset = referenceCameraEV + referenceExposureEV;
+                constexpr float exposureOffset = referenceCameraEV;
                 float cameraEV = exposureOffset - exposureEV;
-                if (ImGui::SliderFloat("Camera EV", &cameraEV, exposureOffset - 3.0f,
-                                       exposureOffset + 10.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+                if (ImGui::SliderFloat("Camera EV", &cameraEV, exposureOffset - maxExposureStops,
+                                       exposureOffset - minExposureStops, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
                     exposureEV = exposureOffset - cameraEV;
                 }
-                ImGui::SliderFloat("Stops", &exposureEV, -10.0f, 3.0f, "%.3f",
+                ImGui::SliderFloat("Stops", &exposureEV, minExposureStops, maxExposureStops, "%.3f",
                                    ImGuiSliderFlags_AlwaysClamp);
                 float multiplier = std::exp2(exposureEV);
-                if (ImGui::SliderFloat("Multiplier", &multiplier, 1.0f / 1024.0f, 8.0f, "%.4f",
+                if (ImGui::SliderFloat("Multiplier", &multiplier, std::exp2(minExposureStops),
+                                       std::exp2(maxExposureStops), "%.4f",
                                        ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) {
                     exposureEV = std::log2(multiplier);
                 }
@@ -1002,7 +1412,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             ImGui::PopItemWidth();
             if (ImGui::Button("Reset")) {
                 exposureEnabled = true;
-                exposureEV = referenceExposureEV;
+                exposureEV = preset.initialStops();
                 knee = 0.8f;
                 softClip = true;
             }
@@ -1059,11 +1469,18 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 const char* names[]{"Direct Diffuse spp", "Direct Specular spp",
                                     "Indirect Diffuse spp", "Indirect Specular spp"};
                 if (ImGui::TreeNode("Sample limits")) {
+                    const char* aaLabels[]{"4", "16", "64"};
+                    int aaIndex = static_cast<int>(std::find(std::begin(cameraAaOptions), std::end(cameraAaOptions),
+                                                             cameraAaSamples) - std::begin(cameraAaOptions));
+                    if (ImGui::Combo("Camera AA", &aaIndex, aaLabels, IM_ARRAYSIZE(aaLabels))) {
+                        setCameraAa(window, cameraAaOptions[aaIndex]);
+                    }
+                    const int firstLimit = cameraAaSamples == 64 ? 2 : 0;
                     for (unsigned i = 0; i < sampleLimits.size(); ++i) {
-                        int index = static_cast<int>(std::find(std::begin(limits), std::end(limits),
-                                                               sampleLimits[i]) - std::begin(limits));
-                        if (ImGui::Combo(names[i], &index, labels, IM_ARRAYSIZE(labels))) {
-                            sampleLimits[i] = limits[index];
+                        const auto* first = std::begin(limits) + firstLimit;
+                        int index = static_cast<int>(std::find(first, std::end(limits), sampleLimits[i]) - first);
+                        if (ImGui::Combo(names[i], &index, labels + firstLimit, IM_ARRAYSIZE(labels) - firstLimit)) {
+                            sampleLimits[i] = first[index];
                             targetSamples = *std::max_element(sampleLimits.begin(), sampleLimits.end());
                             redrawView(window);
                         }
@@ -1193,10 +1610,14 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
 
         const unsigned visibleComponents = visibleLightingComponents();
-        const float view[8]{camera.sy, camera.cy, camera.sp, camera.cp, exposureEnabled ? std::exp2(exposureEV) : 1.0f,
-                            raster ? 0.0f : 1.0f, softClip ? 1.0f : 0.0f, knee};
+        const auto& rotation = lighting.rotation;
+        const float view[Viewport::viewConstantCount]{
+            camera.sy, camera.cy, camera.sp, camera.cp, exposureEnabled ? std::exp2(exposureEV) : 1.0f,
+            raster ? 0.0f : 1.0f, softClip ? 1.0f : 0.0f, knee,
+            rotation.sy, rotation.cy, rotation.sp, rotation.cp};
         float scene[Viewport::sceneConstantCount][4]{};
         if (raster || selectedSphere >= 0) {
+            const auto& directLight = lighting.direct;
             const auto eye = camera.eye();
             scene[0][0] = eye.x;
             scene[0][1] = eye.y;
@@ -1209,7 +1630,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             scene[2][0] = directLight.illuminanceLux.x / 1000.0f;
             scene[2][1] = directLight.illuminanceLux.y / 1000.0f;
             scene[2][2] = directLight.illuminanceLux.z / 1000.0f;
-            scene[2][3] = static_cast<float>(visibleComponents);
+            const unsigned componentMask = directLight.enabled() ? visibleComponents : visibleComponents & 12u;
+            scene[2][3] = static_cast<float>(componentMask | (shadowsEnabled ? 16u : 0u));
             scene[Viewport::sceneConstantCount - 1][0] = static_cast<float>(specularIblMode);
             scene[Viewport::sceneConstantCount - 1][1] = static_cast<float>(filteredSpecularSampleCount());
             scene[Viewport::sceneConstantCount - 1][2] = specularMipBias;
@@ -1230,7 +1652,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 scene[3 + 2 * spheres.size() + i][1] = ball.material.ior;
             }
         }
-        const bool automationReady = automationRequest &&
+        const bool automationReady = automationRequest && !automationWaitingForEnvironment &&
             (!automationCapture || raster ||
              (!preview && static_cast<unsigned>(frame->samples) >= automationMinSamples));
         const auto directory = imguiSettingsPath.parent_path();
@@ -1246,7 +1668,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             for (std::size_t i = 0; i < composed.size(); ++i) {
                 const auto& pixel = frame->pixels[i];
                 waltzkin::Vec3 color{};
-                if (pixel.hit) {
+                if (pixel.coverage > 0.0f) {
                     for (unsigned term = 0; term < 4; ++term) {
                         if ((visibleComponents & (1u << term)) == 0) continue;
                         const int count = frame == &displayed ? frame->counts[term] : frame->samples;
@@ -1256,8 +1678,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                         color.z += sum.z / count;
                     }
                 }
-                composed[i] = {color.x, color.y, color.z,
-                               pixel.hit ? 1.0f : 0.0f};
+                composed[i] = {color.x, color.y, color.z, pixel.coverage};
             }
             shownMask = visibleComponents;
             shownDebug = debug;
@@ -1271,14 +1692,16 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             std::ofstream reply(directory / L"control.reply");
             reply << (presented && (!automationCapture || captured) ? "ok" : "error")
                   << " mode=" << (raster ? "raster" : "path")
+                  << " environment=" << preset.id
                   << " spp=" << (raster ? 0 : frame->samples)
                   << " mask=" << std::hex << visibleComponents << std::dec
                   << " exposure=" << exposureEV << " exposureenabled=" << exposureEnabled << " knee=" << knee
                   << " softclip=" << softClip << " selected=" << selectedSphere << " bounces=" << interObjectBounces
+                  << " shadows=" << shadowsEnabled
                   << " filteredspecular=" << (filteredSpecularSampleCount() != 0)
                   << " specularibl=" << static_cast<int>(specularIblMode)
                   << " filteredsamples=" << filteredSpecularSampleCount() << " specularmipbias=" << specularMipBias
-                  << " specularlobes=" << specularLobeCount;
+                  << " specularlobes=" << specularLobeCount << " cameraaa=" << cameraAaSamples;
             if (captured) reply << " capture=viewport.bmp";
             if (!raster && frame == &displayed) {
                 reply << " counts=" << frame->counts[0] << ',' << frame->counts[1]
@@ -1311,18 +1734,15 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 {
     SetProcessDPIAware();
+    winrt::init_apartment();
     wchar_t executable[32768];
     const DWORD length = GetModuleFileNameW(nullptr, executable, _countof(executable));
-    if (length == 0 || length == _countof(executable) ||
-        !environment.load(std::filesystem::path(executable).parent_path().parent_path() /
-            L"assets/truehdri/TrueHDRI_EitaiBridge_20190111_1215_L1000_Clipped_sRGB.hdr")) {
-        MessageBoxW(nullptr, L"Could not load the TrueHDRI environment in assets/truehdri.",
-                    L"waltzkin", MB_OK | MB_ICONERROR);
-        return 1;
-    }
-    if (!directLight.load(std::filesystem::path(executable).parent_path().parent_path() /
-                  L"assets/truehdri/TrueHDRI_EitaiBridge_20190111_1215_LightData.csv")) {
-        MessageBoxW(nullptr, L"Could not load the TrueHDRI direct light CSV in assets/truehdri.",
+    if (length == 0 || length == _countof(executable)) return 1;
+    const auto buildDirectory = std::filesystem::path(executable).parent_path();
+    assetsDirectory = buildDirectory.parent_path() / L"assets";
+    renderCacheDirectory = buildDirectory / L"render-cache";
+    if (!loadEnvironmentPresets()) {
+        MessageBoxW(nullptr, L"Configure assets/environments.json before starting waltzkin. See README.md.",
                     L"waltzkin", MB_OK | MB_ICONERROR);
         return 1;
     }
@@ -1343,13 +1763,27 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         return 1;
     }
 
-    const auto shader = std::filesystem::path(executable).parent_path() / L"viewport.hlsl";
-    if (!viewport.initialize(window, environment, shader)) {
+    const auto shader = buildDirectory / L"viewport.hlsl";
+    if (!viewport.initialize(window, shader)) {
         MessageBoxW(window, L"Could not initialize the GPU viewport.",
                     L"waltzkin", MB_OK | MB_ICONERROR);
         DestroyWindow(window);
         return 1;
     }
+    for (; activeEnvironment < environments.size(); ++activeEnvironment) {
+        environments[activeEnvironment] = prepareEnvironment(activeEnvironment);
+        if (environments[activeEnvironment]) break;
+    }
+    if (activeEnvironment == environments.size()) {
+        MessageBoxW(window, L"Could not load any environment registered in assets/environments.json.",
+                    L"waltzkin", MB_OK | MB_ICONERROR);
+        DestroyWindow(window);
+        ImGui_ImplDX11_Shutdown();
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        return 1;
+    }
+    applyEnvironment(activeEnvironment);
     imguiSettingsPath = shader.parent_path() / L"imgui.ini";
     loadImGuiLayout();
     SetTimer(window, automationTimer, 100, nullptr);
@@ -1368,6 +1802,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     }
     renderRequested.notify_one();
     worker.join();
+    if (environmentPending()) pendingEnvironment.wait();
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();

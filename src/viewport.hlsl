@@ -15,6 +15,7 @@ cbuffer View : register(b0) {
     float showSphere;
     float softClip;
     float knee;
+    float4 environmentRotation;
 };
 struct Vertex {
     float4 position : SV_POSITION;
@@ -36,13 +37,20 @@ float4 display(float3 radiance) {
     rgb = saturate(rgb);
     return float4(lerp(12.92*rgb,1.055*pow(rgb,1.0/2.4)-0.055,step(0.0031308,rgb)),1);
 }
+float3 toEnvironment(float3 direction) {
+    float sy = environmentRotation.x, cy = environmentRotation.y;
+    float sp = environmentRotation.z, cp = environmentRotation.w;
+    float z = cp * direction.z - sp * direction.y;
+    return float3(cy * direction.x + sy * z, cp * direction.y + sp * direction.z,
+                  -sy * direction.x + cy * z);
+}
 float2 skyUV(float3 dir) {
     float2 uv = float2(0.5 + atan2(dir.x,dir.z)/6.283185307,
                        acos(clamp(dir.y,-1,1))/3.141592654);
     return uv;
 }
 float3 sampleSky(float3 dir) {
-    return sky.SampleLevel(skySampler, skyUV(dir), 0).rgb;
+    return sky.SampleLevel(skySampler, skyUV(toEnvironment(dir)), 0).rgb;
 }
 float3 viewRay(float2 uv) {
     float2 p = uv * float2(2,-2) + float2(-1,1);
@@ -56,7 +64,10 @@ float4 ps(Vertex input) : SV_TARGET {
         sphere.GetDimensions(w, h);
         int2 xy = min(int2(input.uv * float2(w,h)), int2(w-1,h-1));
         float4 overlay = sphere.Load(int3(xy, 0));
-        if (overlay.a > 0.5) return display(overlay.rgb);
+        if (overlay.a >= 1.0) return display(overlay.rgb);
+        // The foreground radiance is already weighted by camera-ray coverage.
+        if (overlay.a > 0.0)
+            return display(overlay.rgb + (1.0 - overlay.a) * sampleSky(viewRay(input.uv)));
     }
     return display(sampleSky(viewRay(input.uv)));
 }
@@ -166,11 +177,12 @@ float3 filteredSpecularIBL(float3 n, float3 wo, float nv, float roughness, float
         const float3 direction = localLight.x * tangent + localLight.y * bitangent + localLight.z * n;
         // GGX VNDF PDF in light-direction solid angle, including the reflection Jacobian.
         const float pdf = ggxDistribution(saturate(h.z), alphaSquared) / (2.0 * (nv + smithView));
-        const float latitudeScale = max(0.02, sqrt(saturate(1.0 - direction.y * direction.y)));
+        const float3 environmentDirection = toEnvironment(direction);
+        const float latitudeScale = max(0.02, sqrt(saturate(1.0 - environmentDirection.y * environmentDirection.y)));
         const float texelAngle = equatorTexelAngle * latitudeScale;
         // Křivánek and Colbert 2008: use a wider footprint for lower-probability samples.
         const float lod = max(0.0, 0.5 * log2(4.0 / (sampleCount * pdf * texelAngle)) + rasterSettings.z);
-        const float3 light = environmentMips.SampleLevel(environmentMipSampler, skyUV(direction), lod).rgb;
+        const float3 light = environmentMips.SampleLevel(environmentMipSampler, skyUV(environmentDirection), lod).rgb;
         const float m = 1.0 - vh;
         const float3 fresnel = lerp(f0, 1.0, m*m*m*m*m);
         // The GGX distribution cancels in BRDF * NdotL / PDF.
@@ -181,7 +193,7 @@ float3 filteredSpecularIBL(float3 n, float3 wo, float nv, float roughness, float
 }
 
 float3 sampleSpecularPrefilter(float3 direction, float level) {
-    const float2 uv = skyUV(direction);
+    const float2 uv = skyUV(toEnvironment(direction));
     const float low = floor(level);
     const float3 sharp = low == 0 ? sampleSky(direction)
         : indirectSpecular.SampleLevel(skySampler, float3(uv, low-1), 0).rgb;
@@ -222,12 +234,14 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
     float nv = saturate(dot(n,wo));
     if ((mask & 3u) != 0 && cosine > 0 && nv > 0) {
         bool blocked = false;
-        [unroll] for (uint i = 0; i < 12; ++i) {
-            if (i == input.id) continue;
-            float3 delta = sphereGeometry[i].xyz - input.world;
-            float along = dot(delta,wi);
-            blocked = blocked || (along > 0 && dot(delta,delta)-along*along
-                                  < sphereGeometry[i].w*sphereGeometry[i].w);
+        [branch] if ((mask & 16u) != 0) {
+            [unroll] for (uint i = 0; i < 12; ++i) {
+                if (i == input.id) continue;
+                float3 delta = sphereGeometry[i].xyz - input.world;
+                float along = dot(delta,wi);
+                blocked = blocked || (along > 0 && dot(delta,delta)-along*along
+                                      < sphereGeometry[i].w*sphereGeometry[i].w);
+            }
         }
         if (!blocked) {
             float m = 1 - saturate(dot(wi, normalize(wi + wo)));
@@ -270,7 +284,7 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
     float3 f0 = lerp(dielectricF0(ior),material.rgb,material.w);
     float3 lut = brdfLut.SampleLevel(lutSampler,float2(nv,roughness),0).rgb;
     float3 response = f0 * lut.x + lut.y;
-    float3 diffuse = indirectDiffuse.SampleLevel(skySampler,skyUV(n),0).rgb
+    float3 diffuse = indirectDiffuse.SampleLevel(skySampler,skyUV(toEnvironment(n)),0).rgb
                    * material.rgb * (1-material.w) * (1-f0) * (1-lut.z);
     if ((mask & 4u) != 0) direct += diffuse;
     if ((mask & 8u) == 0) return display(direct);

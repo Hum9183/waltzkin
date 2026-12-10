@@ -1,7 +1,9 @@
 #include "viewport.h"
 #include "indirect_lighting.h"
+#include "render_cache.h"
 
 #include <algorithm>
+#include <iterator>
 #include <cstdint>
 #include <cmath>
 #include <vector>
@@ -11,7 +13,7 @@
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 
-bool Viewport::initialize(HWND window, const Environment& skybox, const std::filesystem::path& shader)
+bool Viewport::initialize(HWND window, const std::filesystem::path& shader)
 {
     if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
@@ -39,7 +41,7 @@ bool Viewport::initialize(HWND window, const Environment& skybox, const std::fil
         FAILED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex)) ||
         FAILED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pixel))) return false;
     D3D11_BUFFER_DESC buffer{};
-    buffer.ByteWidth = 32;
+    buffer.ByteWidth = viewConstantCount * sizeof(float);
     buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     if (FAILED(device->CreateBuffer(&buffer, nullptr, &constants))) return false;
     buffer.ByteWidth = sceneConstantCount * 16;
@@ -96,6 +98,85 @@ bool Viewport::initialize(HWND window, const Environment& skybox, const std::fil
     sampling.MaxLOD = D3D11_FLOAT32_MAX;
     if (FAILED(device->CreateSamplerState(&sampling, &sampler))) return false;
 
+    auto mipSampling = sampling;
+    mipSampling.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    if (FAILED(device->CreateSamplerState(&mipSampling, &environmentMipSampler))) return false;
+
+    const auto makeIndirectTexture = [&](UINT w, UINT h, UINT layers, DXGI_FORMAT format,
+                                    const D3D11_SUBRESOURCE_DATA* data,
+                                    Ptr<ID3D11ShaderResourceView>& view) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.MipLevels = desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        desc.Width = w;
+        desc.Height = h;
+        desc.ArraySize = layers;
+        desc.Format = format;
+        Ptr<ID3D11Texture2D> map;
+        return SUCCEEDED(device->CreateTexture2D(&desc, data, &map)) &&
+               SUCCEEDED(device->CreateShaderResourceView(map.Get(), nullptr, &view));
+    };
+    constexpr auto lobeLayerCount = [] {
+        int count = 0;
+        for (int lobes : indirect::specularLobeCounts) count += 2 * lobes;
+        return count;
+    }();
+    constexpr auto lutValues = indirect::lutSize * indirect::lutSize * 4;
+    constexpr UINT lutPitch = indirect::lutSize * 4 * sizeof(float);
+    std::array<std::vector<float>, lobeLayerCount + 1> layers;
+    for (auto& layer : layers) layer.resize(lutValues);
+    // Bump the cache version when the integration or lobe fitting changes.
+    const auto cache = shader.parent_path() / L"render-cache" / L"brdf-v1.bin";
+    if (!renderCache::read(cache, [&](auto& file) {
+        for (auto& layer : layers) if (!renderCache::readValues(file, layer)) return false;
+        return true;
+    })) {
+        layers.front() = indirect::integrateBrdf();
+        auto destination = std::next(layers.begin());
+        const auto append = [&](auto fitted) {
+            destination = std::move(fitted.begin(), fitted.end(), destination);
+        };
+        append(indirect::fitSpecularLobes<indirect::specularLobeCounts[0]>());
+        append(indirect::fitSpecularLobes<indirect::specularLobeCounts[1]>());
+        append(indirect::fitSpecularLobes<indirect::specularLobeCounts[2]>());
+        append(indirect::fitSpecularLobes<indirect::specularLobeCounts[3]>());
+        renderCache::write(cache, [&](auto& file) {
+            for (const auto& layer : layers) if (!renderCache::writeValues(file, layer)) return false;
+            return true;
+        });
+    }
+    const D3D11_SUBRESOURCE_DATA lutData{layers.front().data(), lutPitch, 0};
+    if (!makeIndirectTexture(indirect::lutSize, indirect::lutSize, 1,
+                        DXGI_FORMAT_R32G32B32A32_FLOAT, &lutData, brdfLut)) return false;
+    std::array<D3D11_SUBRESOURCE_DATA, lobeLayerCount> lobeData{};
+    for (std::size_t i = 0; i < lobeData.size(); ++i) {
+        lobeData[i] = {layers[i + 1].data(), lutPitch, 0};
+    }
+    if (!makeIndirectTexture(indirect::lutSize, indirect::lutSize, static_cast<UINT>(lobeData.size()),
+                        DXGI_FORMAT_R32G32B32A32_FLOAT, lobeData.data(), specularLobeLut)) return false;
+    sampling.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    if (FAILED(device->CreateSamplerState(&sampling, &lutSampler))) return false;
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::StyleColorsDark();
+    if (!ImGui_ImplWin32_Init(window)) {
+        ImGui::DestroyContext();
+        return false;
+    }
+    if (!ImGui_ImplDX11_Init(device.Get(), context.Get())) {
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        return false;
+    }
+    return true;
+}
+
+bool Viewport::prepareEnvironment(const Environment& skybox, const std::filesystem::path& cache,
+                                  EnvironmentTextures& textures) const
+{
     // RGB32F is kept in scene-linear units until the pixel shader applies exposure.
     static_assert(sizeof(waltzkin::Vec3) == 3 * sizeof(float));
     D3D11_TEXTURE2D_DESC image{};
@@ -106,9 +187,10 @@ bool Viewport::initialize(HWND window, const Environment& skybox, const std::fil
     image.Usage = D3D11_USAGE_IMMUTABLE;
     image.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     D3D11_SUBRESOURCE_DATA source{skybox.data(), Environment::width * sizeof(waltzkin::Vec3), 0};
+    EnvironmentTextures prepared;
     Ptr<ID3D11Texture2D> texture;
     if (FAILED(device->CreateTexture2D(&image, &source, &texture)) ||
-        FAILED(device->CreateShaderResourceView(texture.Get(), nullptr, &sky))) return false;
+        FAILED(device->CreateShaderResourceView(texture.Get(), nullptr, &prepared.sky))) return false;
 
     const auto makeIndirectTexture = [&](UINT w, UINT h, UINT layers, DXGI_FORMAT format,
                                     const D3D11_SUBRESOURCE_DATA* data,
@@ -135,64 +217,36 @@ bool Viewport::initialize(HWND window, const Environment& skybox, const std::fil
     }
     Ptr<ID3D11Texture2D> mipTexture;
     if (FAILED(device->CreateTexture2D(&mipImage, mipData.data(), &mipTexture)) ||
-        FAILED(device->CreateShaderResourceView(mipTexture.Get(), nullptr, &environmentMips))) return false;
-    auto mipSampling = sampling;
-    mipSampling.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    if (FAILED(device->CreateSamplerState(&mipSampling, &environmentMipSampler))) return false;
-
-    const auto diffuse = indirect::convolve(indirectSource, 1.0f, true);
+        FAILED(device->CreateShaderResourceView(mipTexture.Get(), nullptr, &prepared.mips))) return false;
+    std::array<std::vector<waltzkin::Vec3>, indirect::levels> filtered;
+    for (auto& layer : filtered) layer.resize(indirect::width * indirect::height);
+    if (!renderCache::read(cache, [&](auto& file) {
+        for (auto& layer : filtered) if (!renderCache::readValues(file, layer)) return false;
+        return true;
+    })) {
+        filtered.front() = indirect::convolveDiffuse(skybox);
+        for (int level = 1; level < indirect::levels; ++level) {
+            filtered[level] = indirect::convolveSpecular(indirectSource, static_cast<float>(level) / (indirect::levels - 1));
+        }
+        renderCache::write(cache, [&](auto& file) {
+            for (const auto& layer : filtered) if (!renderCache::writeValues(file, layer)) return false;
+            return true;
+        });
+    }
     constexpr UINT pitch = indirect::width * sizeof(waltzkin::Vec3);
-    const D3D11_SUBRESOURCE_DATA diffuseData{diffuse.data(), pitch, 0};
-    if (!makeIndirectTexture(indirect::width, indirect::height, 1, image.Format, &diffuseData, indirectDiffuse)) return false;
-    std::vector<waltzkin::Vec3> filtered[indirect::levels - 1];
+    const D3D11_SUBRESOURCE_DATA diffuseData{filtered.front().data(), pitch, 0};
+    if (!makeIndirectTexture(indirect::width, indirect::height, 1, image.Format, &diffuseData, prepared.diffuse)) return false;
     D3D11_SUBRESOURCE_DATA specularData[indirect::levels - 1]{};
     for (int level = 1; level < indirect::levels; ++level) {
-        auto& layer = filtered[level - 1];
-        layer = indirect::convolve(indirectSource, static_cast<float>(level) / (indirect::levels - 1), false);
-        specularData[level - 1] = {layer.data(), pitch, 0};
+        specularData[level - 1] = {filtered[level].data(), pitch, 0};
     }
     if (!makeIndirectTexture(indirect::width, indirect::height, indirect::levels - 1,
-                        image.Format, specularData, indirectSpecular)) return false;
-    const auto lut = indirect::integrateBrdf();
-    const D3D11_SUBRESOURCE_DATA lutData{lut.data(), indirect::lutSize * 4 * sizeof(float), 0};
-    if (!makeIndirectTexture(indirect::lutSize, indirect::lutSize, 1,
-                        DXGI_FORMAT_R32G32B32A32_FLOAT, &lutData, brdfLut)) return false;
-    const auto singleLobe = indirect::fitSpecularLobes<indirect::specularLobeCounts[0]>();
-    const auto twoLobes = indirect::fitSpecularLobes<indirect::specularLobeCounts[1]>();
-    const auto fourLobes = indirect::fitSpecularLobes<indirect::specularLobeCounts[2]>();
-    const auto eightLobes = indirect::fitSpecularLobes<indirect::specularLobeCounts[3]>();
-    std::vector<D3D11_SUBRESOURCE_DATA> lobeData;
-    const auto appendLobeLayers = [&lobeData](const auto& layers) {
-        for (const auto& layer : layers) {
-            lobeData.push_back({layer.data(), indirect::lutSize * 4 * sizeof(float), 0});
-        }
-    };
-    appendLobeLayers(singleLobe);
-    appendLobeLayers(twoLobes);
-    appendLobeLayers(fourLobes);
-    appendLobeLayers(eightLobes);
-    if (!makeIndirectTexture(indirect::lutSize, indirect::lutSize, static_cast<UINT>(lobeData.size()),
-                        DXGI_FORMAT_R32G32B32A32_FLOAT, lobeData.data(), specularLobeLut)) return false;
-    sampling.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-    if (FAILED(device->CreateSamplerState(&sampling, &lutSampler))) return false;
-
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    ImGui::GetIO().IniFilename = nullptr;
-    ImGui::StyleColorsDark();
-    if (!ImGui_ImplWin32_Init(window)) {
-        ImGui::DestroyContext();
-        return false;
-    }
-    if (!ImGui_ImplDX11_Init(device.Get(), context.Get())) {
-        ImGui_ImplWin32_Shutdown();
-        ImGui::DestroyContext();
-        return false;
-    }
+                        image.Format, specularData, prepared.specular)) return false;
+    textures = std::move(prepared);
     return true;
 }
 
-bool Viewport::draw(int w, int h, const float (&view)[8], const float (*scene)[4], bool raster,
+bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const float (*scene)[4], bool raster,
                     const ViewportPixel* pixels, int imageSize, bool upload,
                     const std::filesystem::path* capture, bool& captured)
 {
@@ -250,7 +304,7 @@ bool Viewport::draw(int w, int h, const float (&view)[8], const float (*scene)[4
     context->UpdateSubresource(constants.Get(), 0, nullptr, view, 0, 0);
     context->PSSetConstantBuffers(0, 1, constants.GetAddressOf());
     context->PSSetSamplers(0, 1, sampler.GetAddressOf());
-    ID3D11ShaderResourceView* textures[]{sky.Get(), pixels ? sphere.Get() : nullptr};
+    ID3D11ShaderResourceView* textures[]{environmentTextures.sky.Get(), pixels ? sphere.Get() : nullptr};
     context->PSSetShaderResources(0, 2, textures);
     context->Draw(3, 0);
     if (scene) {
@@ -258,8 +312,8 @@ bool Viewport::draw(int w, int h, const float (&view)[8], const float (*scene)[4
         context->PSSetConstantBuffers(1, 1, sceneConstants.GetAddressOf());
     }
     if (raster) {
-        ID3D11ShaderResourceView* indirectMaps[]{indirectDiffuse.Get(), indirectSpecular.Get(), brdfLut.Get(),
-                                                environmentMips.Get(), specularLobeLut.Get()};
+        ID3D11ShaderResourceView* indirectMaps[]{environmentTextures.diffuse.Get(), environmentTextures.specular.Get(),
+                                                brdfLut.Get(), environmentTextures.mips.Get(), specularLobeLut.Get()};
         context->PSSetShaderResources(2, 5, indirectMaps);
         ID3D11SamplerState* indirectSamplers[]{lutSampler.Get(), environmentMipSampler.Get()};
         context->PSSetSamplers(1, 2, indirectSamplers);

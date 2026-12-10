@@ -2,27 +2,46 @@
 
 同じシーンをCPUパストレーシングとD3D11ラスタライズで描画し、見た目を比較できるWindows向けレンダラーです。
 
-比較シーンは左から白・18%グレー・黒・クローム、上からラフネス0.10・0.50・0.90の4列×3行です。両方式でカメラ、BRDF、TrueHDRIの背景、表示変換を共有します。ラスタ版は指向性ライトと球の影を評価し、TrueHDRIから事前計算した環境光を使います。パストレ版では球同士の間接反射も有効にできます。
+比較シーンは左から白・18%グレー・黒・クローム、上からラフネス0.10・0.50・0.90の4列×3行です。両方式でカメラ、BRDF、HDRIの背景、表示変換を共有します。ラスタ版は指向性ライトと球の影を評価し、HDRIから事前計算した環境光を使います。パストレ版では球同士の間接反射も有効にできます。
 
 ## 起動
 
 Visual Studio 2022 CommunityのC++デスクトップ開発ツールを使います。別の場所にインストールした場合は、`run.cmd` 内の `vcvars64.bat` のパスを変更してください。
 
-TrueHDRIの永代橋素材をローカルの `assets/truehdri/` に配置します。このディレクトリはGitの追跡対象外です。
+HDRIを `assets/environments/` に置き、UTF-8の `assets/environments.json` に登録します。どちらもGitの追跡対象外です。`assets/truehdri/` にある素材も、JSONから相対パスで参照できます。
 
-- `TrueHDRI_EitaiBridge_20190111_1215_L1000_Clipped_sRGB.hdr`
-- `TrueHDRI_EitaiBridge_20190111_1215_LightData.csv`
+HDRIの変換結果、ラスタ用の事前積分済み環境光、BRDF LUTは `build/render-cache/` に保存し、次回の起動でも再利用します。元HDRIのパス・サイズ・更新日時が変わると、新しい変換結果を生成します。アプリ内で初めて選んだ環境はバックグラウンドで準備し、同じ起動中は準備済みの環境を再利用します。
+
+```json
+[
+  {
+    "id": "studio",
+    "name": "Studio",
+    "hdr": "environments/studio.hdr",
+    "cameraEV": 10.295
+  }
+]
+```
+
+- `id` は空白を含まない一意の識別子、`name` は画面に表示する名前です。ファイルの相対パスは `assets/` を基準にします。
+- `hdr` は線形sRGBの2:1緯度経度パノラマをRadiance RGBE形式で指定します。
+- `lightData` は任意の指向性ライト用CSVです。TrueHDRIのLightData互換形式を使います。クリップ済みHDRIに対応するCSVを指定すると、切り出した光を別のライトとして加えます。
+- `cameraEV` は環境ごとの基準露出です。省略時は10.295で、初期表示の Stops は `10.295 - cameraEV` から求めます。起動時は先頭から読み込み可能な環境を選びます。
+- `yawDegrees` と `pitchDegrees` は、ワールド方向から HDRI 内の方向を求めるときの回転オフセットです。省略時はそれぞれ0度です。背景と環境光はこの回転で参照し、`lightData` の方向は逆変換でワールド空間に合わせます。環境を切り替えてもカメラと球の配置は維持します。
 
 VS Codeでは **Ctrl+Shift+B**、PowerShellでは `.\run.cmd` でビルドして起動します。ビルドだけなら `.\run.cmd --build-only` です。実行ファイルは `build/waltzkin.exe` に生成されます。
 
 ## 操作と表示
 
+**Renderer** の **Shadows** で、指向性ライトによる球同士の影をラスタとパストレで切り替えます。既定はオンです。
+
 - **Alt＋左ドラッグ**で回転、**Alt＋中ドラッグ**で平行移動、**Alt＋右ドラッグ**でドリー。
 - 起動時はパストレで表示します。**Renderer** の **Raster preview** をオンにするとラスタに切り替わります。視点とパストレの設定が同じなら、切り替えても集積を再利用します。
+- **Renderer** の **Environment** で、JSONに登録した環境を切り替えます。背景、環境光、指向性ライト、基準露出が切り替わり、パストレは集積をやり直します。
 - ラスタ表示中は **Rasterization** の **Specular IBL** で **Split-Sum**、**Filtered**、**Precomputed** を選べます。既定は **Precomputed・4ローブ** です。Filtered の **Samples** は4・8・16・32・64から選べ、**Mip Bias** の初期値は −1.0 です。Precomputed の **Lobes** では、起動時に求めた1・2・4・8ローブの近似を切り替えられます。
-- **Path Tracing** の **Sample limits** で Direct Diffuse、Direct Specular、Indirect Diffuse、Indirect Specular の上限を個別に設定できます。既定は各256 sppで、16〜4096 sppを2倍刻みで選べます。**Inter-object bounces** は既定でオフです。
+- **Path Tracing** の **Sample limits** で **Camera AA** を4・16・64本から選べます。既定は4本です。Direct Diffuse、Direct Specular、Indirect Diffuse、Indirect Specular の総 spp は各256が既定で、16〜4096 sppを2倍刻みで選べます。総 spp をカメラレイに分配するため、64本を選ぶと各成分の下限は64 sppになります。**Inter-object bounces** は既定でオフです。
 - パストレ中に視点を動かすと、新しい視点の低解像度プレビューが表示されます。操作を止めると表示領域の解像度で段階的に集積します。Skyboxは操作中も表示領域の解像度です。
-- **Post Process** の **Exposure** と **Soft Clip** は、見出しのチェックボックスで適用を切り替えます。**Camera EV**、**Stops**、**Multiplier** は同じ露出を連動して編集する欄です。初期値は Camera EV 14.03、Stops −3.735、Soft Clip の Knee 0.80 です。**Reset** で表示設定を初期値に戻します。
+- **Post Process** の **Exposure** と **Soft Clip** は、見出しのチェックボックスで適用を切り替えます。**Camera EV**、**Stops**、**Multiplier** は同じ露出を連動して編集する欄です。**Reset** で現在の環境の基準露出と Soft Clip の初期設定に戻します。
 - **Debug** では Diffuse と Specular の適用をそれぞれ切り替え、展開すると Direct と Indirect を個別に選べます。親をオフにすると子の設定を保持したままグレーアウトします。Direct Specular では D、F、V も確認できます。Post Process と Debug の変更では既存の集積を使います。
 
 ## 開発用の操作窓口
@@ -32,6 +51,7 @@ waltzkinのウィンドウを開いた状態で、リポジトリのルートか
 ```powershell
 .\control.ps1 status
 .\control.ps1 raster
+.\control.ps1 environment studio
 .\control.ps1 mask 5
 .\control.ps1 exposure -4.5
 .\control.ps1 knee 0.8
@@ -52,7 +72,7 @@ waltzkinのウィンドウを開いた状態で、リポジトリのルートか
 
 - `src/main.cpp`：シーン、CPU側の光輸送、集積、カメラ操作。
 - `src/brdf.hlsli`：共通BRDFの式。CPU側は `src/brdf.cpp` から読み込みます。
-- `src/environment.cpp`：TrueHDRIの読み込みと環境光の参照。
+- `src/environment.cpp`：Radiance HDRの読み込みと環境光の参照。
 - `src/viewport.cpp`：D3D11のSkybox、球との合成、SDRの表示変換。
 - `src/viewport.hlsl`：Skybox、球のラスタライズ用シェーダー、共通のSDR表示変換。
 - `third_party/imgui/`：Dear ImGui v1.92.5のコアとWin32・D3D11バックエンド。ライセンスは同ディレクトリの `LICENSE.txt` を参照してください。

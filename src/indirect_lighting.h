@@ -89,7 +89,57 @@ public:
     }
 };
 
-inline std::vector<Vec3> convolve(const SourceMips& env, float roughness, bool diffuse)
+inline std::vector<Vec3> convolveDiffuse(const Environment& env)
+{
+    // Bin the source with exact latitude-band solid angles. The cosine kernel
+    // varies slowly enough to evaluate at the center of each angular bin.
+    constexpr int sourceWidth = 128, sourceHeight = sourceWidth / 2;
+    constexpr int scale = Environment::width / sourceWidth;
+    struct Bin { Vec3 direction, radianceOverPi; };
+    std::vector<Bin> bins(sourceWidth * sourceHeight);
+    for (int y = 0; y < Environment::height; ++y) {
+        const double theta = static_cast<double>(pi) * y / Environment::height;
+        const double nextTheta = static_cast<double>(pi) * (y + 1) / Environment::height;
+        const float solidAngleOverPi = static_cast<float>(2.0 * (std::cos(theta) - std::cos(nextTheta)) /
+                                                          Environment::width);
+        const auto* row = env.data() + y * Environment::width;
+        auto* binRow = bins.data() + (y / scale) * sourceWidth;
+        for (int x = 0; x < Environment::width; ++x) {
+            auto& radiance = binRow[x / scale].radianceOverPi;
+            radiance.x += row[x].x * solidAngleOverPi;
+            radiance.y += row[x].y * solidAngleOverPi;
+            radiance.z += row[x].z * solidAngleOverPi;
+        }
+    }
+    const auto direction = [](int x, int y, int w, int h) {
+        const float theta = pi * (y + 0.5f) / h;
+        const float phi = 2.0f * pi * ((x + 0.5f) / w - 0.5f);
+        const float radial = std::sin(theta);
+        return Vec3{radial * std::sin(phi), std::cos(theta), radial * std::cos(phi)};
+    };
+    for (int y = 0; y < sourceHeight; ++y) {
+        for (int x = 0; x < sourceWidth; ++x) {
+            bins[y * sourceWidth + x].direction = direction(x, y, sourceWidth, sourceHeight);
+        }
+    }
+    std::vector<Vec3> image(width * height);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const auto n = direction(x, y, width, height);
+            auto& sum = image[y * width + x];
+            for (const auto& bin : bins) {
+                const auto d = bin.direction;
+                const float cosine = std::max(0.0f, n.x*d.x + n.y*d.y + n.z*d.z);
+                sum.x += bin.radianceOverPi.x * cosine;
+                sum.y += bin.radianceOverPi.y * cosine;
+                sum.z += bin.radianceOverPi.z * cosine;
+            }
+        }
+    }
+    return image;
+}
+
+inline std::vector<Vec3> convolveSpecular(const SourceMips& env, float roughness)
 {
     constexpr int count = 256;
     const float alpha = roughness * roughness;
@@ -98,17 +148,15 @@ inline std::vector<Vec3> convolve(const SourceMips& env, float roughness, bool d
     for (unsigned i = 0; i < count; ++i) {
         const float u = (i + 0.5f) / count;
         const float phi = 2*pi*radicalInverse(i);
-        const float z = diffuse ? std::sqrt(1-u)
-            : std::sqrt((1-u)/(1+(alpha*alpha-1)*u));
+        const float z = std::sqrt((1-u)/(1+(alpha*alpha-1)*u));
         const float r = std::sqrt(1-z*z);
-        const float weight = diffuse ? 1.0f : 2*z*z-1;
+        const float weight = 2*z*z-1;
         if (weight <= 0) continue;
-        const float spread = diffuse ? r : 2*z*r;
+        const float spread = 2*z*r;
         const float a2 = alpha*alpha;
         const float denominator = (1-z*z)+a2*z*z;
-        const float pdf = diffuse ? z/pi : a2/(4*pi*denominator*denominator);
-        samples.push_back({{spread*std::cos(phi), spread*std::sin(phi),
-                            diffuse ? z : weight}, weight, 1.0f/(count*pdf)});
+        const float pdf = a2/(4*pi*denominator*denominator);
+        samples.push_back({{spread*std::cos(phi), spread*std::sin(phi), weight}, weight, 1.0f/(count*pdf)});
         total += weight;
     }
     std::vector<Vec3> image(width * height);

@@ -1,14 +1,37 @@
+#define NOMINMAX
 #include "environment.h"
+#include "render_cache.h"
 
 #include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <utility>
 
-bool Environment::load(const std::filesystem::path& path)
+namespace {
+constexpr double pi = 3.14159265358979323846;
+
+int sampleInterval(const double* cdf, int count, float sample, double& fraction)
+{
+    const double total = cdf[count];
+    const double target = std::min(total * sample, std::nextafter(total, 0.0));
+    const int index = static_cast<int>(std::upper_bound(cdf, cdf + count, target) - cdf) - 1;
+    fraction = (target - cdf[index]) / (cdf[index + 1] - cdf[index]);
+    return index;
+}
+}
+
+bool Environment::load(const std::filesystem::path& path, const std::filesystem::path& cache)
 {
     std::ifstream file(path, std::ios::binary);
+    if (!file) return false;
+    std::vector<waltzkin::Vec3> image(width * height);
+    if (renderCache::read(cache, [&](auto& cached) { return renderCache::readValues(cached, image); })) {
+        pixels.swap(image);
+        buildImportanceDistribution();
+        return true;
+    }
     std::string line;
     bool rgbe = false;
     while (std::getline(file, line) && line != "" && line != "\r") {
@@ -22,13 +45,18 @@ bool Environment::load(const std::filesystem::path& path)
     int rows, columns;
     if (!(size >> yAxis >> rows >> xAxis >> columns) ||
         yAxis != "-Y" || xAxis != "+X" || columns > 32767 ||
-        rows <= 0 || columns < 8 || rows % height || columns % width) return false;
+        rows <= 0 || columns < 8 || columns % 2 != 0 || rows != columns / 2) return false;
 
-    std::vector<waltzkin::Vec3> image(width * height);
+    std::fill(image.begin(), image.end(), waltzkin::Vec3{});
     std::vector<unsigned char> scanline(4 * columns);
-    const int blockWidth = columns / width;
-    const int blockHeight = rows / height;
-    const float weight = 1.0f / (blockWidth * static_cast<float>(blockHeight));
+    const auto bounds = [](int input, int output, int index) {
+        if (input >= output) return std::pair{index * output / input, index * output / input + 1};
+        return std::pair{(index * output + input - 1) / input, ((index + 1) * output + input - 1) / input};
+    };
+    const auto sourceCount = [](int input, int output, int index) {
+        return input < output ? 1 : ((index + 1) * input + output - 1) / output
+                                  - (index * input + output - 1) / output;
+    };
     for (int y = 0; y < rows; ++y) {
         const int a = file.get(), b = file.get(), hi = file.get(), lo = file.get();
         if (a != 2 || b != 2 || hi < 0 || lo < 0 || hi * 256 + lo != columns) return false;
@@ -48,25 +76,89 @@ bool Environment::load(const std::filesystem::path& path)
                 x += count;
             }
         }
+        const auto [top, bottom] = bounds(rows, height, y);
+        const float rowWeight = 1.0f / sourceCount(rows, height, top);
         for (int x = 0; x < columns; ++x) {
             const int exponent = scanline[3 * columns + x];
             if (exponent == 0) continue;
-            const float scale = std::ldexp(weight, exponent - 136);
-            auto& pixel = image[(y / blockHeight) * width + x / blockWidth];
-            pixel.x += scanline[x] * scale;
-            pixel.y += scanline[columns + x] * scale;
-            pixel.z += scanline[2 * columns + x] * scale;
+            const auto [left, right] = bounds(columns, width, x);
+            const float scale = std::ldexp(rowWeight / sourceCount(columns, width, left), exponent - 136);
+            for (int row = top; row < bottom; ++row) {
+                for (int column = left; column < right; ++column) {
+                    auto& pixel = image[row * width + column];
+                    pixel.x += scanline[x] * scale;
+                    pixel.y += scanline[columns + x] * scale;
+                    pixel.z += scanline[2 * columns + x] * scale;
+                }
+            }
         }
     }
+    renderCache::write(cache, [&](auto& cached) { return renderCache::writeValues(cached, image); });
     pixels.swap(image);
+    buildImportanceDistribution();
     return true;
+}
+
+void Environment::buildImportanceDistribution()
+{
+    constexpr int scale = width / importanceWidth;
+    columnCdfs.resize(importanceHeight * (importanceWidth + 1));
+    for (int y = 0; y <= importanceHeight; ++y) {
+        rowCosines[y] = std::cos(pi * y / importanceHeight);
+    }
+    for (int y = 0; y < importanceHeight; ++y) {
+        auto* columns = columnCdfs.data() + y * (importanceWidth + 1);
+        for (int x = 0; x < importanceWidth; ++x) {
+            double weight = 0;
+            for (int dy = 0; dy < scale; ++dy) {
+                for (int dx = 0; dx < scale; ++dx) {
+                    const auto pixel = pixels[(y * scale + dy) * width + x * scale + dx];
+                    weight += 0.2126 * pixel.x + 0.7152 * pixel.y + 0.0722 * pixel.z;
+                }
+            }
+            columns[x + 1] = columns[x] + weight;
+        }
+        const double rowArea = rowCosines[y] - rowCosines[y + 1];
+        rowCdf[y + 1] = rowCdf[y] + columns[importanceWidth] * rowArea;
+    }
+}
+
+float Environment::cellPdf(int x, int y) const
+{
+    const auto* columns = columnCdfs.data() + y * (importanceWidth + 1);
+    const double mass = columns[x + 1] - columns[x];
+    // Latitude band area appears in both the cell probability and its solid angle.
+    return static_cast<float>(mass * (importanceWidth / (2.0 * pi)) / rowCdf.back());
+}
+
+waltzkin::Vec3 Environment::sampleDirection(float u, float v, float& pdf) const
+{
+    double rowFraction, columnFraction;
+    const int y = sampleInterval(rowCdf.data(), importanceHeight, v, rowFraction);
+    const auto* columns = columnCdfs.data() + y * (importanceWidth + 1);
+    const int x = sampleInterval(columns, importanceWidth, u, columnFraction);
+    const double longitude = 2.0 * pi * ((x + columnFraction) / importanceWidth - 0.5);
+    const double vertical = rowCosines[y] + rowFraction * (rowCosines[y + 1] - rowCosines[y]);
+    const double radius = std::sqrt(std::max(0.0, 1.0 - vertical * vertical));
+    pdf = cellPdf(x, y);
+    return {static_cast<float>(radius * std::sin(longitude)), static_cast<float>(vertical),
+            static_cast<float>(radius * std::cos(longitude))};
+}
+
+float Environment::directionPdf(waltzkin::Vec3 direction) const
+{
+    const double u = 0.5 + std::atan2(direction.x, direction.z) / (2.0 * pi);
+    const double v = std::acos(std::clamp(direction.y, -1.0f, 1.0f)) / pi;
+    const int x = static_cast<int>(u * importanceWidth) % importanceWidth;
+    const int y = std::min(static_cast<int>(v * importanceHeight), importanceHeight - 1);
+    return cellPdf(x, y);
 }
 
 waltzkin::Vec3 Environment::sample(waltzkin::Vec3 direction) const
 {
-    constexpr float pi = 3.14159265358979323846f;
-    const float u = 0.5f + std::atan2(direction.x, direction.z) / (2.0f * pi);
-    const float v = std::acos(std::clamp(direction.y, -1.0f, 1.0f)) / pi;
+    constexpr float piFloat = static_cast<float>(pi);
+    const float u = 0.5f + std::atan2(direction.x, direction.z) / (2.0f * piFloat);
+    const float v = std::acos(std::clamp(direction.y, -1.0f, 1.0f)) / piFloat;
     const float x = u * width - 0.5f;
     const float y = std::clamp(v * height - 0.5f, 0.0f, float(height - 1));
     const int left = static_cast<int>(std::floor(x));

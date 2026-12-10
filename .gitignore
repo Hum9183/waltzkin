@@ -68,5 +68,7 @@ vcpkg_installed/
 Testing/
 .cache/
 
-# Local TrueHDRI assets
+# Local environments
+/assets/environments.json
+/assets/environments/
 /assets/truehdri/

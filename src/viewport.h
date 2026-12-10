@@ -14,9 +14,16 @@ struct ViewportPixel {
 
 class Viewport {
 public:
+    static constexpr unsigned viewConstantCount = 12;
     static constexpr unsigned sceneConstantCount = 40;
-    bool initialize(HWND window, const Environment& skybox, const std::filesystem::path& shader);
-    bool draw(int width, int height, const float (&view)[8], const float (*scene)[4], bool raster,
+    struct EnvironmentTextures {
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> sky, diffuse, specular, mips;
+    };
+    bool initialize(HWND window, const std::filesystem::path& shader);
+    bool prepareEnvironment(const Environment& skybox, const std::filesystem::path& cache,
+                            EnvironmentTextures& textures) const;
+    void setEnvironment(const EnvironmentTextures& textures) { environmentTextures = textures; }
+    bool draw(int width, int height, const float (&view)[viewConstantCount], const float (*scene)[4], bool raster,
               const ViewportPixel* pixels, int imageSize, bool upload,
               const std::filesystem::path* capture, bool& captured);
 
@@ -39,10 +46,9 @@ private:
     Ptr<ID3D11DepthStencilView> depth;
     UINT meshVertexCount = 0;
     Ptr<ID3D11SamplerState> sampler;
-    Ptr<ID3D11ShaderResourceView> sky;
-    Ptr<ID3D11ShaderResourceView> indirectDiffuse, indirectSpecular, brdfLut;
+    EnvironmentTextures environmentTextures;
+    Ptr<ID3D11ShaderResourceView> brdfLut;
     Ptr<ID3D11SamplerState> lutSampler;
-    Ptr<ID3D11ShaderResourceView> environmentMips;
     Ptr<ID3D11ShaderResourceView> specularLobeLut;
     Ptr<ID3D11SamplerState> environmentMipSampler;
     Ptr<ID3D11Texture2D> sphereTexture;
