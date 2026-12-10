@@ -8,12 +8,24 @@
 #include <cmath>
 #include <vector>
 #include <fstream>
+#include <cstdio>
 #include <d3dcompiler.h>
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 
-bool Viewport::initialize(HWND window, const std::filesystem::path& shader)
+Viewport::~Viewport()
+{
+    if (overlayContext) {
+        const auto previous = ImGui::GetCurrentContext();
+        ImGui::SetCurrentContext(overlayContext);
+        ImGui_ImplDX11_Shutdown();
+        ImGui::DestroyContext(overlayContext);
+        ImGui::SetCurrentContext(previous == overlayContext ? nullptr : previous);
+    }
+}
+
+bool Viewport::initialize(HWND window, HWND controls, const std::filesystem::path& shader)
 {
     if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
@@ -32,6 +44,9 @@ bool Viewport::initialize(HWND window, const std::filesystem::path& shader)
     if (FAILED(factory->CreateSwapChainForHwnd(device.Get(), window, &swap,
                                               nullptr, nullptr, &swapchain))) return false;
     factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
+    if (FAILED(factory->CreateSwapChainForHwnd(device.Get(), controls, &swap,
+                                              nullptr, nullptr, &controlsSwapchain))) return false;
+    factory->MakeWindowAssociation(controls, DXGI_MWA_NO_ALT_ENTER);
 
     Ptr<ID3DBlob> vs, ps;
     if (FAILED(D3DCompileFromFile(shader.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
@@ -162,7 +177,7 @@ bool Viewport::initialize(HWND window, const std::filesystem::path& shader)
     ImGui::CreateContext();
     ImGui::GetIO().IniFilename = nullptr;
     ImGui::StyleColorsDark();
-    if (!ImGui_ImplWin32_Init(window)) {
+    if (!ImGui_ImplWin32_Init(controls)) {
         ImGui::DestroyContext();
         return false;
     }
@@ -171,6 +186,20 @@ bool Viewport::initialize(HWND window, const std::filesystem::path& shader)
         ImGui::DestroyContext();
         return false;
     }
+    auto* controlsContext = ImGui::GetCurrentContext();
+    overlayContext = ImGui::CreateContext();
+    ImGui::SetCurrentContext(overlayContext);
+    ImGui::GetIO().IniFilename = nullptr;
+    if (!ImGui_ImplDX11_Init(device.Get(), context.Get())) {
+        ImGui::DestroyContext(overlayContext);
+        overlayContext = nullptr;
+        ImGui::SetCurrentContext(controlsContext);
+        ImGui_ImplDX11_Shutdown();
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        return false;
+    }
+    ImGui::SetCurrentContext(controlsContext);
     return true;
 }
 
@@ -248,6 +277,7 @@ bool Viewport::prepareEnvironment(const Environment& skybox, const std::filesyst
 
 bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const float (*scene)[4], bool raster,
                     ImageSize renderSize, const ViewportPixel* pixels, ImageSize imageSize, bool upload,
+                    int accumulatingSamples, int targetSamples,
                     const std::filesystem::path* capture, bool& captured)
 {
     if (w != width || h != height || !target) {
@@ -339,9 +369,65 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         context->PSSetShader(outlinePixel.Get(), nullptr, 0);
         context->Draw(3, 0);
     }
-    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
     captured = capture && saveBackBuffer(*capture);
+    if (targetSamples > 0) {
+        auto* controlsContext = ImGui::GetCurrentContext();
+        ImGui::SetCurrentContext(overlayContext);
+        ImGui::GetIO().DisplaySize = ImVec2(static_cast<float>(w), static_cast<float>(h));
+        ImGui_ImplDX11_NewFrame();
+        ImGui::NewFrame();
+        char samples[40];
+        std::snprintf(samples, sizeof(samples), "%4d / %d spp", accumulatingSamples, targetSamples);
+        const float badgeWidth = std::min(240.0f, std::max(1.0f, viewport.Width - 20.0f));
+        const ImVec2 minimum(viewport.TopLeftX + viewport.Width - badgeWidth - 10.0f, viewport.TopLeftY + 10.0f);
+        const auto& style = ImGui::GetStyle();
+        const float lineHeight = ImGui::GetTextLineHeight();
+        const float barHeight = ImGui::GetFrameHeight();
+        const ImVec2 maximum(minimum.x + badgeWidth, minimum.y + lineHeight + barHeight + 16.0f);
+        const float textX = minimum.x + 8.0f;
+        const float barY = minimum.y + lineHeight + 10.0f;
+        const float countX = maximum.x - 8.0f - ImGui::CalcTextSize(samples).x;
+        const float barWidth = std::max(0.0f, countX - style.ItemSpacing.x - textX);
+        const float progressWidth = barWidth * std::clamp(static_cast<float>(accumulatingSamples) / targetSamples,
+                                                        0.0f, 1.0f);
+        const auto progressColor = ImGui::GetColorU32(ImVec4(1.0f, 0.43f, 0.35f, 1.0f));
+        auto* overlay = ImGui::GetForegroundDrawList();
+        overlay->PushClipRect(minimum, maximum, true);
+        overlay->AddRectFilled(minimum, maximum, IM_COL32(12, 16, 23, 224), 4.0f);
+        overlay->AddCircleFilled(ImVec2(textX + 4.0f, minimum.y + 6.0f + lineHeight * 0.5f), 4.0f, progressColor);
+        overlay->AddText(ImVec2(textX + 8.0f + style.ItemSpacing.x, minimum.y + 6.0f),
+                         progressColor, "Accumulating");
+        overlay->AddRectFilled(ImVec2(textX, barY), ImVec2(textX + barWidth, barY + barHeight),
+                               ImGui::GetColorU32(ImGuiCol_FrameBg));
+        if (progressWidth > 0.0f) {
+            overlay->AddRectFilled(ImVec2(textX, barY), ImVec2(textX + progressWidth, barY + barHeight), progressColor);
+        }
+        overlay->AddText(ImVec2(countX, barY + style.FramePadding.y), ImGui::GetColorU32(ImGuiCol_Text), samples);
+        overlay->PopClipRect();
+        ImGui::Render();
+        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        ImGui::SetCurrentContext(controlsContext);
+    }
     return SUCCEEDED(swapchain->Present(1, 0));
+}
+
+bool Viewport::drawControls(int w, int h)
+{
+    const ImageSize size{w, h};
+    if (size != controlsSize || !controlsTarget) {
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+        controlsTarget.Reset();
+        Ptr<ID3D11Texture2D> back;
+        if (FAILED(controlsSwapchain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0)) ||
+            FAILED(controlsSwapchain->GetBuffer(0, IID_PPV_ARGS(&back))) ||
+            FAILED(device->CreateRenderTargetView(back.Get(), nullptr, &controlsTarget))) return false;
+        controlsSize = size;
+    }
+    const float background[]{0.08f, 0.08f, 0.08f, 1.0f};
+    context->ClearRenderTargetView(controlsTarget.Get(), background);
+    context->OMSetRenderTargets(1, controlsTarget.GetAddressOf(), nullptr);
+    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+    return SUCCEEDED(controlsSwapchain->Present(0, 0));
 }
 
 bool Viewport::saveBackBuffer(const std::filesystem::path& path)

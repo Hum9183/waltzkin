@@ -42,21 +42,21 @@ namespace {
 
 constexpr wchar_t settingsKey[] = L"Software\\waltzkin";
 
-void saveWindowPlacement(HWND window)
+void saveWindowPlacement(HWND window, const wchar_t* name = L"WindowPlacement")
 {
     WINDOWPLACEMENT placement{};
     placement.length = sizeof(placement);
     if (GetWindowPlacement(window, &placement)) {
-        RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, L"WindowPlacement",
+        RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, name,
                         REG_BINARY, &placement, sizeof(placement));
     }
 }
 
-void showWindowAtPreviousPosition(HWND window, int showCommand)
+void showWindowAtPreviousPosition(HWND window, int showCommand, const wchar_t* name = L"WindowPlacement")
 {
     WINDOWPLACEMENT placement{};
     DWORD size = sizeof(placement);
-    if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, L"WindowPlacement",
+    if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, name,
                      RRF_RT_REG_BINARY, nullptr, &placement, &size) == ERROR_SUCCESS &&
         size == sizeof(placement) && placement.length == sizeof(placement)) {
         placement.showCmd = placement.showCmd == SW_SHOWMAXIMIZED ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
@@ -66,7 +66,9 @@ void showWindowAtPreviousPosition(HWND window, int showCommand)
 }
 
 Viewport viewport;
-std::filesystem::path imguiSettingsPath;
+HWND controlWindow = nullptr;
+constexpr UINT showControls = 0x1100;
+std::filesystem::path buildDirectory;
 std::filesystem::path assetsDirectory;
 std::filesystem::path renderCacheDirectory;
 constexpr UINT_PTR automationTimer = 42;
@@ -75,26 +77,6 @@ bool automationWaitingForEnvironment = false;
 bool automationCapture = false;
 unsigned automationMinSamples = 0;
 
-void loadImGuiLayout()
-{
-    std::ifstream input(imguiSettingsPath, std::ios::binary);
-    if (!input) return;
-    std::string layout{std::istreambuf_iterator<char>(input), {}};
-    constexpr char oldRendererSection[] = "[Window][LookDev]";
-    if (const auto pos = layout.find(oldRendererSection); pos != std::string::npos) {
-        layout.replace(pos, sizeof(oldRendererSection) - 1, "[Window][Renderer]");
-    }
-    ImGui::LoadIniSettingsFromMemory(layout.data(), layout.size());
-}
-
-void saveImGuiLayout()
-{
-    std::ofstream output(imguiSettingsPath, std::ios::binary);
-    if (!output) return;
-    std::size_t size = 0;
-    const char* layout = ImGui::SaveIniSettingsToMemory(&size);
-    output.write(layout, static_cast<std::streamsize>(size));
-}
 constexpr float pi = 3.14159265358979323846f;
 constexpr double sceneUnitLuminance = 1000.0;
 const float referenceCameraEV = static_cast<float>(std::log2(sceneUnitLuminance * pi / 2.5));
@@ -320,7 +302,7 @@ bool environmentPending();
 void pollAutomation(HWND window)
 {
     if (automationRequest) return;
-    const auto directory = imguiSettingsPath.parent_path();
+    const auto& directory = buildDirectory;
     const auto request = directory / L"control.request";
     std::ifstream input(request);
     if (!input) return;
@@ -804,7 +786,7 @@ void finishEnvironmentSwitch(HWND window)
         redrawView(window);
     } else {
         if (automationWaitingForEnvironment) {
-            std::ofstream(imguiSettingsPath.parent_path() / L"control.reply") << "error could not load environment\n";
+            std::ofstream(buildDirectory / L"control.reply") << "error could not load environment\n";
             automationRequest = false;
         }
         InvalidateRect(window, nullptr, FALSE);
@@ -1215,20 +1197,8 @@ void renderWorker(HWND window)
 
 LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
 {
-    const bool mouseMessage = message >= WM_MOUSEFIRST && message <= WM_MOUSELAST;
     const bool cameraPress = (message == WM_LBUTTONDOWN || message == WM_MBUTTONDOWN ||
                               message == WM_RBUTTONDOWN) && (GetKeyState(VK_MENU) & 0x8000);
-    // A camera gesture owns its mouse capture until its matching button is released.
-    const bool cameraMouse = mouseMessage && (drag != Drag::none || cameraPress);
-    if (ImGui::GetCurrentContext() && !cameraMouse) {
-        const LRESULT handled = ImGui_ImplWin32_WndProcHandler(window, message, wParam, lParam);
-        const bool keyboard = message >= WM_KEYFIRST && message <= WM_KEYLAST;
-        if (mouseMessage || keyboard) InvalidateRect(window, nullptr, FALSE);
-        if (handled) return handled;
-        const auto& io = ImGui::GetIO();
-        if ((mouseMessage && drag == Drag::none && io.WantCaptureMouse) ||
-            (keyboard && io.WantCaptureKeyboard)) return 0;
-    }
     switch (message) {
     case WM_TIMER:
         if (wParam == automationTimer) {
@@ -1291,12 +1261,21 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         return 0;
     case WM_KEYDOWN:
+        if (wParam == VK_F2 && controlWindow) {
+            SendMessageW(window, WM_SYSCOMMAND, showControls, 0);
+        }
         if (wParam == 'H' && (lParam & (1L << 30)) == 0) {
             softClip = !softClip;
             InvalidateRect(window, nullptr, FALSE);
         }
         return 0;
     case WM_SYSCOMMAND:
+        if (wParam == showControls && controlWindow) {
+            ShowWindow(controlWindow, IsIconic(controlWindow) ? SW_RESTORE : SW_SHOW);
+            SetForegroundWindow(controlWindow);
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+        }
         if ((wParam & 0xfff0) == SC_KEYMENU) return 0;
         return DefWindowProcW(window, message, wParam, lParam);
     case frameReady:
@@ -1360,9 +1339,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
 
         if (raster) {
-            SetWindowTextW(window, L"waltzkin | Raster");
+            SetWindowTextW(window, L"Waltzkin | Raster");
         } else if (displayed) {
-            const auto title = L"waltzkin | " + std::to_wstring(displayed->samples) +
+            const auto title = L"Waltzkin | " + std::to_wstring(displayed->samples) +
                 L" / " + std::to_wstring(displayed->targetSamples) + (softClip ? L" spp | Soft Clip" : L" spp | Hard Clip");
             SetWindowTextW(window, title.c_str());
         }
@@ -1394,195 +1373,182 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             }
             frame = &immediate;
         }
-        ImGui_ImplDX11_NewFrame();
-        ImGui_ImplWin32_NewFrame();
-        ImGui::NewFrame();
-        bool layoutAppeared = false;
-        ImGui::SetNextWindowPos(ImVec2(12, 232), ImGuiCond_FirstUseEver);
-        if (ImGui::Begin("Camera", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            layoutAppeared = ImGui::IsWindowAppearing();
-            const auto eye = camera.eye();
-            float position[]{-eye.x, eye.y, eye.z};
-            float angles[]{pitch * 180.0f / pi, std::remainder(pi - yaw, 2.0f * pi) * 180.0f / pi};
-            bool poseChanged = ImGui::InputFloat3("Position (X, Y, Z)", position, "%.3f");
-            poseChanged |= ImGui::InputFloat2("Rotation (Pitch, Yaw)", angles, "%.2f");
-            if (poseChanged && std::isfinite(position[0]) && std::isfinite(position[1]) &&
-                std::isfinite(position[2]) && std::isfinite(angles[0]) && std::isfinite(angles[1])) {
-                setCameraPose({position[0], position[1], position[2]}, std::remainder(angles[0], 360.0f),
-                              std::remainder(angles[1], 360.0f));
-                redrawView(window);
+        RECT controlsClient{};
+        if (IsWindowVisible(controlWindow) && !IsIconic(controlWindow) &&
+            GetClientRect(controlWindow, &controlsClient) &&
+            controlsClient.right > 0 && controlsClient.bottom > 0) {
+            ImGui_ImplDX11_NewFrame();
+            ImGui_ImplWin32_NewFrame();
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(0, 0));
+            ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
+            ImGui::Begin("Lookdev", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                         ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+            const auto section = [](const char* label) {
+                return ImGui::TreeNodeEx(label, ImGuiTreeNodeFlags_Framed |
+                    ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_DefaultOpen);
+            };
+            ImGui::PushItemWidth(-175.0f);
+            if (section("Renderer")) {
+                bool rasterPreview = raster;
+                if (ImGui::Checkbox("Raster preview", &rasterPreview)) {
+                    renderMode = rasterPreview ? RenderMode::Rasterization : RenderMode::PathTracing;
+                    InvalidateRect(window, nullptr, FALSE);
+                }
+                bool shadows = shadowsEnabled;
+                if (ImGui::Checkbox("Shadows", &shadows)) setShadows(window, shadows);
+                ImGui::SameLine();
+                ImGui::Checkbox("Skybox", &skyboxVisible);
+                ImGui::BeginDisabled(environmentPending());
+                if (ImGui::BeginCombo("Environment", environmentPending() ? "Loading..." : preset.name.c_str())) {
+                    for (std::size_t i = 0; i < environmentPresets.size(); ++i) {
+                        ImGui::PushID(environmentPresets[i].id.c_str());
+                        ImGui::BeginDisabled(!environmentAvailable(i));
+                        if (ImGui::Selectable(environmentPresets[i].name.c_str(), i == activeEnvironment)) {
+                            PostMessageW(window, changeEnvironment, static_cast<WPARAM>(i), 0);
+                        }
+                        ImGui::EndDisabled();
+                        ImGui::PopID();
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::EndDisabled();
+                if (environmentLoadFailed) ImGui::TextUnformatted("Could not load the selected environment.");
+                ImGui::TreePop();
             }
-            float fov = verticalFov;
-            if (ImGui::InputFloat("Vertical FOV (deg)", &fov, 0, 0, "%.2f") && std::isfinite(fov)) {
-                verticalFov = std::clamp(fov, 1.0f, 170.0f);
-                redrawView(window);
+            if (section("Camera")) {
+                const auto eye = camera.eye();
+                float position[]{-eye.x, eye.y, eye.z};
+                float angles[]{pitch * 180.0f / pi, std::remainder(pi - yaw, 2.0f * pi) * 180.0f / pi};
+                bool poseChanged = ImGui::InputFloat3("Position (X, Y, Z)", position, "%.3f");
+                poseChanged |= ImGui::InputFloat2("Rotation (Pitch, Yaw)", angles, "%.2f");
+                if (poseChanged && std::isfinite(position[0]) && std::isfinite(position[1]) &&
+                    std::isfinite(position[2]) && std::isfinite(angles[0]) && std::isfinite(angles[1])) {
+                    setCameraPose({position[0], position[1], position[2]}, std::remainder(angles[0], 360.0f),
+                                  std::remainder(angles[1], 360.0f));
+                    redrawView(window);
+                }
+                float fov = verticalFov;
+                if (ImGui::InputFloat("Vertical FOV (deg)", &fov, 0, 0, "%.2f") && std::isfinite(fov)) {
+                    verticalFov = std::clamp(fov, 1.0f, 170.0f);
+                    redrawView(window);
+                }
+                int dimensions[]{renderSize.width, renderSize.height};
+                if (ImGui::InputInt2("Resolution (W, H)", dimensions)) {
+                    renderSize = {std::clamp(dimensions[0], minRenderDimension, maxRenderDimension),
+                                  std::clamp(dimensions[1], minRenderDimension, maxRenderDimension)};
+                    redrawView(window);
+                }
+                if (ImGui::Button("Reset")) {
+                    orbitPivot = {};
+                    selectedSphere = -1;
+                    setCameraPose({0, 0, 9}, 0, 0);
+                    verticalFov = defaultVerticalFov;
+                    renderSize = defaultRenderSize;
+                    redrawView(window);
+                }
+                ImGui::TreePop();
             }
-            int dimensions[]{renderSize.width, renderSize.height};
-            if (ImGui::InputInt2("Resolution (W, H)", dimensions)) {
-                renderSize = {std::clamp(dimensions[0], minRenderDimension, maxRenderDimension),
-                              std::clamp(dimensions[1], minRenderDimension, maxRenderDimension)};
-                redrawView(window);
-            }
-            if (ImGui::Button("Reset")) {
-                orbitPivot = {};
-                selectedSphere = -1;
-                setCameraPose({0, 0, 9}, 0, 0);
-                verticalFov = defaultVerticalFov;
-                renderSize = defaultRenderSize;
-                redrawView(window);
-            }
-        }
-        ImGui::End();
-        ImVec2 rendererPosition{}, rendererSize{};
-        ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSizeConstraints(ImVec2(300, 0), ImVec2(FLT_MAX, FLT_MAX));
-        if (ImGui::Begin("Renderer", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            layoutAppeared = ImGui::IsWindowAppearing() || layoutAppeared;
-            bool rasterPreview = raster;
-            if (ImGui::Checkbox("Raster preview", &rasterPreview)) {
-                renderMode = rasterPreview ? RenderMode::Rasterization : RenderMode::PathTracing;
-                InvalidateRect(window, nullptr, FALSE);
-            }
-            bool shadows = shadowsEnabled;
-            if (ImGui::Checkbox("Shadows", &shadows)) setShadows(window, shadows);
-            ImGui::SameLine();
-            ImGui::Checkbox("Skybox", &skyboxVisible);
-            ImGui::BeginDisabled(environmentPending());
-            if (ImGui::BeginCombo("Environment", environmentPending() ? "Loading..." : preset.name.c_str())) {
-                for (std::size_t i = 0; i < environmentPresets.size(); ++i) {
-                    ImGui::PushID(environmentPresets[i].id.c_str());
-                    ImGui::BeginDisabled(!environmentAvailable(i));
-                    if (ImGui::Selectable(environmentPresets[i].name.c_str(), i == activeEnvironment)) {
-                        PostMessageW(window, changeEnvironment, static_cast<WPARAM>(i), 0);
+            const float checkboxRowIndent = ImGui::GetTreeNodeToLabelSpacing();
+            const float checkboxInset = std::min(1.0f, ImGui::GetStyle().FramePadding.y);
+            const auto checkboxHeader = [checkboxRowIndent, checkboxInset](const char* label, bool& enabled,
+                                                                        ImGuiTreeNodeFlags flags = 0) {
+                ImGui::PushID(label);
+                const ImGuiStyle& style = ImGui::GetStyle();
+                const ImVec2 rowStart = ImGui::GetCursorScreenPos();
+                const bool open = ImGui::CollapsingHeader("##Settings", flags | ImGuiTreeNodeFlags_AllowOverlap);
+                const float rowHeight = ImGui::GetItemRectSize().y;
+                ImGui::SameLine();
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                    ImVec2(style.FramePadding.x, style.FramePadding.y - checkboxInset));
+                ImGui::SetCursorScreenPos(ImVec2(rowStart.x + checkboxRowIndent,
+                    rowStart.y + (rowHeight - ImGui::GetFrameHeight()) * 0.5f));
+                ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(19, 35, 54, 255));
+                ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, IM_COL32(85, 96, 111, 255));
+                ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(104, 116, 132, 255));
+                ImGui::Checkbox("##Enabled", &enabled);
+                ImGui::PopStyleColor(3);
+                ImGui::PopStyleVar();
+                ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
+                ImGui::TextUnformatted(label);
+                ImGui::PopID();
+                return open;
+            };
+            if (section("Post Process")) {
+                ImGui::PushItemWidth(128.0f);
+                if (checkboxHeader("Exposure", exposureEnabled)) {
+                    ImGui::Indent(checkboxRowIndent);
+                    ImGui::BeginDisabled(!exposureEnabled);
+                    const float exposureOffset = referenceCameraEV;
+                    float cameraEV = exposureOffset - exposureEV;
+                    if (ImGui::SliderFloat("Camera EV", &cameraEV, exposureOffset - maxExposureStops,
+                                           exposureOffset - minExposureStops, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+                        exposureEV = exposureOffset - cameraEV;
+                    }
+                    ImGui::SliderFloat("Stops", &exposureEV, minExposureStops, maxExposureStops, "%.3f",
+                                       ImGuiSliderFlags_AlwaysClamp);
+                    float multiplier = std::exp2(exposureEV);
+                    if (ImGui::SliderFloat("Multiplier", &multiplier, std::exp2(minExposureStops),
+                                           std::exp2(maxExposureStops), "%.4f",
+                                           ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) {
+                        exposureEV = std::log2(multiplier);
                     }
                     ImGui::EndDisabled();
-                    ImGui::PopID();
+                    ImGui::Unindent(checkboxRowIndent);
                 }
-                ImGui::EndCombo();
-            }
-            ImGui::EndDisabled();
-            if (environmentLoadFailed) ImGui::TextUnformatted("Could not load the selected environment.");
-        }
-        rendererPosition = ImGui::GetWindowPos();
-        rendererSize = ImGui::GetWindowSize();
-        ImGui::End();
-        const float checkboxRowIndent = ImGui::GetTreeNodeToLabelSpacing();
-        const float checkboxInset = std::min(1.0f, ImGui::GetStyle().FramePadding.y);
-        const auto checkboxHeader = [checkboxRowIndent, checkboxInset](const char* label, bool& enabled,
-                                                                    ImGuiTreeNodeFlags flags = 0) {
-            ImGui::PushID(label);
-            const ImGuiStyle& style = ImGui::GetStyle();
-            const ImVec2 rowStart = ImGui::GetCursorScreenPos();
-            const bool open = ImGui::CollapsingHeader("##Settings", flags | ImGuiTreeNodeFlags_AllowOverlap);
-            const float rowHeight = ImGui::GetItemRectSize().y;
-            ImGui::SameLine();
-            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
-                ImVec2(style.FramePadding.x, style.FramePadding.y - checkboxInset));
-            ImGui::SetCursorScreenPos(ImVec2(rowStart.x + checkboxRowIndent,
-                rowStart.y + (rowHeight - ImGui::GetFrameHeight()) * 0.5f));
-            ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(19, 35, 54, 255));
-            ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, IM_COL32(85, 96, 111, 255));
-            ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(104, 116, 132, 255));
-            ImGui::Checkbox("##Enabled", &enabled);
-            ImGui::PopStyleColor(3);
-            ImGui::PopStyleVar();
-            ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
-            ImGui::TextUnformatted(label);
-            ImGui::PopID();
-            return open;
-        };
-        const float postProcessY = rendererPosition.y + rendererSize.y + 8.0f;
-        ImGui::SetNextWindowPos(ImVec2(12, postProcessY), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSizeConstraints(ImVec2(300, 0), ImVec2(FLT_MAX, FLT_MAX));
-        const bool showPostProcess = ImGui::Begin("Post Process", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-        const ImVec2 postPosition = ImGui::GetWindowPos();
-        if (ImGui::IsWindowAppearing() && postPosition.y > rendererPosition.y && postPosition.y < postProcessY &&
-            postPosition.x < rendererPosition.x + rendererSize.x &&
-            postPosition.x + ImGui::GetWindowWidth() > rendererPosition.x) {
-            ImGui::SetWindowPos(ImVec2(postPosition.x, postProcessY));
-        }
-        if (showPostProcess) {
-            layoutAppeared = ImGui::IsWindowAppearing() || layoutAppeared;
-            ImGui::PushItemWidth(128.0f);
-            if (checkboxHeader("Exposure", exposureEnabled)) {
-                ImGui::Indent(checkboxRowIndent);
-                ImGui::BeginDisabled(!exposureEnabled);
-                const float exposureOffset = referenceCameraEV;
-                float cameraEV = exposureOffset - exposureEV;
-                if (ImGui::SliderFloat("Camera EV", &cameraEV, exposureOffset - maxExposureStops,
-                                       exposureOffset - minExposureStops, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    exposureEV = exposureOffset - cameraEV;
+                if (checkboxHeader("Soft Clip", softClip)) {
+                    ImGui::Indent(checkboxRowIndent);
+                    ImGui::BeginDisabled(!softClip);
+                    ImGui::SliderFloat("Knee", &knee, 0.0f, 0.99f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                    ImGui::EndDisabled();
+                    ImGui::Unindent(checkboxRowIndent);
                 }
-                ImGui::SliderFloat("Stops", &exposureEV, minExposureStops, maxExposureStops, "%.3f",
-                                   ImGuiSliderFlags_AlwaysClamp);
-                float multiplier = std::exp2(exposureEV);
-                if (ImGui::SliderFloat("Multiplier", &multiplier, std::exp2(minExposureStops),
-                                       std::exp2(maxExposureStops), "%.4f",
-                                       ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) {
-                    exposureEV = std::log2(multiplier);
+                ImGui::PopItemWidth();
+                if (ImGui::Button("Reset")) {
+                    exposureEnabled = true;
+                    exposureEV = preset.initialStops();
+                    knee = 0.8f;
+                    softClip = true;
                 }
-                ImGui::EndDisabled();
-                ImGui::Unindent(checkboxRowIndent);
+                ImGui::TreePop();
             }
-            if (checkboxHeader("Soft Clip", softClip)) {
-                ImGui::Indent(checkboxRowIndent);
-                ImGui::BeginDisabled(!softClip);
-                ImGui::SliderFloat("Knee", &knee, 0.0f, 0.99f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-                ImGui::EndDisabled();
-                ImGui::Unindent(checkboxRowIndent);
-            }
-            ImGui::PopItemWidth();
-            if (ImGui::Button("Reset")) {
-                exposureEnabled = true;
-                exposureEV = preset.initialStops();
-                knee = 0.8f;
-                softClip = true;
-            }
-        }
-        ImGui::End();
-        ImGui::SetNextWindowPos(ImVec2(static_cast<float>(std::max(12L, client.right - 332)), 12),
-                                ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSizeConstraints(ImVec2(320, 0), ImVec2(FLT_MAX, FLT_MAX));
-        if (raster) {
-            if (ImGui::Begin("Rasterization", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-                layoutAppeared = ImGui::IsWindowAppearing() || layoutAppeared;
-                static SpecularIblMode lastFilteredMode = SpecularIblMode::Filtered16;
-                if (filteredSpecularSampleCount() != 0) lastFilteredMode = specularIblMode;
-                constexpr const char* modes[]{"Split-Sum", "Filtered", "Precomputed"};
-                const SpecularIblMode modeValues[]{SpecularIblMode::SplitSum, lastFilteredMode, SpecularIblMode::Multilobe};
-                int mode = static_cast<int>(std::find(std::begin(modeValues), std::end(modeValues), specularIblMode)
-                                            - std::begin(modeValues));
-                if (ImGui::Combo("Specular IBL", &mode, modes, IM_ARRAYSIZE(modes))) {
-                    specularIblMode = modeValues[mode];
-                }
-                ImGui::Indent();
-                if (filteredSpecularSampleCount() != 0) {
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::TextUnformatted("Samples");
-                    for (const auto filteredMode : filteredSpecularModes) {
-                        ImGui::SameLine();
-                        const std::string label = std::to_string(filteredSpecularSampleCount(filteredMode));
-                        if (ImGui::RadioButton(label.c_str(), specularIblMode == filteredMode)) {
-                            specularIblMode = filteredMode;
+            if (raster) {
+                if (section("Rasterization")) {
+                    static SpecularIblMode lastFilteredMode = SpecularIblMode::Filtered16;
+                    if (filteredSpecularSampleCount() != 0) lastFilteredMode = specularIblMode;
+                    constexpr const char* modes[]{"Split-Sum", "Filtered", "Precomputed"};
+                    const SpecularIblMode modeValues[]{SpecularIblMode::SplitSum, lastFilteredMode, SpecularIblMode::Multilobe};
+                    int mode = static_cast<int>(std::find(std::begin(modeValues), std::end(modeValues), specularIblMode)
+                                                - std::begin(modeValues));
+                    if (ImGui::Combo("Specular IBL", &mode, modes, IM_ARRAYSIZE(modes))) {
+                        specularIblMode = modeValues[mode];
+                    }
+                    ImGui::Indent();
+                    if (filteredSpecularSampleCount() != 0) {
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::TextUnformatted("Samples");
+                        for (const auto filteredMode : filteredSpecularModes) {
+                            ImGui::SameLine();
+                            const std::string label = std::to_string(filteredSpecularSampleCount(filteredMode));
+                            if (ImGui::RadioButton(label.c_str(), specularIblMode == filteredMode)) {
+                                specularIblMode = filteredMode;
+                            }
+                        }
+                        ImGui::SetNextItemWidth(128.0f);
+                        ImGui::SliderFloat("Mip Bias", &specularMipBias, -4.0f, 0.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+                    } else if (specularIblMode == SpecularIblMode::Multilobe) {
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::TextUnformatted("Lobes");
+                        for (const int count : indirect::specularLobeCounts) {
+                            ImGui::SameLine();
+                            const std::string label = std::to_string(count);
+                            if (ImGui::RadioButton(label.c_str(), specularLobeCount == count)) specularLobeCount = count;
                         }
                     }
-                    ImGui::SetNextItemWidth(128.0f);
-                    ImGui::SliderFloat("Mip Bias", &specularMipBias, -4.0f, 0.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
-                } else if (specularIblMode == SpecularIblMode::Multilobe) {
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::TextUnformatted("Lobes");
-                    for (const int count : indirect::specularLobeCounts) {
-                        ImGui::SameLine();
-                        const std::string label = std::to_string(count);
-                        if (ImGui::RadioButton(label.c_str(), specularLobeCount == count)) specularLobeCount = count;
-                    }
+                    ImGui::Unindent();
+                    ImGui::TreePop();
                 }
-                ImGui::Unindent();
-            }
-            ImGui::End();
-        } else {
-            if (ImGui::Begin("Path Tracing", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-                layoutAppeared = ImGui::IsWindowAppearing() || layoutAppeared;
+            } else if (section("Path Tracing")) {
                 if (ImGui::Checkbox("Inter-object bounces", &interObjectBounces)) {
                     redrawView(window);
                 }
@@ -1639,15 +1605,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     ImGui::AlignTextToFramePadding();
                     ImGui::Text("%4d / %d spp", done, target);
                 }
-
+                ImGui::TreePop();
             }
-            ImGui::End();
-        }
-        {
-            ImGui::SetNextWindowPos(ImVec2(12, 220), ImGuiCond_FirstUseEver);
-            ImGui::SetNextWindowCollapsed(false, ImGuiCond_Once);
-            if (ImGui::Begin("Debug", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-                layoutAppeared = ImGui::IsWindowAppearing() || layoutAppeared;
+            if (section("Debug")) {
                 const float groupIndent = checkboxRowIndent - checkboxInset;
                 const float treeIndent = checkboxRowIndent + ImGui::GetStyle().ItemSpacing.x;
                 const auto alignLeaf = [treeIndent] {
@@ -1722,13 +1682,14 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (ImGui::Button("None")) lightingComponents = 0;
                 ImGui::SameLine();
                 ImGui::Text("Mask 0x%X", visibleLightingComponents());
+                ImGui::TreePop();
             }
+            ImGui::PopItemWidth();
             ImGui::End();
-        }
-        ImGui::Render();
-        if (ImGui::GetIO().WantSaveIniSettings) {
-            saveImGuiLayout();
-            ImGui::GetIO().WantSaveIniSettings = false;
+            ImGui::Render();
+            if (!viewport.drawControls(controlsClient.right, controlsClient.bottom)) {
+                PostMessageW(window, WM_CLOSE, 0, 0);
+            }
         }
 
         const unsigned visibleComponents = visibleLightingComponents();
@@ -1778,8 +1739,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         const bool automationReady = automationRequest && !automationWaitingForEnvironment &&
             (!automationCapture || raster ||
              (!preview && static_cast<unsigned>(frame->samples) >= automationMinSamples));
-        const auto directory = imguiSettingsPath.parent_path();
+        const auto& directory = buildDirectory;
         const auto capture = directory / L"viewport.bmp";
+        const int accumulatedSamples = displayed ? displayed->samples : 0;
+        const bool accumulating = !raster && !preview && accumulatedSamples < targetSamples;
         bool captured = false;
         static std::vector<ViewportPixel> composed;
         static unsigned shownMask = 0;
@@ -1810,6 +1773,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         const bool presented = viewport.draw(client.right, client.bottom, view,
             raster || selectedSphere >= 0 ? scene : nullptr, raster,
             renderSize, raster ? nullptr : composed.data(), frame->size, upload,
+            accumulatedSamples, accumulating ? targetSamples : 0,
             automationReady && automationCapture ? &capture : nullptr, captured);
         if (automationReady) {
             std::ofstream reply(directory / L"control.reply");
@@ -1837,12 +1801,13 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
 
         EndPaint(window, &paint);
-        if (layoutAppeared) InvalidateRect(window, nullptr, FALSE);
         if (!presented) PostMessageW(window, WM_CLOSE, 0, 0);
         return 0;
     }
     case WM_CLOSE:
-        if (ImGui::GetCurrentContext()) saveImGuiLayout();
+        if (controlWindow && IsWindowVisible(controlWindow)) {
+            saveWindowPlacement(controlWindow, L"ControlsPlacement");
+        }
         saveWindowPlacement(window);
         DestroyWindow(window);
         return 0;
@@ -1854,6 +1819,38 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
 }
 
+LRESULT CALLBACK controlsProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    const HWND renderWindow = GetWindow(window, GW_OWNER);
+    switch (message) {
+    case WM_CLOSE:
+        saveWindowPlacement(window, L"ControlsPlacement");
+        ShowWindow(window, SW_HIDE);
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        BeginPaint(window, &paint);
+        EndPaint(window, &paint);
+        InvalidateRect(renderWindow, nullptr, FALSE);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    default:
+        break;
+    }
+    if (ImGui::GetCurrentContext() && ImGui::GetIO().BackendPlatformUserData) {
+        const auto handled = ImGui_ImplWin32_WndProcHandler(window, message, wParam, lParam);
+        if ((message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) ||
+            (message >= WM_KEYFIRST && message <= WM_KEYLAST) ||
+            message == WM_MOUSELEAVE || message == WM_SETFOCUS || message == WM_KILLFOCUS) {
+            InvalidateRect(renderWindow, nullptr, FALSE);
+        }
+        if (handled) return handled;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
@@ -1863,12 +1860,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     wchar_t executable[32768];
     const DWORD length = GetModuleFileNameW(nullptr, executable, _countof(executable));
     if (length == 0 || length == _countof(executable)) return 1;
-    const auto buildDirectory = std::filesystem::path(executable).parent_path();
+    buildDirectory = std::filesystem::path(executable).parent_path();
     assetsDirectory = buildDirectory.parent_path() / L"assets";
     renderCacheDirectory = buildDirectory / L"render-cache";
     if (!loadEnvironmentPresets()) {
-        MessageBoxW(nullptr, L"Configure assets/environments.json before starting waltzkin. See README.md.",
-                    L"waltzkin", MB_OK | MB_ICONERROR);
+        MessageBoxW(nullptr, L"Configure assets/environments.json before starting Waltzkin. See README.md.",
+                    L"Waltzkin", MB_OK | MB_ICONERROR);
         return 1;
     }
     WNDCLASSW windowClass{};
@@ -1881,17 +1878,39 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         return 1;
     }
 
-    HWND window = CreateWindowExW(0, windowClass.lpszClassName, L"waltzkin",
+    HWND window = CreateWindowExW(0, windowClass.lpszClassName, L"Waltzkin",
                                   WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                                   900, 930, nullptr, nullptr, instance, nullptr);
     if (!window) {
         return 1;
     }
 
+    windowClass.lpfnWndProc = controlsProc;
+    windowClass.lpszClassName = L"WaltzkinControls";
+    if (!RegisterClassW(&windowClass)) {
+        DestroyWindow(window);
+        return 1;
+    }
+    RECT renderBounds{};
+    GetWindowRect(window, &renderBounds);
+    MONITORINFO monitor{sizeof(MONITORINFO)};
+    int controlsX = renderBounds.right + 8;
+    if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
+        controlsX = std::max(monitor.rcWork.left, std::min<LONG>(controlsX, monitor.rcWork.right - 480));
+    }
+    controlWindow = CreateWindowExW(WS_EX_TOOLWINDOW, windowClass.lpszClassName, L"Waltzkin | Lookdev",
+                                    WS_OVERLAPPEDWINDOW, controlsX, renderBounds.top,
+                                    480, 650, window, nullptr, instance, nullptr);
+    if (!controlWindow) {
+        DestroyWindow(window);
+        return 1;
+    }
+    AppendMenuW(GetSystemMenu(window, FALSE), MF_STRING, showControls, L"Lookdev Controls\tF2");
+
     const auto shader = buildDirectory / L"viewport.hlsl";
-    if (!viewport.initialize(window, shader)) {
+    if (!viewport.initialize(window, controlWindow, shader)) {
         MessageBoxW(window, L"Could not initialize the GPU viewport.",
-                    L"waltzkin", MB_OK | MB_ICONERROR);
+                    L"Waltzkin", MB_OK | MB_ICONERROR);
         DestroyWindow(window);
         return 1;
     }
@@ -1901,7 +1920,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     }
     if (activeEnvironment == environments.size()) {
         MessageBoxW(window, L"Could not load any environment registered in assets/environments.json.",
-                    L"waltzkin", MB_OK | MB_ICONERROR);
+                    L"Waltzkin", MB_OK | MB_ICONERROR);
         DestroyWindow(window);
         ImGui_ImplDX11_Shutdown();
         ImGui_ImplWin32_Shutdown();
@@ -1909,11 +1928,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         return 1;
     }
     applyEnvironment(activeEnvironment);
-    imguiSettingsPath = shader.parent_path() / L"imgui.ini";
-    loadImGuiLayout();
     SetTimer(window, automationTimer, 100, nullptr);
     std::thread worker(renderWorker, window);
     showWindowAtPreviousPosition(window, showCommand);
+    showWindowAtPreviousPosition(controlWindow, SW_SHOWNOACTIVATE, L"ControlsPlacement");
     MSG message{};
     BOOL status;
     while ((status = GetMessageW(&message, nullptr, 0, 0)) > 0) {

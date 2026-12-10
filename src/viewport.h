@@ -9,6 +9,8 @@
 
 #include "environment.h"
 
+struct ImGuiContext;
+
 struct ViewportPixel {
     float red, green, blue, alpha;
 };
@@ -35,21 +37,28 @@ public:
     struct EnvironmentTextures {
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> sky, diffuse, specular, mips;
     };
-    bool initialize(HWND window, const std::filesystem::path& shader);
+    bool initialize(HWND window, HWND controls, const std::filesystem::path& shader);
+    ~Viewport();
+    bool drawControls(int width, int height);
     bool prepareEnvironment(const Environment& skybox, const std::filesystem::path& cache,
                             EnvironmentTextures& textures) const;
     void setEnvironment(const EnvironmentTextures& textures) { environmentTextures = textures; }
     bool draw(int width, int height, const float (&view)[viewConstantCount], const float (*scene)[4], bool raster,
               ImageSize renderSize, const ViewportPixel* pixels, ImageSize imageSize, bool upload,
+              int accumulatingSamples, int targetSamples,
               const std::filesystem::path* capture, bool& captured);
 
 private:
+    ImGuiContext* overlayContext = nullptr;
     bool saveBackBuffer(const std::filesystem::path& path);
     template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
     Ptr<ID3D11Device> device;
     Ptr<ID3D11DeviceContext> context;
     Ptr<IDXGISwapChain1> swapchain;
     Ptr<ID3D11RenderTargetView> target;
+    Ptr<IDXGISwapChain1> controlsSwapchain;
+    Ptr<ID3D11RenderTargetView> controlsTarget;
+    ImageSize controlsSize{};
     Ptr<ID3D11VertexShader> vertex;
     Ptr<ID3D11PixelShader> pixel;
     Ptr<ID3D11Buffer> constants;
