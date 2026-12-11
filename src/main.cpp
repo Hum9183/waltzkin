@@ -228,7 +228,7 @@ enum class SpecularIblMode {
 };
 constexpr SpecularIblMode filteredSpecularModes[]{SpecularIblMode::Filtered4, SpecularIblMode::Filtered8,
     SpecularIblMode::Filtered16, SpecularIblMode::Filtered32, SpecularIblMode::Filtered64};
-SpecularIblMode specularIblMode = SpecularIblMode::Multilobe;
+SpecularIblMode specularIblMode = SpecularIblMode::SplitSum;
 int specularLobeCount = 4;
 float specularMipBias = -1.0f;
 
