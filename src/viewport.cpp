@@ -10,6 +10,7 @@
 #include <fstream>
 #include <cstdio>
 #include <d3dcompiler.h>
+#include <wincodec.h>
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
@@ -142,7 +143,7 @@ bool Viewport::initialize(HWND window, HWND controls, const std::filesystem::pat
     std::array<std::vector<float>, lobeLayerCount + 1> layers;
     for (auto& layer : layers) layer.resize(lutValues);
     // Bump the cache version when the integration or lobe fitting changes.
-    const auto cache = shader.parent_path() / L"render-cache" / L"brdf-v1.bin";
+    const auto cache = shader.parent_path() / L"render-cache" / L"brdf-v2.bin";
     if (!renderCache::read(cache, [&](auto& file) {
         for (auto& layer : layers) if (!renderCache::readValues(file, layer)) return false;
         return true;
@@ -162,8 +163,25 @@ bool Viewport::initialize(HWND window, HWND controls, const std::filesystem::pat
         });
     }
     const D3D11_SUBRESOURCE_DATA lutData{layers.front().data(), lutPitch, 0};
+    waltzkin::setGgxEnergyTable(layers.front(), indirect::lutSize);
     if (!makeIndirectTexture(indirect::lutSize, indirect::lutSize, 1,
                         DXGI_FORMAT_R32G32B32A32_FLOAT, &lutData, brdfLut)) return false;
+    constexpr int dielectricSliceValues = 2 * indirect::lutSize * indirect::lutSize;
+    constexpr UINT dielectricPitch = 2 * indirect::lutSize * sizeof(float);
+    constexpr int dielectricSlices = waltzkin::dielectricAlbedoIorCount;
+    const auto dielectricCache = cache.parent_path() / L"dielectric-albedo-v1.bin";
+    std::vector<float> dielectric(dielectricSliceValues * dielectricSlices);
+    if (!renderCache::read(dielectricCache, [&](auto& file) { return renderCache::readValues(file, dielectric); })) {
+        dielectric = indirect::integrateDielectricAlbedo();
+        renderCache::write(dielectricCache, [&](auto& file) { return renderCache::writeValues(file, dielectric); });
+    }
+    waltzkin::setDielectricAlbedoTable(dielectric, indirect::lutSize);
+    std::array<D3D11_SUBRESOURCE_DATA, dielectricSlices> dielectricData{};
+    for (int slice = 0; slice < dielectricSlices; ++slice) {
+        dielectricData[slice] = {dielectric.data() + slice * dielectricSliceValues, dielectricPitch, 0};
+    }
+    if (!makeIndirectTexture(indirect::lutSize, indirect::lutSize, dielectricSlices,
+                             DXGI_FORMAT_R32G32_FLOAT, dielectricData.data(), dielectricAlbedoLut)) return false;
     std::array<D3D11_SUBRESOURCE_DATA, lobeLayerCount> lobeData{};
     for (std::size_t i = 0; i < lobeData.size(); ++i) {
         lobeData[i] = {layers[i + 1].data(), lutPitch, 0};
@@ -275,10 +293,24 @@ bool Viewport::prepareEnvironment(const Environment& skybox, const std::filesyst
     return true;
 }
 
+bool Viewport::createDepth(ImageSize size, Ptr<ID3D11DepthStencilView>& view)
+{
+    D3D11_TEXTURE2D_DESC image{};
+    image.Width = size.width;
+    image.Height = size.height;
+    image.MipLevels = image.ArraySize = image.SampleDesc.Count = 1;
+    image.Format = DXGI_FORMAT_D32_FLOAT;
+    image.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    Ptr<ID3D11Texture2D> texture;
+    return SUCCEEDED(device->CreateTexture2D(&image, nullptr, &texture)) &&
+           SUCCEEDED(device->CreateDepthStencilView(texture.Get(), nullptr, view.ReleaseAndGetAddressOf()));
+}
+
 bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const float (*scene)[4], bool raster,
-                    ImageSize renderSize, const ViewportPixel* pixels, ImageSize imageSize, bool upload,
+                    ImageSize renderSize, bool actualSize, const ViewportPixel* pixels, ImageSize imageSize, bool upload,
                     int accumulatingSamples, int targetSamples,
-                    const std::filesystem::path* capture, bool& captured)
+                    const std::filesystem::path* capture, bool& captured,
+                    const std::filesystem::path* imagePath, bool& imageSaved)
 {
     if (w != width || h != height || !target) {
         context->OMSetRenderTargets(0, nullptr, nullptr);
@@ -289,16 +321,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
             FAILED(device->CreateRenderTargetView(back.Get(), nullptr, &target))) return false;
         width = w;
         height = h;
-        D3D11_TEXTURE2D_DESC image{};
-        image.Width = w;
-        image.Height = h;
-        image.MipLevels = image.ArraySize = image.SampleDesc.Count = 1;
-        image.Format = DXGI_FORMAT_D32_FLOAT;
-        image.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-        Ptr<ID3D11Texture2D> texture;
-        depth.Reset();
-        if (FAILED(device->CreateTexture2D(&image, nullptr, &texture)) ||
-            FAILED(device->CreateDepthStencilView(texture.Get(), nullptr, &depth))) return false;
+        if (!createDepth({w, h}, depth)) return false;
     }
     if (pixels && imageSize != sphereSize) {
         sphere.Reset();
@@ -319,57 +342,82 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                                    static_cast<UINT>(imageSize.width * sizeof(ViewportPixel)), 0);
     }
 
-    const float black[4]{};
-    context->ClearRenderTargetView(target.Get(), black);
-    context->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
-    const auto fitted = fitImage(renderSize, {w, h});
+    const auto fitted = actualSize ? renderSize : fitImage(renderSize, {w, h});
     const D3D11_VIEWPORT viewport{static_cast<float>((w-fitted.width)/2), static_cast<float>((h-fitted.height)/2),
                                   static_cast<float>(fitted.width), static_cast<float>(fitted.height), 0, 1};
-    context->RSSetViewports(1, &viewport);
-    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    context->IASetInputLayout(nullptr);
-    context->RSSetState(nullptr);
-    context->OMSetDepthStencilState(nullptr, 0);
-    context->VSSetShader(vertex.Get(), nullptr, 0);
-    context->PSSetShader(pixel.Get(), nullptr, 0);
-    context->UpdateSubresource(constants.Get(), 0, nullptr, view, 0, 0);
-    context->PSSetConstantBuffers(0, 1, constants.GetAddressOf());
-    context->PSSetSamplers(0, 1, sampler.GetAddressOf());
-    ID3D11ShaderResourceView* textures[]{environmentTextures.sky.Get(), pixels ? sphere.Get() : nullptr};
-    context->PSSetShaderResources(0, 2, textures);
-    context->Draw(3, 0);
-    if (scene) {
-        context->UpdateSubresource(sceneConstants.Get(), 0, nullptr, scene, 0, 0);
-        context->PSSetConstantBuffers(1, 1, sceneConstants.GetAddressOf());
-    }
-    if (raster) {
-        ID3D11ShaderResourceView* indirectMaps[]{environmentTextures.diffuse.Get(), environmentTextures.specular.Get(),
-                                                brdfLut.Get(), environmentTextures.mips.Get(), specularLobeLut.Get()};
-        context->PSSetShaderResources(2, 5, indirectMaps);
-        ID3D11SamplerState* indirectSamplers[]{lutSampler.Get(), environmentMipSampler.Get()};
-        context->PSSetSamplers(1, 2, indirectSamplers);
-        context->ClearDepthStencilView(depth.Get(), D3D11_CLEAR_DEPTH, 1, 0);
-        context->OMSetRenderTargets(1, target.GetAddressOf(), depth.Get());
-        context->RSSetState(meshRasterizer.Get());
-        context->IASetInputLayout(meshLayout.Get());
-        const UINT stride = sizeof(waltzkin::Vec3), offset = 0;
-        context->IASetVertexBuffers(0, 1, mesh.GetAddressOf(), &stride, &offset);
-        context->VSSetShader(meshVertex.Get(), nullptr, 0);
-        context->PSSetShader(meshPixel.Get(), nullptr, 0);
-        ID3D11Buffer* buffers[]{constants.Get(), sceneConstants.Get()};
-        context->VSSetConstantBuffers(0, 2, buffers);
-        context->PSSetConstantBuffers(0, 2, buffers);
-        context->DrawInstanced(meshVertexCount, 12, 0, 0);
-    }
-    if (scene && scene[0][3] >= 0) {
-        context->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
+    const auto drawScene = [&](ID3D11RenderTargetView* color, ID3D11DepthStencilView* sceneDepth,
+                               const D3D11_VIEWPORT& area, bool showOutline) {
+        const float black[4]{};
+        context->ClearRenderTargetView(color, black);
+        context->OMSetRenderTargets(1, &color, nullptr);
+        context->RSSetViewports(1, &area);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         context->IASetInputLayout(nullptr);
         context->RSSetState(nullptr);
+        context->OMSetDepthStencilState(nullptr, 0);
         context->VSSetShader(vertex.Get(), nullptr, 0);
-        context->PSSetShader(outlinePixel.Get(), nullptr, 0);
+        context->PSSetShader(pixel.Get(), nullptr, 0);
+        context->UpdateSubresource(constants.Get(), 0, nullptr, view, 0, 0);
+        context->PSSetConstantBuffers(0, 1, constants.GetAddressOf());
+        context->PSSetSamplers(0, 1, sampler.GetAddressOf());
+        ID3D11ShaderResourceView* textures[]{environmentTextures.sky.Get(), pixels ? sphere.Get() : nullptr};
+        context->PSSetShaderResources(0, 2, textures);
         context->Draw(3, 0);
+        if (scene) {
+            context->UpdateSubresource(sceneConstants.Get(), 0, nullptr, scene, 0, 0);
+            context->PSSetConstantBuffers(1, 1, sceneConstants.GetAddressOf());
+        }
+        if (raster) {
+            ID3D11ShaderResourceView* indirectMaps[]{environmentTextures.diffuse.Get(), environmentTextures.specular.Get(),
+                brdfLut.Get(), environmentTextures.mips.Get(), specularLobeLut.Get(), dielectricAlbedoLut.Get()};
+            context->PSSetShaderResources(2, ARRAYSIZE(indirectMaps), indirectMaps);
+            ID3D11SamplerState* indirectSamplers[]{lutSampler.Get(), environmentMipSampler.Get()};
+            context->PSSetSamplers(1, 2, indirectSamplers);
+            context->ClearDepthStencilView(sceneDepth, D3D11_CLEAR_DEPTH, 1, 0);
+            context->OMSetRenderTargets(1, &color, sceneDepth);
+            context->RSSetState(meshRasterizer.Get());
+            context->IASetInputLayout(meshLayout.Get());
+            const UINT stride = sizeof(waltzkin::Vec3), offset = 0;
+            context->IASetVertexBuffers(0, 1, mesh.GetAddressOf(), &stride, &offset);
+            context->VSSetShader(meshVertex.Get(), nullptr, 0);
+            context->PSSetShader(meshPixel.Get(), nullptr, 0);
+            ID3D11Buffer* buffers[]{constants.Get(), sceneConstants.Get()};
+            context->VSSetConstantBuffers(0, 2, buffers);
+            context->PSSetConstantBuffers(0, 2, buffers);
+            context->DrawInstanced(meshVertexCount, 12, 0, 0);
+        }
+        if (showOutline && scene && scene[0][3] >= 0) {
+            context->OMSetRenderTargets(1, &color, nullptr);
+            context->IASetInputLayout(nullptr);
+            context->RSSetState(nullptr);
+            context->VSSetShader(vertex.Get(), nullptr, 0);
+            context->PSSetShader(outlinePixel.Get(), nullptr, 0);
+            context->Draw(3, 0);
+        }
+    };
+    if (imagePath) {
+        D3D11_TEXTURE2D_DESC output{};
+        output.Width = renderSize.width;
+        output.Height = renderSize.height;
+        output.MipLevels = output.ArraySize = output.SampleDesc.Count = 1;
+        output.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        output.BindFlags = D3D11_BIND_RENDER_TARGET;
+        Ptr<ID3D11Texture2D> texture;
+        Ptr<ID3D11RenderTargetView> outputTarget;
+        Ptr<ID3D11DepthStencilView> outputDepth;
+        if (SUCCEEDED(device->CreateTexture2D(&output, nullptr, &texture)) &&
+            SUCCEEDED(device->CreateRenderTargetView(texture.Get(), nullptr, &outputTarget)) &&
+            (!raster || createDepth(renderSize, outputDepth))) {
+            const D3D11_VIEWPORT area{0, 0, static_cast<float>(renderSize.width),
+                                      static_cast<float>(renderSize.height), 0, 1};
+            drawScene(outputTarget.Get(), outputDepth.Get(), area, false);
+            imageSaved = saveTexture(texture.Get(), *imagePath);
+        }
     }
-    captured = capture && saveBackBuffer(*capture);
+    drawScene(target.Get(), depth.Get(), viewport, true);
+    Ptr<ID3D11Texture2D> back;
+    captured = capture && SUCCEEDED(swapchain->GetBuffer(0, IID_PPV_ARGS(&back))) &&
+               saveTexture(back.Get(), *capture);
     if (targetSamples > 0) {
         auto* controlsContext = ImGui::GetCurrentContext();
         ImGui::SetCurrentContext(overlayContext);
@@ -378,8 +426,11 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         ImGui::NewFrame();
         char samples[40];
         std::snprintf(samples, sizeof(samples), "%4d / %d spp", accumulatingSamples, targetSamples);
-        const float badgeWidth = std::min(240.0f, std::max(1.0f, viewport.Width - 20.0f));
-        const ImVec2 minimum(viewport.TopLeftX + viewport.Width - badgeWidth - 10.0f, viewport.TopLeftY + 10.0f);
+        const float left = std::max(0.0f, viewport.TopLeftX);
+        const float right = std::min(static_cast<float>(w), viewport.TopLeftX + viewport.Width);
+        const float top = std::max(0.0f, viewport.TopLeftY);
+        const float badgeWidth = std::min(240.0f, std::max(1.0f, right - left - 20.0f));
+        const ImVec2 minimum(right - badgeWidth - 10.0f, top + 10.0f);
         const auto& style = ImGui::GetStyle();
         const float lineHeight = ImGui::GetTextLineHeight();
         const float barHeight = ImGui::GetFrameHeight();
@@ -430,20 +481,48 @@ bool Viewport::drawControls(int w, int h)
     return SUCCEEDED(controlsSwapchain->Present(0, 0));
 }
 
-bool Viewport::saveBackBuffer(const std::filesystem::path& path)
+bool Viewport::saveTexture(ID3D11Texture2D* texture, const std::filesystem::path& path)
 {
-    Ptr<ID3D11Texture2D> back, staging;
-    if (FAILED(swapchain->GetBuffer(0, IID_PPV_ARGS(&back)))) return false;
+    Ptr<ID3D11Texture2D> staging;
     D3D11_TEXTURE2D_DESC desc{};
-    back->GetDesc(&desc);
+    texture->GetDesc(&desc);
     desc.BindFlags = 0;
     desc.MiscFlags = 0;
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     if (FAILED(device->CreateTexture2D(&desc, nullptr, &staging))) return false;
-    context->CopyResource(staging.Get(), back.Get());
+    context->CopyResource(staging.Get(), texture);
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+    if (path.extension() != L".bmp") {
+        const auto& container = _wcsicmp(path.extension().c_str(), L".png") == 0
+            ? GUID_ContainerFormatPng : GUID_ContainerFormatJpeg;
+        const auto encode = [&]() {
+            Ptr<IWICImagingFactory> factory;
+            Ptr<IWICStream> stream;
+            Ptr<IWICBitmapEncoder> encoder;
+            Ptr<IWICBitmapFrameEncode> frame;
+            Ptr<IWICBitmap> bitmap;
+            WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
+            return SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                              IID_PPV_ARGS(&factory))) &&
+                   SUCCEEDED(factory->CreateStream(&stream)) &&
+                   SUCCEEDED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
+                   SUCCEEDED(factory->CreateEncoder(container, nullptr, &encoder)) &&
+                   SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
+                   SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) &&
+                   SUCCEEDED(frame->Initialize(nullptr)) &&
+                   SUCCEEDED(frame->SetSize(desc.Width, desc.Height)) &&
+                   SUCCEEDED(frame->SetPixelFormat(&format)) &&
+                   SUCCEEDED(factory->CreateBitmapFromMemory(desc.Width, desc.Height, GUID_WICPixelFormat32bppBGR,
+                       mapped.RowPitch, mapped.RowPitch * desc.Height, static_cast<BYTE*>(mapped.pData), &bitmap)) &&
+                   SUCCEEDED(frame->WriteSource(bitmap.Get(), nullptr)) &&
+                   SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
+        };
+        const bool saved = encode();
+        context->Unmap(staging.Get(), 0);
+        return saved;
+    }
     const DWORD rowBytes = desc.Width * 4;
     BITMAPFILEHEADER header{};
     BITMAPINFOHEADER info{};

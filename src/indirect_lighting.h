@@ -182,6 +182,50 @@ inline std::vector<Vec3> convolveSpecular(const SourceMips& env, float roughness
     return image;
 }
 
+inline std::vector<float> integrateDielectricAlbedo()
+{
+    constexpr unsigned count = 1024;
+    constexpr int iorCount = waltzkin::dielectricAlbedoIorCount;
+    constexpr int sliceSize = 2 * lutSize * lutSize;
+    std::vector<float> lut(sliceSize * iorCount);
+    for (int y = 0; y < lutSize; ++y) {
+        const float roughness = std::max(0.045f, (y + 0.5f) / lutSize);
+        const float alpha = roughness * roughness;
+        const float a2 = alpha * alpha;
+        std::array<float, iorCount> average{};
+        for (int x = 0; x < lutSize; ++x) {
+            const float nv = (x + 0.5f) / lutSize;
+            const Vec3 view{std::sqrt(1.0f - nv * nv), 0, nv};
+            const float gv = std::sqrt(a2 + (1.0f - a2) * nv * nv);
+            std::array<float, iorCount> albedo{};
+            for (unsigned i = 0; i < count; ++i) {
+                const auto h = waltzkin::sampleVisibleGgx(view, alpha, (i + 0.5f) / count,
+                                                        2.0f * pi * radicalInverse(i));
+                const float vh = std::clamp(view.x * h.x + nv * h.z, 0.0f, 1.0f);
+                const float nl = 2.0f * vh * h.z - nv;
+                if (nl <= 0.0f) continue;
+                const float gl = std::sqrt(a2 + (1.0f - a2) * nl * nl);
+                // VNDF sampling cancels D and one visibility factor.
+                const float weight = nl * (nv + gv) / ((nv * gl + nl * gv) * count);
+                for (int slice = 1; slice < iorCount; ++slice) {
+                    albedo[slice] += weight * waltzkin::dielectricFresnelValue(vh, 1.0f + slice * 0.125f);
+                }
+            }
+            for (int slice = 0; slice < iorCount; ++slice) {
+                const float energy = std::clamp(albedo[slice], 0.0f, 1.0f);
+                lut[slice * sliceSize + 2 * (y * lutSize + x)] = energy;
+                average[slice] += 2.0f * nv * energy / lutSize;
+            }
+        }
+        for (int slice = 0; slice < iorCount; ++slice) {
+            for (int x = 0; x < lutSize; ++x) {
+                lut[slice * sliceSize + 2 * (y * lutSize + x) + 1] = average[slice];
+            }
+        }
+    }
+    return lut;
+}
+
 inline std::vector<float> integrateBrdf()
 {
     constexpr unsigned count = 256;
@@ -224,6 +268,13 @@ inline std::vector<float> integrateBrdf()
                 result[1] += f*weight;
             }
         }
+        float averageEnergy = 0.0f;
+        for (int x = 0; x < lutSize; ++x) {
+            const auto* result = &lut[4*(y*lutSize+x)];
+            const float nv = (x+0.5f)/lutSize;
+            averageEnergy += 2.0f * nv * std::clamp(result[0] + result[1], 0.0f, 1.0f) / lutSize;
+        }
+        for (int x = 0; x < lutSize; ++x) lut[4*(y*lutSize+x)+3] = averageEnergy;
     }
     return lut;
 }

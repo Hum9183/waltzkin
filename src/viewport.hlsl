@@ -7,6 +7,7 @@ Texture2DArray indirectSpecular : register(t3);
 Texture2D brdfLut : register(t4);
 Texture2D environmentMips : register(t5);
 Texture2DArray specularLobeLut : register(t6);
+Texture2DArray dielectricAlbedoLut : register(t7);
 SamplerState lutSampler : register(s1);
 SamplerState environmentMipSampler : register(s2);
 cbuffer View : register(b0) {
@@ -143,7 +144,8 @@ MeshVertex sphereVS(float3 normal : POSITION, uint id : SV_InstanceID) {
     return output;
 }
 
-float3 filteredSpecularIBL(float3 n, float3 wo, float nv, float roughness, float3 f0, uint sampleCount) {
+float3 filteredSpecularIBL(float3 n, float3 wo, float nv, float roughness,
+                           float4 material, float ior, uint sampleCount) {
     if (nv <= 0.0) return 0.0;
 
     const float clampedRoughness = clamp(roughness, 0.045, 1.0);
@@ -186,13 +188,19 @@ float3 filteredSpecularIBL(float3 n, float3 wo, float nv, float roughness, float
         // Křivánek and Colbert 2008: use a wider footprint for lower-probability samples.
         const float lod = max(0.0, 0.5 * log2(4.0 / (sampleCount * pdf * texelAngle)) + rasterSettings.z);
         const float3 light = environmentMips.SampleLevel(environmentMipSampler, skyUV(environmentDirection), lod).rgb;
-        const float m = 1.0 - vh;
-        const float3 fresnel = lerp(f0, 1.0, m*m*m*m*m);
+        const float3 fresnel = lerp(dielectricFresnel(vh, ior),
+                                   lerp(material.rgb, 1.0, schlickGrazing(vh)), material.w);
         // The GGX distribution cancels in BRDF * NdotL / PDF.
         const float weight = 2.0 * smithVisibility(nl, nv, alphaSquared) * nl * (nv + smithView);
         radiance += light * fresnel * weight;
     }
     return radiance / sampleCount;
+}
+
+float3 multiscatterTint(float3 base, float averageEnergy) {
+    return float3(multiscatterFresnel(base.r, averageEnergy),
+                  multiscatterFresnel(base.g, averageEnergy),
+                  multiscatterFresnel(base.b, averageEnergy));
 }
 
 float3 sampleSpecularPrefilter(float3 direction, float level) {
@@ -224,6 +232,16 @@ float3 multilobeSpecularIBL(float3 n, float3 wo, float nv, float roughness, floa
     return result;
 }
 
+float2 sampleDielectricAlbedo(float cosine, float roughness, float ior) {
+    const float slice = clamp((ior - 1.0) * 8.0, 0.0, 16.0);
+    const float low = floor(slice);
+    const float2 uv = float2(cosine, clamp(roughness, 0.045, 1.0));
+    const float2 a = dielectricAlbedoLut.SampleLevel(lutSampler, float3(uv, low), 0).xy;
+    if (slice == low) return a;
+    const float2 b = dielectricAlbedoLut.SampleLevel(lutSampler, float3(uv, low + 1.0), 0).xy;
+    return lerp(a, b, slice - low);
+}
+
 float4 spherePS(MeshVertex input) : SV_TARGET {
     float3 n = normalize(input.normal);
     float3 wo = normalize(cameraPosition.xyz - input.world);
@@ -235,6 +253,7 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
     float3 wi = directDirection.xyz;
     float cosine = saturate(dot(n,wi));
     float nv = saturate(dot(n,wo));
+    const float2 outgoingAlbedo = material.w < 1.0 ? sampleDielectricAlbedo(nv, roughness, ior) : 0.0;
     if ((mask & 3u) != 0 && cosine > 0 && nv > 0) {
         bool blocked = false;
         [branch] if ((mask & 16u) != 0) {
@@ -247,17 +266,21 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
             }
         }
         if (!blocked) {
-            float m = 1 - saturate(dot(wi, normalize(wi + wo)));
-            float grazing = m*m*m*m*m;
-            float3 diffuseBrdf = float3(evaluateDiffuseChannel(material.r, material.w, ior, grazing),
-                                        evaluateDiffuseChannel(material.g, material.w, ior, grazing),
-                                        evaluateDiffuseChannel(material.b, material.w, ior, grazing));
-            float3 brdf = (mask & 1u) != 0 ? diffuseBrdf : 0;
+            float3 h = normalize(wi + wo);
+            float vh = saturate(dot(wi, h));
+            float conductorGrazing = schlickGrazing(vh);
+            float dielectric = dielectricFresnel(vh, ior);
+            float3 brdf = 0;
+            if ((mask & 1u) != 0 && material.w < 1.0) {
+                const float incidentAlbedo = sampleDielectricAlbedo(cosine, roughness, ior).x;
+                brdf = material.rgb * (1.0 - material.w) *
+                    layeredDiffuseWeight(incidentAlbedo, outgoingAlbedo.x, outgoingAlbedo.y);
+            }
             if ((mask & 2u) != 0) {
                 float alpha = clamp(roughness, 0.045, 1);
                 alpha *= alpha;
                 float alphaSquared = alpha * alpha;
-                float nh = saturate(dot(n, normalize(wi + wo)));
+                float nh = saturate(dot(n, h));
                 uint debugMask = (uint)directDirection.w;
                 float distribution = (debugMask & 8u) != 0 ? 1.0 : ggxDistribution(nh, alphaSquared);
                 float visibility = 1.0;
@@ -273,26 +296,47 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
                     }
                 }
                 float scale = distribution * visibility;
-                float3 f0 = lerp(dielectricF0(ior), material.rgb, material.w);
                 uint fresnelMask = debugMask & 7u;
-                float3 f = ((fresnelMask & 1u) != 0 ? (1-grazing)*f0 : 0)
+                const float dielectricFresnel0 = dielectricF0(ior);
+                const float dielectricWeight = dielectricGrazing(dielectric, dielectricFresnel0);
+                const float grazing = lerp(dielectricWeight, conductorGrazing, material.w);
+                const float3 normalFresnel = lerp((1.0 - dielectricWeight) * dielectricFresnel0,
+                                                (1.0 - conductorGrazing) * material.rgb, material.w);
+                float3 f = ((fresnelMask & 1u) != 0 ? normalFresnel : 0)
                          + ((fresnelMask & 2u) != 0 ? grazing : 0);
                 if (fresnelMask == 0) f = 1.0;
                 brdf += scale * f;
+                if (debugMask == 7u && material.w > 0.0) {
+                    float r = clamp(roughness, 0.045, 1.0);
+                    float2 incident = brdfLut.SampleLevel(lutSampler, float2(cosine, r), 0).xy;
+                    float4 outgoing = brdfLut.SampleLevel(lutSampler, float2(nv, r), 0);
+                    float compensation = multiscatterBrdf(saturate(incident.x + incident.y),
+                                                           saturate(outgoing.x + outgoing.y), outgoing.w);
+                    brdf += material.w * compensation * multiscatterTint(material.rgb, outgoing.w);
+                }
             }
             direct = brdf * directIlluminance.rgb * cosine;
         }
     }
     if ((mask & 12u) == 0) return display(direct);
     float3 f0 = lerp(dielectricF0(ior),material.rgb,material.w);
-    float3 lut = brdfLut.SampleLevel(lutSampler,float2(nv,roughness),0).rgb;
+    // The prefiltered modes integrate the Schlick basis stored in the LUT.
+    float4 lut = brdfLut.SampleLevel(lutSampler,float2(nv,roughness),0);
     float3 response = f0 * lut.x + lut.y;
-    float3 diffuse = indirectDiffuse.SampleLevel(skySampler,skyUV(toEnvironment(n)),0).rgb
-                   * material.rgb * (1-material.w) * (1-f0) * (1-lut.z);
+    float3 irradianceOverPi = indirectDiffuse.SampleLevel(skySampler,skyUV(toEnvironment(n)),0).rgb;
+    // Cosine-convolved IBL approximates the direction-dependent incident
+    // transmission by its hemispherical average, canceling the normalization.
+    float3 diffuse = irradianceOverPi * material.rgb * (1-material.w) * (1.0 - outgoingAlbedo.x);
     if ((mask & 4u) != 0) direct += diffuse;
     if ((mask & 8u) == 0) return display(direct);
+    // Approximate hemispherical integration of the incident energy term with
+    // its cosine-weighted average when using prefiltered environment lighting.
+    if (material.w > 0.0 && 1.0 - lut.w > 0.0001) {
+        direct += irradianceOverPi * material.w * (1.0 - saturate(lut.x + lut.y)) *
+                  multiscatterTint(material.rgb, lut.w);
+    }
     [branch] if (rasterSettings.y > 0.0) {
-        return display(direct + filteredSpecularIBL(n, wo, nv, roughness, f0, (uint)rasterSettings.y));
+        return display(direct + filteredSpecularIBL(n, wo, nv, roughness, material, ior, (uint)rasterSettings.y));
     }
     // Frostbite's dominant direction approximation uses GGX alpha.
     const float alpha = roughness * roughness;

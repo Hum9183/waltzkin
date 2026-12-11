@@ -24,21 +24,64 @@ float dielectricF0(float ior)
     return ratio * ratio;
 }
 
-float evaluateDiffuseChannel(float baseColor, float metallic, float ior, float grazing)
+// Unpolarized Fresnel reflectance at an air–dielectric interface.
+float dielectricFresnel(float cosine, float ior)
 {
-    const float f0 = (1.0f - metallic) * dielectricF0(ior) + metallic * baseColor;
-    const float fresnel = f0 + (1.0f - f0) * grazing;
-    return (1.0f - fresnel) * (1.0f - metallic) * baseColor / pi;
+    if (ior == 1.0f) return 0.0f;
+    const float sinTransmittedSquared = (1.0f - cosine * cosine) / (ior * ior);
+    if (sinTransmittedSquared >= 1.0f) return 1.0f;
+    const float transmitted = sqrt(1.0f - sinTransmittedSquared);
+    const float rs = (cosine - ior * transmitted) / (cosine + ior * transmitted);
+    const float rp = (ior * cosine - transmitted) / (ior * cosine + transmitted);
+    return 0.5f * (rs * rs + rp * rp);
 }
 
-float evaluateChannel(float baseColor, float metallic, float ior, float grazing, float specularScale)
+float schlickGrazing(float cosine)
 {
-    const float f0 = (1.0f - metallic) * dielectricF0(ior) + metallic * baseColor;
-    const float fresnel = f0 + (1.0f - f0) * grazing;
-    return evaluateDiffuseChannel(baseColor, metallic, ior, grazing) + specularScale * fresnel;
+    const float m = 1.0f - cosine;
+    return m * m * m * m * m;
 }
 
-float3 evaluateStandardBrdf(float3 baseColor, float metallic, float perceptualRoughness, float ior,
+// Preserve the two debug components: F0 * (1 - grazing) and grazing.
+float dielectricGrazing(float fresnel, float f0)
+{
+    return clamp((fresnel - f0) / (1.0f - f0), 0.0f, 1.0f);
+}
+
+// Average Fresnel and energy compensation from Kulla/Conty and Hill.
+float multiscatterFresnel(float f0, float averageEnergy)
+{
+    const float averageFresnel = f0 + (1.0f - f0) / 21.0f;
+    return averageFresnel * averageFresnel * averageEnergy /
+           (1.0f - averageFresnel * (1.0f - averageEnergy));
+}
+
+// Kulla–Conty compensation for energy lost by single-scatter GGX.
+float multiscatterBrdf(float incidentEnergy, float outgoingEnergy, float averageEnergy)
+{
+    const float missing = 1.0f - averageEnergy;
+    return missing > 0.0001f
+        ? (1.0f - incidentEnergy) * (1.0f - outgoingEnergy) / (pi * missing)
+        : 0.0f;
+}
+
+// Kelemen–Szirmay-Kalos, Eq. 8. The inputs are directional albedos of the
+// specular layer and its cosine-weighted hemispherical average.
+float layeredDiffuseWeight(float incidentAlbedo, float outgoingAlbedo, float averageAlbedo)
+{
+    const float remaining = 1.0f - averageAlbedo;
+    return remaining > 0.0001f
+        ? (1.0f - incidentAlbedo) * (1.0f - outgoingAlbedo) / (pi * remaining)
+        : 0.0f;
+}
+
+float materialFresnelChannel(float baseColor, float metallic, float dielectric, float conductorGrazing)
+{
+    return (1.0f - metallic) * dielectric +
+           metallic * (baseColor + (1.0f - baseColor) * conductorGrazing);
+}
+
+float3 evaluateSingleScatterSpecular(float3 baseColor, float metallic, float perceptualRoughness, float ior,
                             float3 normal, float3 wi, float3 wo)
 {
     const float nDotI = clamp(dot(normal, wi), 0.0f, 1.0f);
@@ -60,12 +103,12 @@ float3 evaluateStandardBrdf(float3 baseColor, float metallic, float perceptualRo
     const float specularScale = ggxDistribution(nDotH, alphaSquared)
                               * smithVisibility(nDotI, nDotO, alphaSquared);
 
-    const float m = 1.0f - iDotH;
-    const float grazing = m * m * m * m * m;
+    const float dielectric = dielectricFresnel(iDotH, ior);
+    const float grazing = schlickGrazing(iDotH);
     const float3 result = {
-        evaluateChannel(baseColor.x, metallic, ior, grazing, specularScale),
-        evaluateChannel(baseColor.y, metallic, ior, grazing, specularScale),
-        evaluateChannel(baseColor.z, metallic, ior, grazing, specularScale)
+        specularScale * materialFresnelChannel(baseColor.x, metallic, dielectric, grazing),
+        specularScale * materialFresnelChannel(baseColor.y, metallic, dielectric, grazing),
+        specularScale * materialFresnelChannel(baseColor.z, metallic, dielectric, grazing)
     };
     return result;
 }

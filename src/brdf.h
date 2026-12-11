@@ -1,4 +1,5 @@
 #pragma once
+#include <vector>
 
 namespace waltzkin {
 
@@ -15,6 +16,19 @@ struct Material {
 
 float ggxDistributionValue(float nDotH, float alphaSquared);
 float smithVisibilityValue(float nDotI, float nDotO, float alphaSquared);
+float dielectricFresnelValue(float cosine, float ior);
+Vec3 sampleVisibleGgx(Vec3 view, float alpha, float u, float phi);
+Vec3 evaluateDiffuseBrdf(const Material& material, float nDotI, float nDotO);
+Vec3 evaluateSpecularBrdf(const Material& material, Vec3 normal, Vec3 wi, Vec3 wo);
+// IOR slices cover 1.0 through 3.0 at intervals of 0.125.
+constexpr int dielectricAlbedoIorCount = 17;
+void setDielectricAlbedoTable(const std::vector<float>& lut, int size);
+struct FresnelComponents {
+    Vec3 normal;
+    float grazing;
+};
+FresnelComponents fresnelComponents(const Material& material, float halfCosine);
+void setGgxEnergyTable(const std::vector<float>& lut, int size);
 
 // All directions are unit vectors, with wi and wo pointing away from the surface.
 // Returns f_r in inverse steradians. The incident cosine is applied by the caller.

@@ -40,9 +40,9 @@ VS Codeでは **Ctrl+Shift+B**、PowerShellでは `.\run.cmd` でビルドして
 - 起動時はパストレで表示します。**Renderer** の **Raster preview** をオンにするとラスタに切り替わります。視点とパストレの設定が同じなら、切り替えても集積を再利用します。
 - **Renderer** の **Environment** で、JSONに登録した環境を切り替えます。背景、環境光、指向性ライト、基準露出が切り替わり、パストレは集積をやり直します。
 - ラスタ表示中は **Rasterization** の **Specular IBL** で **Split-Sum**、**Filtered**、**Precomputed** を選べます。既定は **Precomputed・4ローブ** です。Filtered の **Samples** は4・8・16・32・64から選べ、**Mip Bias** の初期値は −1.0 です。Precomputed の **Lobes** では、起動時に求めた1・2・4・8ローブの近似を切り替えられます。
-- **Path Tracing** の **Sample limits** で **Camera AA** を4・16・64本から選べます。既定は4本です。Direct Diffuse、Direct Specular、Indirect Diffuse、Indirect Specular の総 spp は各256が既定で、16〜4096 sppを2倍刻みで選べます。総 spp をカメラレイに分配するため、64本を選ぶと各成分の下限は64 sppになります。**Inter-object bounces** は既定でオフです。
+- **Path Tracing** の **Sample limits** で **Camera AA** を4・16・64本から選べます。既定は4本です。ピクセルを格子状に分け、集積パスごとに各区画内のカメラレイの位置を変えます。総 spp の既定値は Direct Diffuse が16、Direct Specular が32、Indirect Diffuse と Indirect Specular が256です。16〜4096 sppを2倍刻みで選べます。総 spp をカメラレイに分配するため、64本を選ぶと各成分の下限は64 sppになります。**Inter-object bounces** は既定でオフです。
 - パストレ中に視点を動かすと、新しい視点の低解像度プレビューが表示されます。操作を止めると表示領域の解像度で段階的に集積します。Skyboxは操作中も表示領域の解像度です。
-- **Post Process** の **Exposure** と **Soft Clip** は、見出しのチェックボックスで適用を切り替えます。**Camera EV**、**Stops**、**Multiplier** は同じ露出を連動して編集する欄です。**Reset** で現在の環境の基準露出と Soft Clip の初期設定に戻します。
+- **Post Process** の **Exposure** と **Soft Clip** は、見出しのチェックボックスで適用を切り替えます。Soft Clip は既定でオン、Knee は 0.8 です。**Camera EV**、**Stops**、**Multiplier** は同じ露出を連動して編集する欄です。**Reset** で現在の環境の基準露出と Soft Clip の既定値に戻します。
 - **Debug** では Diffuse と Specular の適用をそれぞれ切り替え、展開すると Direct と Indirect を個別に選べます。親をオフにすると子の設定を保持したままグレーアウトします。Direct Specular では D、F、V も確認できます。Post Process と Debug の変更では既存の集積を使います。
 
 ## 開発用の操作窓口
@@ -51,12 +51,15 @@ waltzkinのウィンドウを開いた状態で、リポジトリのルートか
 
 ```powershell
 .\control.ps1 status
+.\control.ps1 section rasterization
+.\control.ps1 section 'rasterization closed'
 .\control.ps1 raster
 .\control.ps1 environment studio
 .\control.ps1 mask 5
 .\control.ps1 exposure -4.5
 .\control.ps1 knee 0.8
 .\control.ps1 softclip 1
+.\control.ps1 denoise 1
 .\control.ps1 skybox 0
 .\control.ps1 fov 50
 .\control.ps1 resolution '900 900'
@@ -72,7 +75,14 @@ waltzkinのウィンドウを開いた状態で、リポジトリのルートか
 
 `capture` は描画ウィンドウの画像を `build/viewport.bmp` に上書き保存します。CPUパストレでは引数で最低サンプル数を指定できます。コマンドと応答も `build/` 内だけでやり取りします。
 
-操作は別ウィンドウの **Lookdev** にまとまっています。閉じたパネルは描画ウィンドウで **F2** を押すと再表示できます。
+操作は別ウィンドウの **Settings** にまとまっています。閉じたパネルは描画ウィンドウで **F2** を押すと再表示できます。
+
+**Path Tracing → Denoise Beauty (OIDN)** は、集積完了後の HDR Beauty を CPU でデノイズします。
+[Open Image Denoise の Windows x64 パッケージ](https://github.com/RenderKit/oidn/releases)を使う場合は、
+パッケージの `include/` と `bin/` を `build/oidn/` に配置してからビルドしてください。
+OIDN が使えない環境では、集積した画像をそのまま表示します。
+
+`section` は指定した見出しの開閉状態を返します。見出し名に `open` または `closed` を続けると状態を変更し、次回起動時にも反映します。
 
 ## ソース構成
 
@@ -82,3 +92,8 @@ waltzkinのウィンドウを開いた状態で、リポジトリのルートか
 - `src/viewport.cpp`：D3D11のSkybox、球との合成、SDRの表示変換。
 - `src/viewport.hlsl`：Skybox、球のラスタライズ用シェーダー、共通のSDR表示変換。
 - `third_party/imgui/`：Dear ImGui v1.92.5のコアとWin32・D3D11バックエンド。ライセンスは同ディレクトリの `LICENSE.txt` を参照してください。
+
+## TODO
+
+- [ ] Arnold と Waltzkin の背景およびクローム反射の鮮明さの差を切り分ける。BNS Cafe を同じ HDRI・カメラ・900×900 で比較し、Arnold のピクセルフィルター（Gaussian / Box）と HDRI の mip bias を一つずつ変更する。背景とクロームの Indirect Specular を同じ条件で再測定する。予備計測では Arnold の背景の輝度勾配が3領域で14〜25%小さく、単体 Arnold では Box のほうが Gaussian より細部がシャープだった。
+- [ ] 金属 Fresnel に複素 IOR（`n, k`）を導入する。実在金属は実測値を基準とし、`Base Color` と `Edge Tint` から指定する方法は [Gulbrandsen の公開式](https://jcgt.org/published/0003/04/03/) を候補にする。平面テストで角度ごとの反射強度と色を現行の Schlick 近似と比較する。

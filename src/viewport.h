@@ -44,14 +44,16 @@ public:
                             EnvironmentTextures& textures) const;
     void setEnvironment(const EnvironmentTextures& textures) { environmentTextures = textures; }
     bool draw(int width, int height, const float (&view)[viewConstantCount], const float (*scene)[4], bool raster,
-              ImageSize renderSize, const ViewportPixel* pixels, ImageSize imageSize, bool upload,
+              ImageSize renderSize, bool actualSize, const ViewportPixel* pixels, ImageSize imageSize, bool upload,
               int accumulatingSamples, int targetSamples,
-              const std::filesystem::path* capture, bool& captured);
+              const std::filesystem::path* capture, bool& captured,
+              const std::filesystem::path* imagePath, bool& imageSaved);
 
 private:
     ImGuiContext* overlayContext = nullptr;
-    bool saveBackBuffer(const std::filesystem::path& path);
     template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
+    bool saveTexture(ID3D11Texture2D* texture, const std::filesystem::path& path);
+    bool createDepth(ImageSize size, Ptr<ID3D11DepthStencilView>& view);
     Ptr<ID3D11Device> device;
     Ptr<ID3D11DeviceContext> context;
     Ptr<IDXGISwapChain1> swapchain;
@@ -73,6 +75,7 @@ private:
     Ptr<ID3D11SamplerState> sampler;
     EnvironmentTextures environmentTextures;
     Ptr<ID3D11ShaderResourceView> brdfLut;
+    Ptr<ID3D11ShaderResourceView> dielectricAlbedoLut;
     Ptr<ID3D11SamplerState> lutSampler;
     Ptr<ID3D11ShaderResourceView> specularLobeLut;
     Ptr<ID3D11SamplerState> environmentMipSampler;

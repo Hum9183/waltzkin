@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <windowsx.h>
+#include <shobjidl.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Data.Json.h>
 
@@ -8,6 +9,7 @@
 #include "environment.h"
 #include "indirect_lighting.h"
 #include "viewport.h"
+#include "denoise.h"
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
@@ -41,6 +43,65 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 namespace {
 
 constexpr wchar_t settingsKey[] = L"Software\\waltzkin";
+constexpr wchar_t lookdevSectionsKey[] = L"Software\\waltzkin\\LookdevSections";
+
+struct SettingsSection {
+    const char* name;
+    const wchar_t* key;
+    bool open;
+    bool saved = false;
+};
+
+enum class Section { renderer, postProcess, pathTracing, rasterization, debug, camera,
+                     exposure, softClip, sampleLimits, diffuse, specular, directSpecular, fresnel, visibility };
+SettingsSection settingsSections[]{
+    {"renderer", L"renderer", true}, {"post-process", L"post-process", true},
+    {"path-tracing", L"path-tracing", true}, {"rasterization", L"rasterization", true},
+    {"debug", L"debug", true}, {"camera", L"camera", true},
+    {"exposure", L"exposure", false}, {"soft-clip", L"soft-clip", false},
+    {"sample-limits", L"sample-limits", false}, {"diffuse", L"diffuse", true},
+    {"specular", L"specular", true}, {"direct-specular", L"direct-specular", false},
+    {"fresnel", L"fresnel", false}, {"visibility", L"visibility", false},
+};
+
+void loadSection(SettingsSection& section, const wchar_t* key)
+{
+    DWORD open = 0;
+    DWORD size = sizeof(open);
+    if (RegGetValueW(HKEY_CURRENT_USER, lookdevSectionsKey, key, RRF_RT_REG_DWORD,
+                     nullptr, &open, &size) == ERROR_SUCCESS) {
+        section.open = open != 0;
+        section.saved = true;
+    }
+}
+
+bool saveSection(SettingsSection& section, bool open)
+{
+    const DWORD value = open;
+    if (RegSetKeyValueW(HKEY_CURRENT_USER, lookdevSectionsKey, section.key, REG_DWORD, &value, sizeof(value))
+        != ERROR_SUCCESS) return false;
+    section.open = open;
+    section.saved = true;
+    return true;
+}
+
+bool lookdevTreeNode(Section item, const char* label, ImGuiTreeNodeFlags flags = 0)
+{
+    auto& section = settingsSections[static_cast<unsigned>(item)];
+    if (!section.saved && ImGui::GetStateStorage()->GetInt(ImGui::GetID(label), -1) == -1) {
+        // Preserve preferences written by builds that used the numeric ImGui ID.
+        const auto legacy = std::to_wstring(ImGui::GetID(label));
+        loadSection(section, legacy.c_str());
+        if (section.saved) saveSection(section, section.open);
+    }
+    ImGui::SetNextItemOpen(section.open, ImGuiCond_Always);
+    const bool open = ImGui::TreeNodeEx(label, flags);
+    if (ImGui::IsItemToggledOpen()) {
+        section.open = open;
+        saveSection(section, open);
+    }
+    return open;
+}
 
 void saveWindowPlacement(HWND window, const wchar_t* name = L"WindowPlacement")
 {
@@ -59,7 +120,9 @@ void showWindowAtPreviousPosition(HWND window, int showCommand, const wchar_t* n
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, name,
                      RRF_RT_REG_BINARY, nullptr, &placement, &size) == ERROR_SUCCESS &&
         size == sizeof(placement) && placement.length == sizeof(placement)) {
-        placement.showCmd = placement.showCmd == SW_SHOWMAXIMIZED ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+        if (placement.showCmd != SW_SHOWMAXIMIZED) {
+            placement.showCmd = showCommand == SW_SHOWNOACTIVATE ? SW_SHOWNOACTIVATE : SW_SHOWNORMAL;
+        }
         if (SetWindowPlacement(window, &placement)) return;
     }
     ShowWindow(window, showCommand);
@@ -68,6 +131,66 @@ void showWindowAtPreviousPosition(HWND window, int showCommand, const wchar_t* n
 Viewport viewport;
 HWND controlWindow = nullptr;
 constexpr UINT showControls = 0x1100;
+constexpr UINT chooseImageFile = WM_APP + 3;
+std::filesystem::path pendingImagePath;
+std::filesystem::path lastImageFolder;
+bool imageDialogOpen = false;
+
+void selectImageFile(HWND owner, bool raster)
+{
+    using Microsoft::WRL::ComPtr;
+    SYSTEMTIME time{};
+    GetLocalTime(&time);
+    wchar_t filename[64];
+    swprintf_s(filename, L"Waltzkin_%ls_%04d-%02d-%02d_%02d-%02d-%02d",
+               raster ? L"Raster" : L"PathTracing",
+               time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond);
+
+    ComPtr<IFileSaveDialog> dialog;
+    const COMDLG_FILTERSPEC formats[]{
+        {L"JPEG image (*.jpg; *.jpeg)", L"*.jpg;*.jpeg"},
+        {L"PNG image (*.png)", L"*.png"}
+    };
+    FILEOPENDIALOGOPTIONS options{};
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))) ||
+        FAILED(dialog->GetOptions(&options)) ||
+        FAILED(dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST)) ||
+        FAILED(dialog->SetFileTypes(ARRAYSIZE(formats), formats)) ||
+        FAILED(dialog->SetFileTypeIndex(1)) ||
+        FAILED(dialog->SetDefaultExtension(L"jpg")) ||
+        FAILED(dialog->SetFileName(filename))) {
+        MessageBoxW(owner, L"Could not open the save dialog.", L"Save Image", MB_OK | MB_ICONERROR);
+        return;
+    }
+    dialog->SetTitle(L"Save Image");
+    ComPtr<IShellItem> folder;
+    if (!lastImageFolder.empty() &&
+        SUCCEEDED(SHCreateItemFromParsingName(lastImageFolder.c_str(), nullptr, IID_PPV_ARGS(&folder)))) {
+        dialog->SetDefaultFolder(folder.Get());
+    }
+    for (;;) {
+        const HRESULT result = dialog->Show(owner);
+        if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
+        ComPtr<IShellItem> file;
+        PWSTR selected = nullptr;
+        if (FAILED(result) || FAILED(dialog->GetResult(&file)) ||
+            FAILED(file->GetDisplayName(SIGDN_FILESYSPATH, &selected))) {
+            MessageBoxW(owner, L"Could not select the image file.", L"Save Image", MB_OK | MB_ICONERROR);
+            return;
+        }
+        std::filesystem::path path(selected);
+        CoTaskMemFree(selected);
+        const auto extension = path.extension().wstring();
+        if (_wcsicmp(extension.c_str(), L".jpg") == 0 || _wcsicmp(extension.c_str(), L".jpeg") == 0 ||
+            _wcsicmp(extension.c_str(), L".png") == 0) {
+            lastImageFolder = path.parent_path();
+            pendingImagePath = std::move(path);
+            return;
+        }
+        MessageBoxW(owner, L"Use a .jpg, .jpeg, or .png file extension.", L"Save Image", MB_OK | MB_ICONWARNING);
+        dialog->SetFileName(path.stem().c_str());
+    }
+}
 std::filesystem::path buildDirectory;
 std::filesystem::path assetsDirectory;
 std::filesystem::path renderCacheDirectory;
@@ -75,6 +198,7 @@ constexpr UINT_PTR automationTimer = 42;
 bool automationRequest = false;
 bool automationWaitingForEnvironment = false;
 bool automationCapture = false;
+std::filesystem::path automationImagePath;
 unsigned automationMinSamples = 0;
 
 constexpr float pi = 3.14159265358979323846f;
@@ -124,9 +248,10 @@ int filteredSpecularSampleCount()
 {
     return filteredSpecularSampleCount(specularIblMode);
 }
-bool softClip = true;
+constexpr bool defaultSoftClip = true;
+bool softClip = defaultSoftClip;
 using SampleLimits = std::array<int, 4>;
-SampleLimits sampleLimits{256, 256, 256, 256};
+SampleLimits sampleLimits{16, 32, 256, 256};
 constexpr int cameraAaOptions[]{4, 16, 64};
 int cameraAaSamples = cameraAaOptions[0];
 int targetSamples = 256;
@@ -147,6 +272,8 @@ bool directF90 = true;
 bool interObjectBounces = false;
 bool shadowsEnabled = true;
 bool skyboxVisible = true;
+bool actualSize = false;
+bool denoiseEnabled = true;
 std::atomic<unsigned> shadowRevision{0};
 bool exposureEnabled = true;
 float exposureEV = 0.0f;
@@ -253,17 +380,19 @@ Camera currentCamera()
 {
     const float scaleY = std::tan(verticalFov * pi / 360.0f);
     const float scaleX = scaleY * renderSize.width / renderSize.height;
-    return {std::sin(yaw), std::cos(yaw), std::sin(pitch), std::cos(pitch),
+    const bool halfTurn = std::abs(yaw) == pi;
+    return {halfTurn ? 0.0f : std::sin(yaw), halfTurn ? -1.0f : std::cos(yaw),
+            std::sin(pitch), std::cos(pitch),
             distanceToSphere, panX, panY, orbitPivot, scaleX, scaleY};
 }
 
 void setCameraPose(waltzkin::Vec3 position, float pitchDegrees, float yawDegrees)
 {
-    yaw = std::remainder(pi - yawDegrees * pi / 180.0f, 2.0f * pi);
+    yaw = std::remainder(yawDegrees, 360.0f) * (pi / 180.0f);
+    if (std::abs(yawDegrees) == 180.0f) yaw = std::copysign(pi, yawDegrees);
     pitch = pitchDegrees * pi / 180.0f;
     const auto camera = currentCamera();
-    // Present the same world-space convention as the Maya rig.
-    const waltzkin::Vec3 offset{-position.x-orbitPivot.x, position.y-orbitPivot.y, position.z-orbitPivot.z};
+    const waltzkin::Vec3 offset{position.x-orbitPivot.x, position.y-orbitPivot.y, position.z-orbitPivot.z};
     panX = dot(offset, camera.rotate(1, 0, 0));
     panY = dot(offset, camera.rotate(0, 1, 0));
     distanceToSphere = -dot(offset, camera.rotate(0, 0, 1));
@@ -317,8 +446,27 @@ void pollAutomation(HWND window)
     args >> action;
     bool valid = true;
     automationCapture = false;
+    automationImagePath.clear();
     automationMinSamples = 0;
-    if (action == "raster" || action == "path") {
+    if (action == "section") {
+        std::string name;
+        std::string operation;
+        args >> name >> operation;
+        const auto section = std::find_if(std::begin(settingsSections), std::end(settingsSections),
+            [&name](const SettingsSection& entry) { return name == entry.name; });
+        args >> std::ws;
+        if (section == std::end(settingsSections) || !args.eof() ||
+            (!operation.empty() && operation != "open" && operation != "closed")) {
+            std::ofstream(directory / L"control.reply") << "error invalid section or state\n";
+        } else if (!operation.empty() && !saveSection(*section, operation == "open")) {
+            std::ofstream(directory / L"control.reply") << "error could not save section state\n";
+        } else {
+            std::ofstream(directory / L"control.reply") << "ok section=" << section->name
+                << " state=" << (section->open ? "open" : "closed") << '\n';
+            InvalidateRect(window, nullptr, FALSE);
+        }
+        return;
+    } else if (action == "raster" || action == "path") {
         renderMode = action == "raster" ? RenderMode::Rasterization : RenderMode::PathTracing;
     } else if (action == "environment") {
         std::string id;
@@ -388,6 +536,17 @@ void pollAutomation(HWND window)
             renderSize = size;
             redrawView(window);
         } else valid = false;
+    } else if (action == "camera") {
+        waltzkin::Vec3 position{};
+        float pitchDegrees, yawDegrees;
+        if ((args >> position.x >> position.y >> position.z >> pitchDegrees >> yawDegrees) &&
+            std::isfinite(position.x) && std::isfinite(position.y) && std::isfinite(position.z) &&
+            std::isfinite(pitchDegrees) && std::isfinite(yawDegrees)) {
+            orbitPivot = {};
+            selectedSphere = -1;
+            setCameraPose(position, std::remainder(pitchDegrees, 360.0f), std::remainder(yawDegrees, 360.0f));
+            redrawView(window);
+        } else valid = false;
     } else if (action == "orbit") {
         float degrees;
         if ((args >> degrees) && std::isfinite(degrees)) {
@@ -417,6 +576,14 @@ void pollAutomation(HWND window)
     } else if (action == "softclip") {
         int value;
         if ((args >> value) && (value == 0 || value == 1)) softClip = value != 0;
+        else valid = false;
+    } else if (action == "denoise") {
+        int value;
+        if ((args >> value) && (value == 0 || value == 1)) denoiseEnabled = value != 0;
+        else valid = false;
+    } else if (action == "actualsize") {
+        int value;
+        if ((args >> value) && (value == 0 || value == 1)) actualSize = value != 0;
         else valid = false;
     } else if (action == "skybox") {
         int value;
@@ -454,6 +621,11 @@ void pollAutomation(HWND window)
         automationCapture = true;
         args >> std::ws;
         if (!args.eof() && (!(args >> automationMinSamples) || automationMinSamples > static_cast<unsigned>(targetSamples))) valid = false;
+    } else if (action == "saveimage") {
+        std::string format;
+        if ((args >> format) && (format == "jpg" || format == "png")) {
+            automationImagePath = directory / (L"render." + std::wstring(format.begin(), format.end()));
+        } else valid = false;
     } else if (action != "status") {
         valid = false;
     }
@@ -519,14 +691,20 @@ const Sphere* intersectScene(waltzkin::Vec3 origin, waltzkin::Vec3 ray,
     return closest;
 }
 
-const Sphere* primaryHit(int x, int y, ImageSize imageSize, const Camera& camera,
-                         waltzkin::Vec3& normal, waltzkin::Vec3& wo, waltzkin::Vec3& position,
-                         float subpixelX = 0.5f, float subpixelY = 0.5f)
+waltzkin::Vec3 primaryRay(int x, int y, ImageSize imageSize, const Camera& camera,
+                         float subpixelX, float subpixelY)
 {
     const float dx = (2.0f * (x + subpixelX) / imageSize.width - 1.0f) * camera.scaleX;
     const float dy = (1.0f - 2.0f * (y + subpixelY) / imageSize.height) * camera.scaleY;
     const float invLength = 1.0f / std::sqrt(dx * dx + dy * dy + 1.0f);
-    const auto ray = camera.rotate(dx * invLength, dy * invLength, invLength);
+    return camera.rotate(dx * invLength, dy * invLength, invLength);
+}
+
+const Sphere* primaryHit(int x, int y, ImageSize imageSize, const Camera& camera,
+                         waltzkin::Vec3& normal, waltzkin::Vec3& wo, waltzkin::Vec3& position,
+                         float subpixelX = 0.5f, float subpixelY = 0.5f)
+{
+    const auto ray = primaryRay(x, y, imageSize, camera, subpixelX, subpixelY);
     wo = {-ray.x, -ray.y, -ray.z};
     const auto origin = camera.eye();
 
@@ -538,7 +716,8 @@ void selectSphere(HWND window, int x, int y)
     RECT client{};
     GetClientRect(window, &client);
     if (client.right <= 0 || client.bottom <= 0) return;
-    const auto fitted = fitImage(renderSize, {static_cast<int>(client.right), static_cast<int>(client.bottom)});
+    const auto fitted = actualSize ? renderSize :
+        fitImage(renderSize, {static_cast<int>(client.right), static_cast<int>(client.bottom)});
     x -= (client.right - fitted.width) / 2;
     y -= (client.bottom - fitted.height) / 2;
     const auto camera = currentCamera();
@@ -797,24 +976,9 @@ void finishEnvironmentSwitch(HWND window)
 waltzkin::Vec3 selectBrdf(const waltzkin::Material& material, waltzkin::Vec3 n,
                           waltzkin::Vec3 wi, waltzkin::Vec3 wo, unsigned lobes)
 {
-    if (lobes == 0) return {};
-    const auto full = waltzkin::evaluateBrdf(material, n, wi, wo);
-    if (lobes == 3) return full;
-    if (dot(n,wi) <= 0 || dot(n,wo) <= 0) return {};
-    const waltzkin::Vec3 sum{wi.x+wo.x,wi.y+wo.y,wi.z+wo.z};
-    const float vh = std::clamp(dot(wi,sum)/std::sqrt(dot(sum,sum)),0.0f,1.0f);
-    const float m = 1-vh;
-    const float grazing = m*m*m*m*m;
-    const float ratio = (material.ior-1)/(material.ior+1);
-    const auto diffuse = [&](float base) {
-        const float f0 = (1-material.metallic)*ratio*ratio + material.metallic*base;
-        const float f = f0 + (1-f0)*grazing;
-        return (1-f)*(1-material.metallic)*base/pi;
-    };
-    const waltzkin::Vec3 d{diffuse(material.baseColor.x), diffuse(material.baseColor.y),
-                           diffuse(material.baseColor.z)};
-    return lobes == 1 ? d : waltzkin::Vec3{
-        std::max(0.0f,full.x-d.x), std::max(0.0f,full.y-d.y), std::max(0.0f,full.z-d.z)};
+    if (lobes == 1) return waltzkin::evaluateDiffuseBrdf(material, dot(n, wi), dot(n, wo));
+    if (lobes == 2) return waltzkin::evaluateSpecularBrdf(material, n, wi, wo);
+    return lobes == 3 ? waltzkin::evaluateBrdf(material, n, wi, wo) : waltzkin::Vec3{};
 }
 
 unsigned directSpecularDebugMask()
@@ -826,11 +990,10 @@ unsigned directSpecularDebugMask()
 
 struct Lighting {
     std::array<waltzkin::Vec3, 4> terms{};
-    // D on/off times four visibility variants. Each pair stores the weighted
-    // Schlick endpoints, so F0/F90 can be recombined after sampling.
+    // D on/off times four visibility variants, with Fresnel debug components.
     std::array<float, 16> directSpecular{};
     std::array<waltzkin::Vec3, 8> directSpecularF0{};
-    float coverage = 0.0f;
+    float coverage = 0.0f; // Number of paths whose camera ray hit geometry.
 
     void add(const Lighting& other)
     {
@@ -857,7 +1020,7 @@ struct Lighting {
                 const unsigned visibility = (debug & 16u) ? 3u : (debug >> 5) & 3u;
                 const unsigned index = ((debug & 8u ? 4u : 0u) + visibility) * 2u;
                 const unsigned fresnel = debug & 7u;
-                const float grazing = fresnel == 0 || (fresnel & 2u) ? directSpecular[index+1] : 0;
+                const float grazing = (fresnel & 2u) ? directSpecular[index+1] : 0;
                 const float unweightedBase = directSpecular[index];
                 const auto base = fresnel == 0 ? waltzkin::Vec3{unweightedBase, unweightedBase, unweightedBase}
                     : (fresnel & 1u) ? directSpecularF0[index / 2] : waltzkin::Vec3{};
@@ -874,32 +1037,6 @@ struct Lighting {
         return result;
     }
 };
-
-waltzkin::Vec3 sampleVisibleGgx(waltzkin::Vec3 view, float alpha, float u, float phi)
-{
-    // Stretch the view to the unit hemisphere, then sample its visible projection.
-    waltzkin::Vec3 stretched{alpha * view.x, alpha * view.y, view.z};
-    const float inverseLength = 1.0f / std::sqrt(dot(stretched, stretched));
-    stretched = {stretched.x * inverseLength, stretched.y * inverseLength, stretched.z * inverseLength};
-    const float xySquared = stretched.x * stretched.x + stretched.y * stretched.y;
-    const auto tangent = xySquared > 0.0f
-        ? waltzkin::Vec3{-stretched.y / std::sqrt(xySquared), stretched.x / std::sqrt(xySquared), 0.0f}
-        : waltzkin::Vec3{1, 0, 0};
-    const auto bitangent = cross(stretched, tangent);
-    const float radius = std::sqrt(u);
-    const float x = radius * std::cos(phi);
-    const float diskY = radius * std::sin(phi);
-    const float blend = 0.5f * (1.0f + stretched.z);
-    const float y = (1.0f - blend) * std::sqrt(std::max(0.0f, 1.0f - x*x)) + blend * diskY;
-    const float z = std::sqrt(std::max(0.0f, 1.0f - x*x - y*y));
-    waltzkin::Vec3 halfway{
-        alpha * (x*tangent.x + y*bitangent.x + z*stretched.x),
-        alpha * (x*tangent.y + y*bitangent.y + z*stretched.y),
-        std::max(0.0f, y*bitangent.z + z*stretched.z)
-    };
-    const float inverseHalfwayLength = 1.0f / std::sqrt(dot(halfway, halfway));
-    return {halfway.x * inverseHalfwayLength, halfway.y * inverseHalfwayLength, halfway.z * inverseHalfwayLength};
-}
 
 Lighting traceSurface(const EnvironmentLighting& lighting, waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
                         const waltzkin::Material& material, bool specular, int depth, std::uint32_t& rng,
@@ -937,8 +1074,8 @@ Lighting traceSurface(const EnvironmentLighting& lighting, waltzkin::Vec3 positi
             const waltzkin::Vec3 sum{l.x + wo.x, l.y + wo.y, l.z + wo.z};
             const float inverseLength = 1.0f / std::sqrt(dot(sum, sum));
             const float nh = std::clamp(dot(normal, sum) * inverseLength, 0.0f, 1.0f);
-            const float m = 1 - std::clamp(dot(l, sum) * inverseLength, 0.0f, 1.0f);
-            const float t = m*m*m*m*m;
+            const auto fresnel = waltzkin::fresnelComponents(material,
+                std::clamp(dot(l, sum) * inverseLength, 0.0f, 1.0f));
             const float roughness = std::clamp(material.roughness, 0.045f, 1.0f);
             const float a2 = roughness*roughness*roughness*roughness;
             const float nl = std::min(directCosine, 1.0f);
@@ -948,8 +1085,10 @@ Lighting traceSurface(const EnvironmentLighting& lighting, waltzkin::Vec3 positi
             const float distribution = waltzkin::ggxDistributionValue(nh, a2);
             for (unsigned i = 0; i < 8; ++i) {
                 const float scale = weight * visibility[i % 4] * (i < 4 ? distribution : 1.0f);
-                color.directSpecular[2*i] = scale * (1-t);
-                color.directSpecular[2*i+1] = scale * t;
+                color.directSpecular[2*i] = scale;
+                color.directSpecular[2*i+1] = scale * fresnel.grazing;
+                color.directSpecularF0[i] = {scale * fresnel.normal.x, scale * fresnel.normal.y,
+                                            scale * fresnel.normal.z};
             }
         }
         for (unsigned i = 0; i < 2; ++i) {
@@ -981,7 +1120,7 @@ Lighting traceSurface(const EnvironmentLighting& lighting, waltzkin::Vec3 positi
         const float phi = 2.0f * pi * azimuthSample;
         waltzkin::Vec3 local;
         if (specular) {
-            local = sampleVisibleGgx({dot(tangent, wo), dot(bitangent, wo), nDotView}, alpha, u, phi);
+            local = waltzkin::sampleVisibleGgx({dot(tangent, wo), dot(bitangent, wo), nDotView}, alpha, u, phi);
         } else {
             const float radius = std::sqrt(u);
             local = {radius * std::cos(phi), radius * std::sin(phi), std::sqrt(1.0f-u)};
@@ -1055,18 +1194,6 @@ Lighting sampleSurface(const EnvironmentLighting& lighting, waltzkin::Vec3 posit
                                         progressiveSobol ? &direction : nullptr);
         sum.add(color);
     }
-    // Apply the material before combining camera samples that can hit different spheres.
-    if (active & 2u) {
-        const float ratio = (material.ior-1)/(material.ior+1);
-        const float dielectric = (1-material.metallic)*ratio*ratio;
-        const auto base = material.baseColor;
-        for (std::size_t i = 0; i < sum.directSpecularF0.size(); ++i) {
-            const float weight = sum.directSpecular[2*i];
-            sum.directSpecularF0[i] = {weight*(dielectric + material.metallic*base.x),
-                weight*(dielectric + material.metallic*base.y), weight*(dielectric + material.metallic*base.z)};
-        }
-    }
-    sum.coverage = 1.0f;
     return sum;
 }
 
@@ -1100,12 +1227,48 @@ struct Frame {
     SampleLimits counts{};
 };
 
+std::future<std::vector<ViewportPixel>> denoiseJob;
+std::weak_ptr<const Frame> denoiseSource;
+std::vector<ViewportPixel> denoisedBeauty;
+
 std::mutex renderMutex;
 std::condition_variable renderRequested;
 RenderJob nextJob;
 bool pendingJob = false;
 bool stopping = false;
 std::array<std::shared_ptr<const Frame>, 2> shadowFrames;
+
+template<class RenderRange>
+void renderPixelRanges(std::size_t pixelCount, RenderRange renderRange)
+{
+    constexpr std::size_t pixelsPerRange = 128;
+    const auto rangeCount = (pixelCount + pixelsPerRange - 1) / pixelsPerRange;
+    static const auto cpuCount = std::max(1u, std::thread::hardware_concurrency());
+    const auto workers = std::min<std::size_t>(rangeCount, cpuCount > 2 ? cpuCount - 1 : cpuCount);
+    if (workers <= 1) {
+        renderRange(0, pixelCount);
+        return;
+    }
+
+    std::atomic<std::size_t> nextRange{0};
+    auto render = [&] {
+        for (;;) {
+            const auto begin = nextRange.fetch_add(1, std::memory_order_relaxed) * pixelsPerRange;
+            if (begin >= pixelCount || !renderRange(begin, std::min(begin + pixelsPerRange, pixelCount))) break;
+        }
+    };
+    const auto callback = [](PTP_CALLBACK_INSTANCE, void* data, PTP_WORK) {
+        (*static_cast<decltype(render)*>(data))();
+    };
+    if (const auto work = CreateThreadpoolWork(callback, &render, nullptr)) {
+        for (std::size_t i = 1; i < workers; ++i) SubmitThreadpoolWork(work);
+        render();
+        WaitForThreadpoolWorkCallbacks(work, FALSE);
+        CloseThreadpoolWork(work);
+    } else {
+        renderRange(0, pixelCount);
+    }
+}
 
 void renderWorker(HWND window)
 {
@@ -1127,32 +1290,41 @@ void renderWorker(HWND window)
         const auto pixelCount = static_cast<std::size_t>(job.size.width) * job.size.height;
         struct SurfacePixel {
             std::size_t index;
-            std::uint64_t hits = 0;
             Lighting sum{};
         };
         const int cameraSampleCount = job.cameraSamples;
         const int grid = static_cast<int>(std::sqrt(cameraSampleCount));
-        const auto traceCameraSample = [&](int x, int y, int sample, waltzkin::Vec3& normal,
-                                           waltzkin::Vec3& wo, waltzkin::Vec3& position) {
-            return primaryHit(x, y, job.size, job.camera, normal, wo, position,
-                              (sample % grid + 0.5f) / grid, (sample / grid + 0.5f) / grid);
+        const auto eye = job.camera.eye();
+        // The pixel's half-diagonal on the projection plane bounds the angle
+        // from its center ray. Enlarge each sphere by that cone's radius at
+        // the sphere center so pixels touching a silhouette are still traced.
+        const float pixelAngle = std::hypot(job.camera.scaleX / job.size.width,
+                                            job.camera.scaleY / job.size.height);
+        struct CameraBound {
+            waltzkin::Vec3 offset;
+            float discriminantTerm;
         };
+        std::array<CameraBound, spheres.size()> bounds{};
+        for (std::size_t i = 0; i < spheres.size(); ++i) {
+            const auto& sphere = spheres[i];
+            const waltzkin::Vec3 offset{sphere.center.x - eye.x, sphere.center.y - eye.y,
+                                       sphere.center.z - eye.z};
+            const float distanceSquared = dot(offset, offset);
+            const float radius = sphere.radius + std::sqrt(distanceSquared) * pixelAngle + 0.0001f;
+            bounds[i] = {offset, distanceSquared - radius * radius};
+        }
         std::vector<SurfacePixel> surfaces;
         const std::vector<Lighting> transparent(pixelCount);
         for (int y = 0; y < job.size.height && job.current(); ++y) {
             for (int x = 0; x < job.size.width; ++x) {
                 const auto index = static_cast<std::size_t>(y) * job.size.width + x;
-                SurfacePixel pixel{index};
-                for (int sample = 0; sample < cameraSampleCount; ++sample) {
-                    waltzkin::Vec3 normal{}, wo{}, position{};
-                    if (traceCameraSample(x, y, sample, normal, wo, position)) {
-                        pixel.hits |= std::uint64_t{1} << sample;
-                        pixel.sum.coverage += 1.0f / cameraSampleCount;
-                    }
-                }
-                if (pixel.hits != 0) {
-                    if (previous) pixel.sum = previous->pixels[index];
-                    surfaces.push_back(std::move(pixel));
+                const auto ray = primaryRay(x, y, job.size, job.camera, 0.5f, 0.5f);
+                if (std::any_of(bounds.begin(), bounds.end(), [&](const CameraBound& bound) {
+                    const float along = dot(ray, bound.offset);
+                    return bound.discriminantTerm <= 0.0f ||
+                           (along > 0.0f && along * along >= bound.discriminantTerm);
+                })) {
+                    surfaces.push_back({index, previous ? previous->pixels[index] : Lighting{}});
                 }
             }
         }
@@ -1169,22 +1341,33 @@ void renderWorker(HWND window)
             auto frame = std::make_shared<Frame>(Frame{job.size, job.revision, total, job.samples, transparent});
             for (unsigned i = 0; i < job.limits.size(); ++i) frame->counts[i] = std::min(total, job.limits[i]);
 
-            for (auto& pixel : surfaces) {
-                if (!job.current()) break;
-                const int x = static_cast<int>(pixel.index % job.size.width);
-                const int y = static_cast<int>(pixel.index / job.size.width);
-                const auto seed = static_cast<std::uint32_t>(pixel.index);
-                for (int sample = 0; sample < cameraSampleCount; ++sample) {
-                    if ((pixel.hits & (std::uint64_t{1} << sample)) == 0) continue;
-                    waltzkin::Vec3 normal{}, wo{}, position{};
-                    const auto* sphere = traceCameraSample(x, y, sample, normal, wo, position);
-                    auto rng = seed ^ (0x9e3779b9u * (done + sample + 1u));
-                    pixel.sum.add(sampleSurface(*job.lighting, position, normal, wo,
-                        sphere->material, done / cameraSampleCount, batch / cameraSampleCount,
-                        seed, rng, job.allowBounces, job.castShadows, active, sample, cameraSampleCount));
+            // Each pixel keeps its sample sequence and sum on one worker per pass.
+            renderPixelRanges(surfaces.size(), [&](std::size_t begin, std::size_t end) {
+                for (auto i = begin; i < end; ++i) {
+                    if (!job.current()) return false;
+                    auto& pixel = surfaces[i];
+                    const int x = static_cast<int>(pixel.index % job.size.width);
+                    const int y = static_cast<int>(pixel.index / job.size.width);
+                    const auto seed = static_cast<std::uint32_t>(pixel.index);
+                    for (int sample = 0; sample < cameraSampleCount; ++sample) {
+                        // Keep the camera and path random sequences independent.
+                        auto cameraRng = seed ^ (0x85ebca6bu * (done + 1u)) ^ (0xc2b2ae35u * (sample + 1u));
+                        const float offsetX = cameraSampleCount == 1 ? 0.5f : random01(cameraRng);
+                        const float offsetY = cameraSampleCount == 1 ? 0.5f : random01(cameraRng);
+                        waltzkin::Vec3 normal{}, wo{}, position{};
+                        const auto* sphere = primaryHit(x, y, job.size, job.camera, normal, wo, position,
+                            (sample % grid + offsetX) / grid, (sample / grid + offsetY) / grid);
+                        if (!sphere) continue;
+                        pixel.sum.coverage += batch / cameraSampleCount;
+                        auto rng = seed ^ (0x9e3779b9u * (done + sample + 1u));
+                        pixel.sum.add(sampleSurface(*job.lighting, position, normal, wo,
+                            sphere->material, done / cameraSampleCount, batch / cameraSampleCount,
+                            seed, rng, job.allowBounces, job.castShadows, active, sample, cameraSampleCount));
+                    }
+                    frame->pixels[pixel.index] = pixel.sum;
                 }
-                frame->pixels[pixel.index] = pixel.sum;
-            }
+                return true;
+            });
 
             std::lock_guard<std::mutex> lock(renderMutex);
             if (!job.current() || stopping) break;
@@ -1204,6 +1387,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (wParam == automationTimer) {
             finishEnvironmentSwitch(window);
             pollAutomation(window);
+            if (denoiseJob.valid() && denoiseJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                InvalidateRect(window, nullptr, FALSE);
+            }
         }
         return 0;
     case WM_LBUTTONDOWN:
@@ -1234,7 +1420,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             } else if (drag == Drag::pan) {
                 RECT client{};
                 GetClientRect(window, &client);
-                const auto fitted = fitImage(renderSize, {static_cast<int>(client.right), static_cast<int>(client.bottom)});
+                const auto fitted = actualSize ? renderSize :
+                    fitImage(renderSize, {static_cast<int>(client.right), static_cast<int>(client.bottom)});
                 const float scale = 2.0f * currentCamera().scaleY * distanceToSphere / fitted.height;
                 panX -= dx * scale;
                 panY += dy * scale;
@@ -1279,6 +1466,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if ((wParam & 0xfff0) == SC_KEYMENU) return 0;
         return DefWindowProcW(window, message, wParam, lParam);
     case frameReady:
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
+    case chooseImageFile:
+        selectImageFile(controlWindow, renderMode == RenderMode::Rasterization);
+        imageDialogOpen = false;
         InvalidateRect(window, nullptr, FALSE);
         return 0;
     case changeEnvironment:
@@ -1363,8 +1555,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                         waltzkin::Vec3 normal{}, wo{}, position{};
                         if (const Sphere* sphere = primaryHit(x, y, size, camera, normal, wo, position)) {
                             auto rng = index;
-                            const auto sum = sampleSurface(lighting, position, normal, wo, sphere->material,
+                            auto sum = sampleSurface(lighting, position, normal, wo, sphere->material,
                                 0, samples, index, rng, interObjectBounces, shadowsEnabled);
+                            sum.coverage = samples;
                             immediate.pixels[index] = sum;
                         }
                     }
@@ -1384,23 +1577,23 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
             ImGui::Begin("Lookdev", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                          ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
-            const auto section = [](const char* label) {
-                return ImGui::TreeNodeEx(label, ImGuiTreeNodeFlags_Framed |
+            const auto section = [](Section item, const char* label, bool inactive = false) {
+                if (inactive) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                }
+                const bool open = lookdevTreeNode(item, label, ImGuiTreeNodeFlags_Framed |
                     ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_DefaultOpen);
+                if (inactive) ImGui::PopStyleColor();
+                return open;
             };
             ImGui::PushItemWidth(-175.0f);
-            if (section("Renderer")) {
-                bool rasterPreview = raster;
-                if (ImGui::Checkbox("Raster preview", &rasterPreview)) {
-                    renderMode = rasterPreview ? RenderMode::Rasterization : RenderMode::PathTracing;
-                    InvalidateRect(window, nullptr, FALSE);
-                }
-                bool shadows = shadowsEnabled;
-                if (ImGui::Checkbox("Shadows", &shadows)) setShadows(window, shadows);
+            if (section(Section::renderer, "Renderer")) {
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted("Environment");
                 ImGui::SameLine();
-                ImGui::Checkbox("Skybox", &skyboxVisible);
+                ImGui::SetNextItemWidth(-FLT_MIN);
                 ImGui::BeginDisabled(environmentPending());
-                if (ImGui::BeginCombo("Environment", environmentPending() ? "Loading..." : preset.name.c_str())) {
+                if (ImGui::BeginCombo("##Environment", environmentPending() ? "Loading..." : preset.name.c_str())) {
                     for (std::size_t i = 0; i < environmentPresets.size(); ++i) {
                         ImGui::PushID(environmentPresets[i].id.c_str());
                         ImGui::BeginDisabled(!environmentAvailable(i));
@@ -1414,49 +1607,34 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 }
                 ImGui::EndDisabled();
                 if (environmentLoadFailed) ImGui::TextUnformatted("Could not load the selected environment.");
-                ImGui::TreePop();
-            }
-            if (section("Camera")) {
-                const auto eye = camera.eye();
-                float position[]{-eye.x, eye.y, eye.z};
-                float angles[]{pitch * 180.0f / pi, std::remainder(pi - yaw, 2.0f * pi) * 180.0f / pi};
-                bool poseChanged = ImGui::InputFloat3("Position (X, Y, Z)", position, "%.3f");
-                poseChanged |= ImGui::InputFloat2("Rotation (Pitch, Yaw)", angles, "%.2f");
-                if (poseChanged && std::isfinite(position[0]) && std::isfinite(position[1]) &&
-                    std::isfinite(position[2]) && std::isfinite(angles[0]) && std::isfinite(angles[1])) {
-                    setCameraPose({position[0], position[1], position[2]}, std::remainder(angles[0], 360.0f),
-                                  std::remainder(angles[1], 360.0f));
-                    redrawView(window);
+                bool rasterPreview = raster;
+                if (ImGui::Checkbox("Raster preview", &rasterPreview)) {
+                    renderMode = rasterPreview ? RenderMode::Rasterization : RenderMode::PathTracing;
+                    InvalidateRect(window, nullptr, FALSE);
                 }
-                float fov = verticalFov;
-                if (ImGui::InputFloat("Vertical FOV (deg)", &fov, 0, 0, "%.2f") && std::isfinite(fov)) {
-                    verticalFov = std::clamp(fov, 1.0f, 170.0f);
-                    redrawView(window);
+                bool shadows = shadowsEnabled;
+                if (ImGui::Checkbox("Shadows", &shadows)) setShadows(window, shadows);
+                ImGui::SameLine();
+                ImGui::Checkbox("Skybox", &skyboxVisible);
+                ImGui::SameLine();
+                ImGui::Checkbox("1:1", &actualSize);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Display one render pixel per screen pixel.");
+                ImGui::BeginDisabled(imageDialogOpen || !pendingImagePath.empty());
+                if (ImGui::Button("Save Image")) {
+                    imageDialogOpen = PostMessageW(window, chooseImageFile, 0, 0) != FALSE;
                 }
-                int dimensions[]{renderSize.width, renderSize.height};
-                if (ImGui::InputInt2("Resolution (W, H)", dimensions)) {
-                    renderSize = {std::clamp(dimensions[0], minRenderDimension, maxRenderDimension),
-                                  std::clamp(dimensions[1], minRenderDimension, maxRenderDimension)};
-                    redrawView(window);
-                }
-                if (ImGui::Button("Reset")) {
-                    orbitPivot = {};
-                    selectedSphere = -1;
-                    setCameraPose({0, 0, 9}, 0, 0);
-                    verticalFov = defaultVerticalFov;
-                    renderSize = defaultRenderSize;
-                    redrawView(window);
-                }
+                ImGui::EndDisabled();
                 ImGui::TreePop();
             }
             const float checkboxRowIndent = ImGui::GetTreeNodeToLabelSpacing();
             const float checkboxInset = std::min(1.0f, ImGui::GetStyle().FramePadding.y);
-            const auto checkboxHeader = [checkboxRowIndent, checkboxInset](const char* label, bool& enabled,
+            const auto checkboxHeader = [checkboxRowIndent, checkboxInset](Section item, const char* label, bool& enabled,
                                                                         ImGuiTreeNodeFlags flags = 0) {
                 ImGui::PushID(label);
                 const ImGuiStyle& style = ImGui::GetStyle();
                 const ImVec2 rowStart = ImGui::GetCursorScreenPos();
-                const bool open = ImGui::CollapsingHeader("##Settings", flags | ImGuiTreeNodeFlags_AllowOverlap);
+                const bool open = lookdevTreeNode(item, "##Settings", flags | ImGuiTreeNodeFlags_AllowOverlap |
+                                                 ImGuiTreeNodeFlags_CollapsingHeader);
                 const float rowHeight = ImGui::GetItemRectSize().y;
                 ImGui::SameLine();
                 ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
@@ -1474,9 +1652,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 ImGui::PopID();
                 return open;
             };
-            if (section("Post Process")) {
+            if (section(Section::postProcess, "Post Process")) {
                 ImGui::PushItemWidth(128.0f);
-                if (checkboxHeader("Exposure", exposureEnabled)) {
+                if (checkboxHeader(Section::exposure, "Exposure", exposureEnabled)) {
                     ImGui::Indent(checkboxRowIndent);
                     ImGui::BeginDisabled(!exposureEnabled);
                     const float exposureOffset = referenceCameraEV;
@@ -1496,7 +1674,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     ImGui::EndDisabled();
                     ImGui::Unindent(checkboxRowIndent);
                 }
-                if (checkboxHeader("Soft Clip", softClip)) {
+                if (checkboxHeader(Section::softClip, "Soft Clip", softClip)) {
                     ImGui::Indent(checkboxRowIndent);
                     ImGui::BeginDisabled(!softClip);
                     ImGui::SliderFloat("Knee", &knee, 0.0f, 0.99f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
@@ -1508,12 +1686,77 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     exposureEnabled = true;
                     exposureEV = preset.initialStops();
                     knee = 0.8f;
-                    softClip = true;
+                    softClip = defaultSoftClip;
                 }
                 ImGui::TreePop();
             }
-            if (raster) {
-                if (section("Rasterization")) {
+            if (section(Section::pathTracing, "Path Tracing", raster)) {
+                ImGui::BeginDisabled(raster);
+                ImGui::Checkbox("Denoise Beauty (OIDN)", &denoiseEnabled);
+                if (denoiseEnabled && !denoiseJob.valid() && !denoiseSource.expired() && denoisedBeauty.empty()) {
+                    ImGui::TextDisabled("OIDN unavailable");
+                }
+                if (ImGui::Checkbox("Inter-object bounces", &interObjectBounces)) {
+                    redrawView(window);
+                }
+                const int limits[]{16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
+                const char* labels[]{"16","32","64","128","256","512","1024","2048","4096"};
+                const char* names[]{"Direct Diffuse spp", "Direct Specular spp",
+                                    "Indirect Diffuse spp", "Indirect Specular spp"};
+                if (lookdevTreeNode(Section::sampleLimits, "Sample limits")) {
+                    const char* aaLabels[]{"4", "16", "64"};
+                    int aaIndex = static_cast<int>(std::find(std::begin(cameraAaOptions), std::end(cameraAaOptions),
+                                                             cameraAaSamples) - std::begin(cameraAaOptions));
+                    if (ImGui::Combo("Camera AA", &aaIndex, aaLabels, IM_ARRAYSIZE(aaLabels))) {
+                        setCameraAa(window, cameraAaOptions[aaIndex]);
+                    }
+                    const int firstLimit = cameraAaSamples == 64 ? 2 : 0;
+                    for (unsigned i = 0; i < sampleLimits.size(); ++i) {
+                        const auto* first = std::begin(limits) + firstLimit;
+                        int index = static_cast<int>(std::find(first, std::end(limits), sampleLimits[i]) - first);
+                        if (ImGui::Combo(names[i], &index, labels + firstLimit, IM_ARRAYSIZE(labels) - firstLimit)) {
+                            sampleLimits[i] = first[index];
+                            targetSamples = *std::max_element(sampleLimits.begin(), sampleLimits.end());
+                            redrawView(window);
+                        }
+                        if (!preview && frame == displayed.get())
+                            ImGui::TextDisabled("%d / %d", frame->counts[i], sampleLimits[i]);
+                    }
+                    ImGui::TreePop();
+                }
+                ImGui::Separator();
+                const bool fullFrame = !raster && !preview && frame == displayed.get();
+                const int target = preview || fullFrame ? frame->targetSamples : targetSamples;
+                const int done = preview || fullFrame ? frame->samples : 0;
+                const bool complete = fullFrame && done >= target;
+                const ImVec4 color = complete ? ImVec4(0.40f, 0.85f, 0.48f, 1.0f)
+                    : preview ? ImVec4(0.45f, 0.72f, 1.0f, 1.0f)
+                              : ImVec4(1.0f, 0.43f, 0.35f, 1.0f);
+                const auto pos = ImGui::GetCursorScreenPos();
+                const float lineHeight = ImGui::GetTextLineHeight();
+                ImGui::GetWindowDrawList()->AddCircleFilled(
+                    ImVec2(pos.x + 4.0f, pos.y + lineHeight * 0.5f), 4.0f,
+                    ImGui::GetColorU32(color));
+                ImGui::Dummy(ImVec2(8.0f, lineHeight));
+                ImGui::SameLine();
+                ImGui::TextColored(color, "%s", complete ? "Complete"
+                                    : preview ? "Camera preview" : "Accumulating");
+                if (!preview) {
+                    const float labelWidth = ImGui::CalcTextSize("0000 / 0000 spp").x;
+                    const float barWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x
+                        - ImGui::GetStyle().ItemSpacing.x - labelWidth);
+                    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, color);
+                    ImGui::ProgressBar(static_cast<float>(done) / target, ImVec2(barWidth, 0.0f), "");
+                    ImGui::PopStyleColor();
+                    ImGui::SameLine();
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::Text("%4d / %d spp", done, target);
+                }
+                ImGui::EndDisabled();
+                ImGui::TreePop();
+            }
+            if (section(Section::rasterization, "Rasterization", !raster)) {
+                ImGui::BeginDisabled(!raster);
                     static SpecularIblMode lastFilteredMode = SpecularIblMode::Filtered16;
                     if (filteredSpecularSampleCount() != 0) lastFilteredMode = specularIblMode;
                     constexpr const char* modes[]{"Split-Sum", "Filtered", "Precomputed"};
@@ -1546,74 +1789,16 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                         }
                     }
                     ImGui::Unindent();
-                    ImGui::TreePop();
-                }
-            } else if (section("Path Tracing")) {
-                if (ImGui::Checkbox("Inter-object bounces", &interObjectBounces)) {
-                    redrawView(window);
-                }
-                const int limits[]{16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
-                const char* labels[]{"16","32","64","128","256","512","1024","2048","4096"};
-                const char* names[]{"Direct Diffuse spp", "Direct Specular spp",
-                                    "Indirect Diffuse spp", "Indirect Specular spp"};
-                if (ImGui::TreeNode("Sample limits")) {
-                    const char* aaLabels[]{"4", "16", "64"};
-                    int aaIndex = static_cast<int>(std::find(std::begin(cameraAaOptions), std::end(cameraAaOptions),
-                                                             cameraAaSamples) - std::begin(cameraAaOptions));
-                    if (ImGui::Combo("Camera AA", &aaIndex, aaLabels, IM_ARRAYSIZE(aaLabels))) {
-                        setCameraAa(window, cameraAaOptions[aaIndex]);
-                    }
-                    const int firstLimit = cameraAaSamples == 64 ? 2 : 0;
-                    for (unsigned i = 0; i < sampleLimits.size(); ++i) {
-                        const auto* first = std::begin(limits) + firstLimit;
-                        int index = static_cast<int>(std::find(first, std::end(limits), sampleLimits[i]) - first);
-                        if (ImGui::Combo(names[i], &index, labels + firstLimit, IM_ARRAYSIZE(labels) - firstLimit)) {
-                            sampleLimits[i] = first[index];
-                            targetSamples = *std::max_element(sampleLimits.begin(), sampleLimits.end());
-                            redrawView(window);
-                        }
-                        if (!preview && frame == displayed.get())
-                            ImGui::TextDisabled("%d / %d", frame->counts[i], sampleLimits[i]);
-                    }
-                    ImGui::TreePop();
-                }
-                ImGui::Separator();
-                const bool fullFrame = !preview && frame == displayed.get();
-                const int target = preview || fullFrame ? frame->targetSamples : targetSamples;
-                const int done = preview || fullFrame ? frame->samples : 0;
-                const bool complete = fullFrame && done >= target;
-                const ImVec4 color = complete ? ImVec4(0.40f, 0.85f, 0.48f, 1.0f)
-                    : preview ? ImVec4(0.45f, 0.72f, 1.0f, 1.0f)
-                              : ImVec4(1.0f, 0.43f, 0.35f, 1.0f);
-                const auto pos = ImGui::GetCursorScreenPos();
-                const float lineHeight = ImGui::GetTextLineHeight();
-                ImGui::GetWindowDrawList()->AddCircleFilled(
-                    ImVec2(pos.x + 4.0f, pos.y + lineHeight * 0.5f), 4.0f,
-                    ImGui::GetColorU32(color));
-                ImGui::Dummy(ImVec2(8.0f, lineHeight));
-                ImGui::SameLine();
-                ImGui::TextColored(color, "%s", complete ? "Complete"
-                                    : preview ? "Camera preview" : "Accumulating");
-                if (!preview) {
-                    const float labelWidth = ImGui::CalcTextSize("0000 / 0000 spp").x;
-                    const float barWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x
-                        - ImGui::GetStyle().ItemSpacing.x - labelWidth);
-                    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, color);
-                    ImGui::ProgressBar(static_cast<float>(done) / target, ImVec2(barWidth, 0.0f), "");
-                    ImGui::PopStyleColor();
-                    ImGui::SameLine();
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::Text("%4d / %d spp", done, target);
-                }
+                ImGui::EndDisabled();
                 ImGui::TreePop();
             }
-            if (section("Debug")) {
+            if (section(Section::debug, "Debug")) {
                 const float groupIndent = checkboxRowIndent - checkboxInset;
                 const float treeIndent = checkboxRowIndent + ImGui::GetStyle().ItemSpacing.x;
                 const auto alignLeaf = [treeIndent] {
                     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + treeIndent);
                 };
-                if (checkboxHeader("Diffuse", diffuseEnabled, ImGuiTreeNodeFlags_DefaultOpen)) {
+                if (checkboxHeader(Section::diffuse, "Diffuse", diffuseEnabled, ImGuiTreeNodeFlags_DefaultOpen)) {
                     ImGui::Indent(groupIndent);
                     ImGui::BeginDisabled(!diffuseEnabled);
                     alignLeaf();
@@ -1623,16 +1808,16 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     ImGui::EndDisabled();
                     ImGui::Unindent(groupIndent);
                 }
-                if (checkboxHeader("Specular", specularEnabled, ImGuiTreeNodeFlags_DefaultOpen)) {
-                    const auto disclosure = [](const char* id) {
-                        const bool open = ImGui::TreeNodeEx(id, ImGuiTreeNodeFlags_NoTreePushOnOpen |
-                            ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_FramePadding, "%s", "");
+                if (checkboxHeader(Section::specular, "Specular", specularEnabled, ImGuiTreeNodeFlags_DefaultOpen)) {
+                    const auto disclosure = [](Section item, const char* id) {
+                        const bool open = lookdevTreeNode(item, id, ImGuiTreeNodeFlags_NoTreePushOnOpen |
+                            ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_FramePadding);
                         ImGui::SameLine();
                         return open;
                     };
                     ImGui::Indent(groupIndent);
                     ImGui::BeginDisabled(!specularEnabled);
-                    const bool specularOpen = disclosure("##DirectSpecular");
+                    const bool specularOpen = disclosure(Section::directSpecular, "##DirectSpecular");
                     ImGui::CheckboxFlags("Direct##Specular", &lightingComponents, 2u);
                     if (specularOpen) {
                         ImGui::Indent(treeIndent);
@@ -1640,7 +1825,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                         alignLeaf();
                         ImGui::Checkbox("D (GGX Distribution)", &directDistribution);
                         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Off: use D = 1.");
-                        const bool fresnelOpen = disclosure("##Fresnel");
+                        const bool fresnelOpen = disclosure(Section::fresnel, "##Fresnel");
                         ImGui::Checkbox("F (Fresnel)", &directFresnel);
                         if (fresnelOpen) {
                             ImGui::Indent(treeIndent);
@@ -1652,7 +1837,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                             ImGui::EndDisabled();
                             ImGui::Unindent(treeIndent);
                         }
-                        const bool visibilityOpen = disclosure("##Visibility");
+                        const bool visibilityOpen = disclosure(Section::visibility, "##Visibility");
                         ImGui::Checkbox("V (Smith Visibility)", &directVisibility);
                         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Off: use V = 1.");
                         if (visibilityOpen) {
@@ -1682,6 +1867,39 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (ImGui::Button("None")) lightingComponents = 0;
                 ImGui::SameLine();
                 ImGui::Text("Mask 0x%X", visibleLightingComponents());
+                ImGui::TreePop();
+            }
+            if (section(Section::camera, "Camera")) {
+                const auto eye = camera.eye();
+                float position[]{eye.x, eye.y, eye.z};
+                float angles[]{pitch * (180.0f / pi), yaw * (180.0f / pi)};
+                bool poseChanged = ImGui::InputFloat3("Position (X, Y, Z)", position, "%.3f");
+                poseChanged |= ImGui::InputFloat2("Rotation (Pitch, Yaw)", angles, "%.2f");
+                if (poseChanged && std::isfinite(position[0]) && std::isfinite(position[1]) &&
+                    std::isfinite(position[2]) && std::isfinite(angles[0]) && std::isfinite(angles[1])) {
+                    setCameraPose({position[0], position[1], position[2]}, std::remainder(angles[0], 360.0f),
+                                  std::remainder(angles[1], 360.0f));
+                    redrawView(window);
+                }
+                float fov = verticalFov;
+                if (ImGui::InputFloat("Vertical FOV (deg)", &fov, 0, 0, "%.2f") && std::isfinite(fov)) {
+                    verticalFov = std::clamp(fov, 1.0f, 170.0f);
+                    redrawView(window);
+                }
+                int dimensions[]{renderSize.width, renderSize.height};
+                if (ImGui::InputInt2("Resolution (W, H)", dimensions)) {
+                    renderSize = {std::clamp(dimensions[0], minRenderDimension, maxRenderDimension),
+                                  std::clamp(dimensions[1], minRenderDimension, maxRenderDimension)};
+                    redrawView(window);
+                }
+                if (ImGui::Button("Reset")) {
+                    orbitPivot = {};
+                    selectedSphere = -1;
+                    setCameraPose({0, 0, 9}, 0, 180);
+                    verticalFov = defaultVerticalFov;
+                    renderSize = defaultRenderSize;
+                    redrawView(window);
+                }
                 ImGui::TreePop();
             }
             ImGui::PopItemWidth();
@@ -1736,9 +1954,6 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 scene[3 + 2 * spheres.size() + i][1] = ball.material.ior;
             }
         }
-        const bool automationReady = automationRequest && !automationWaitingForEnvironment &&
-            (!automationCapture || raster ||
-             (!preview && static_cast<unsigned>(frame->samples) >= automationMinSamples));
         const auto& directory = buildDirectory;
         const auto capture = directory / L"viewport.bmp";
         const int accumulatedSamples = displayed ? displayed->samples : 0;
@@ -1747,7 +1962,14 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         static std::vector<ViewportPixel> composed;
         static unsigned shownMask = 0;
         static unsigned shownDebug = 0;
+        static bool showingDenoised = false;
         const unsigned debug = directSpecularDebugMask();
+        const bool wantsDenoised = denoiseEnabled && !raster && !preview && displayed &&
+            displayed->revision == viewRevision && displayed->samples == displayed->targetSamples &&
+            visibleComponents == 0xF && debug == 7u;
+        if (denoiseJob.valid() && denoiseJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            denoisedBeauty = denoiseJob.get();
+        }
         if (!raster && (upload || shownMask != visibleComponents || shownDebug != debug)) {
             composed.resize(frame->pixels.size());
 
@@ -1764,43 +1986,78 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                         color.z += sum.z / count;
                     }
                 }
-                composed[i] = {color.x, color.y, color.z, pixel.coverage};
+                composed[i] = {color.x, color.y, color.z, pixel.coverage / frame->samples};
             }
             shownMask = visibleComponents;
             shownDebug = debug;
             upload = true;
         }
+        if (wantsDenoised && !denoiseJob.valid() && denoiseSource.lock() != displayed) {
+            denoiseSource = displayed;
+            denoisedBeauty.clear();
+            denoiseJob = std::async(std::launch::async, [directory, size = frame->size, pixels = composed]() mutable {
+                if (!denoiseBeauty(directory, size, pixels)) return std::vector<ViewportPixel>{};
+                for (auto& pixel : pixels) {
+                    if (pixel.alpha == 0.0f) pixel = {};
+                }
+                return pixels;
+            });
+        }
+        const bool showDenoised = wantsDenoised && denoiseSource.lock() == displayed && !denoisedBeauty.empty();
+        upload |= showDenoised != showingDenoised;
+        if (!raster) showingDenoised = showDenoised;
+        const bool automationReady = automationRequest && !automationWaitingForEnvironment &&
+            (!automationCapture || raster || (!preview &&
+                static_cast<unsigned>(frame->samples) >= automationMinSamples &&
+                (!wantsDenoised || !denoiseJob.valid())));
+        const auto& image = showDenoised ? denoisedBeauty : composed;
+        const auto& imagePath = !pendingImagePath.empty() ? pendingImagePath : automationImagePath;
+        bool imageSaved = false;
         const bool presented = viewport.draw(client.right, client.bottom, view,
             raster || selectedSphere >= 0 ? scene : nullptr, raster,
-            renderSize, raster ? nullptr : composed.data(), frame->size, upload,
+            renderSize, actualSize, raster ? nullptr : image.data(), frame->size, upload,
             accumulatedSamples, accumulating ? targetSamples : 0,
-            automationReady && automationCapture ? &capture : nullptr, captured);
-        if (automationReady) {
+            automationReady && automationCapture ? &capture : nullptr, captured,
+            imagePath.empty() ? nullptr : &imagePath, imageSaved);
+        if (automationReady && (automationImagePath.empty() || pendingImagePath.empty())) {
             std::ofstream reply(directory / L"control.reply");
-            reply << (presented && (!automationCapture || captured) ? "ok" : "error")
+            reply << (presented && (!automationCapture || captured) &&
+                      (automationImagePath.empty() || imageSaved) ? "ok" : "error")
                   << " mode=" << (raster ? "raster" : "path")
                   << " environment=" << preset.id
                   << " resolution=" << renderSize.width << 'x' << renderSize.height << " fov=" << verticalFov
-                  << " camera=" << -camera.eye().x << ',' << camera.eye().y << ',' << camera.eye().z
+                  << " camera=" << camera.eye().x << ',' << camera.eye().y << ',' << camera.eye().z
+                  << " rotation=" << pitch * (180.0f / pi) << ',' << yaw * (180.0f / pi)
                   << " spp=" << (raster ? 0 : frame->samples)
                   << " mask=" << std::hex << visibleComponents << std::dec
                   << " exposure=" << exposureEV << " exposureenabled=" << exposureEnabled << " knee=" << knee
                   << " softclip=" << softClip << " selected=" << selectedSphere << " bounces=" << interObjectBounces
                   << " shadows=" << shadowsEnabled << " skybox=" << skyboxVisible
+                  << " actualsize=" << actualSize
+                  << " denoise=" << denoiseEnabled << " denoised=" << showDenoised
                   << " filteredspecular=" << (filteredSpecularSampleCount() != 0)
                   << " specularibl=" << static_cast<int>(specularIblMode)
                   << " filteredsamples=" << filteredSpecularSampleCount() << " specularmipbias=" << specularMipBias
                   << " specularlobes=" << specularLobeCount << " cameraaa=" << cameraAaSamples;
             if (captured) reply << " capture=viewport.bmp";
+            if (!automationImagePath.empty() && imageSaved) reply << " image=" << automationImagePath.filename().string();
             if (!raster && frame == displayed.get()) {
                 reply << " counts=" << frame->counts[0] << ',' << frame->counts[1]
                       << ',' << frame->counts[2] << ',' << frame->counts[3];
             }
             reply << '\n';
             automationRequest = false;
+            automationImagePath.clear();
         }
 
         EndPaint(window, &paint);
+        if (!pendingImagePath.empty()) {
+            const auto path = std::exchange(pendingImagePath, std::filesystem::path{});
+            if (!imageSaved) {
+                const auto saveResult = L"Could not save image:\n" + path.wstring();
+                MessageBoxW(controlWindow, saveResult.c_str(), L"Save Image", MB_OK | MB_ICONERROR);
+            }
+        }
         if (!presented) PostMessageW(window, WM_CLOSE, 0, 0);
         return 0;
     }
@@ -1812,6 +2069,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         DestroyWindow(window);
         return 0;
     case WM_DESTROY:
+        if (controlWindow) {
+            DestroyWindow(controlWindow);
+            controlWindow = nullptr;
+        }
         PostQuitMessage(0);
         return 0;
     default:
@@ -1821,8 +2082,12 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 
 LRESULT CALLBACK controlsProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
 {
-    const HWND renderWindow = GetWindow(window, GW_OWNER);
     switch (message) {
+    case WM_NCCREATE: {
+        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        break;
+    }
     case WM_CLOSE:
         saveWindowPlacement(window, L"ControlsPlacement");
         ShowWindow(window, SW_HIDE);
@@ -1831,7 +2096,9 @@ LRESULT CALLBACK controlsProc(HWND window, UINT message, WPARAM wParam, LPARAM l
         PAINTSTRUCT paint{};
         BeginPaint(window, &paint);
         EndPaint(window, &paint);
-        InvalidateRect(renderWindow, nullptr, FALSE);
+        if (const auto renderWindow = reinterpret_cast<HWND>(GetWindowLongPtrW(window, GWLP_USERDATA))) {
+            InvalidateRect(renderWindow, nullptr, FALSE);
+        }
         return 0;
     }
     case WM_ERASEBKGND:
@@ -1844,7 +2111,9 @@ LRESULT CALLBACK controlsProc(HWND window, UINT message, WPARAM wParam, LPARAM l
         if ((message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) ||
             (message >= WM_KEYFIRST && message <= WM_KEYLAST) ||
             message == WM_MOUSELEAVE || message == WM_SETFOCUS || message == WM_KILLFOCUS) {
-            InvalidateRect(renderWindow, nullptr, FALSE);
+            if (const auto renderWindow = reinterpret_cast<HWND>(GetWindowLongPtrW(window, GWLP_USERDATA))) {
+                InvalidateRect(renderWindow, nullptr, FALSE);
+            }
         }
         if (handled) return handled;
     }
@@ -1856,7 +2125,7 @@ LRESULT CALLBACK controlsProc(HWND window, UINT message, WPARAM wParam, LPARAM l
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 {
     SetProcessDPIAware();
-    winrt::init_apartment();
+    winrt::init_apartment(winrt::apartment_type::single_threaded);
     wchar_t executable[32768];
     const DWORD length = GetModuleFileNameW(nullptr, executable, _countof(executable));
     if (length == 0 || length == _countof(executable)) return 1;
@@ -1898,14 +2167,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
         controlsX = std::max(monitor.rcWork.left, std::min<LONG>(controlsX, monitor.rcWork.right - 480));
     }
-    controlWindow = CreateWindowExW(WS_EX_TOOLWINDOW, windowClass.lpszClassName, L"Waltzkin | Lookdev",
+    controlWindow = CreateWindowExW(WS_EX_TOOLWINDOW, windowClass.lpszClassName, L"Waltzkin | Settings",
                                     WS_OVERLAPPEDWINDOW, controlsX, renderBounds.top,
-                                    480, 650, window, nullptr, instance, nullptr);
+                                    480, 650, nullptr, nullptr, instance, window);
     if (!controlWindow) {
         DestroyWindow(window);
         return 1;
     }
-    AppendMenuW(GetSystemMenu(window, FALSE), MF_STRING, showControls, L"Lookdev Controls\tF2");
+    AppendMenuW(GetSystemMenu(window, FALSE), MF_STRING, showControls, L"Settings\tF2");
 
     const auto shader = buildDirectory / L"viewport.hlsl";
     if (!viewport.initialize(window, controlWindow, shader)) {
@@ -1928,10 +2197,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         return 1;
     }
     applyEnvironment(activeEnvironment);
+    for (auto& section : settingsSections) loadSection(section, section.key);
     SetTimer(window, automationTimer, 100, nullptr);
     std::thread worker(renderWorker, window);
-    showWindowAtPreviousPosition(window, showCommand);
     showWindowAtPreviousPosition(controlWindow, SW_SHOWNOACTIVATE, L"ControlsPlacement");
+    showWindowAtPreviousPosition(window, showCommand);
     MSG message{};
     BOOL status;
     while ((status = GetMessageW(&message, nullptr, 0, 0)) > 0) {
@@ -1945,6 +2215,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     }
     renderRequested.notify_one();
     worker.join();
+    if (denoiseJob.valid()) denoiseJob.wait();
     if (environmentPending()) pendingEnvironment.wait();
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
