@@ -68,7 +68,11 @@ vcpkg_installed/
 Testing/
 .cache/
 
-# Local environments
+# Local lighting and model settings
+/assets/user/
+/assets/lighting.json
 /assets/environments.json
 /assets/environments/
 /assets/truehdri/
+/assets/user-presets/
+/assets/settings.json

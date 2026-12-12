@@ -1,0 +1,23 @@
+{
+  "name": "Standard",
+  "materials": {
+    "white": {"baseColor":[0.85,0.85,0.85]},
+    "gray": {"baseColor":[0.18,0.18,0.18]},
+    "black": {"baseColor":[0.02,0.02,0.02]},
+    "chrome": {"baseColor":[0.95,0.95,0.95],"metallic":1}
+  },
+  "spheres": [
+    { "material": "white", "center": [2.475, 1.65, 0], "radius": 0.72, "roughness": 0.1 },
+    { "material": "gray", "center": [0.825, 1.65, 0], "radius": 0.72, "roughness": 0.1 },
+    { "material": "black", "center": [-0.825, 1.65, 0], "radius": 0.72, "roughness": 0.1 },
+    { "material": "chrome", "center": [-2.475, 1.65, 0], "radius": 0.72, "roughness": 0.1 },
+    { "material": "white", "center": [2.475, 0, 0], "radius": 0.72, "roughness": 0.5 },
+    { "material": "gray", "center": [0.825, 0, 0], "radius": 0.72, "roughness": 0.5 },
+    { "material": "black", "center": [-0.825, 0, 0], "radius": 0.72, "roughness": 0.5 },
+    { "material": "chrome", "center": [-2.475, 0, 0], "radius": 0.72, "roughness": 0.5 },
+    { "material": "white", "center": [2.475, -1.65, 0], "radius": 0.72, "roughness": 0.9 },
+    { "material": "gray", "center": [0.825, -1.65, 0], "radius": 0.72, "roughness": 0.9 },
+    { "material": "black", "center": [-0.825, -1.65, 0], "radius": 0.72, "roughness": 0.9 },
+    { "material": "chrome", "center": [-2.475, -1.65, 0], "radius": 0.72, "roughness": 0.9 }
+  ]
+}

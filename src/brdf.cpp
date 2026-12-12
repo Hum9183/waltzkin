@@ -88,6 +88,60 @@ float dielectricFresnelValue(float cosine, float ior)
     return dielectricFresnel(cosine, ior);
 }
 
+static float evaluateConductor(float cosine, float n, float k, ConductorFresnel model)
+{
+    return model == ConductorFresnel::Exact ? conductorFresnel(cosine, n, k)
+                                           : approximateConductorFresnel(cosine, n, k);
+}
+
+static float averageConductorFresnel(float n, float k, ConductorFresnel fresnel)
+{
+    constexpr int samples = 128;
+    float average = 0.0f;
+    for (int i = 0; i < samples; ++i) {
+        const float cosine = (i + 0.5f) / samples;
+        average += evaluateConductor(cosine, n, k, fresnel) * (2.0f * cosine / samples);
+    }
+    return average;
+}
+
+ConductorIor measuredConductorIor(Vec3 n, Vec3 k)
+{
+    constexpr auto model = ConductorFresnel::Exact;
+    return {n, k, {averageConductorFresnel(n.x, k.x, model), averageConductorFresnel(n.y, k.y, model),
+                   averageConductorFresnel(n.z, k.z, model)}, model};
+}
+
+Vec3 conductorReflectanceAtNormal(Vec3 n, Vec3 k)
+{
+    return {conductorFresnel(1.0f, n.x, k.x), conductorFresnel(1.0f, n.y, k.y),
+            conductorFresnel(1.0f, n.z, k.z)};
+}
+
+ConductorIor conductorIorFromColors(Vec3 baseColor, Vec3 specularColor, ConductorFresnel fresnel)
+{
+    // Gulbrandsen 2014, equations 2 and 12. The normal reflectance
+    // is limited below one so the upper IOR bound stays finite.
+    const auto convert = [fresnel](float base, float tint, float& n, float& k, float& average) {
+        const float r = clamp(base, 0.0f, 0.99f);
+        const float root = sqrt(r);
+        const float lower = (1.0f - r) / (1.0f + r);
+        const float upper = (1.0f + root) / (1.0f - root);
+        const float edge = clamp(tint, 0.0f, 1.0f);
+        n = edge * lower + (1.0f - edge) * upper;
+        const float plus = n + 1.0f, minus = n - 1.0f;
+        k = sqrt(std::max(0.0f, (r * plus * plus - minus * minus) / (1.0f - r)));
+
+        average = averageConductorFresnel(n, k, fresnel);
+    };
+    ConductorIor result{};
+    result.fresnel = fresnel;
+    convert(baseColor.x, specularColor.x, result.n.x, result.k.x, result.averageFresnel.x);
+    convert(baseColor.y, specularColor.y, result.n.y, result.k.y, result.averageFresnel.y);
+    convert(baseColor.z, specularColor.z, result.n.z, result.k.z, result.averageFresnel.z);
+    return result;
+}
+
 void setDielectricAlbedoTable(const std::vector<float>& lut, int size)
 {
     dielectricAlbedo = lut;
@@ -124,25 +178,60 @@ FresnelComponents fresnelComponents(const Material& material, float halfCosine)
         dielectricGrazing(dielectricFresnel(halfCosine, material.ior), f0);
     const float conductor = material.metallic * schlickGrazing(halfCosine);
     const float normal = (1.0f - material.metallic - dielectric) * f0;
+    if (material.conductor) {
+        const auto& ior = *material.conductor;
+        const auto split = [&](float base, float n, float k, float& baseTerm, float& grazingTerm) {
+            const float r = ior.fresnel == ConductorFresnel::Exact ? base : clamp(base, 0.0f, 0.99f);
+            const float weight = r < 1.0f ? (evaluateConductor(halfCosine, n, k, ior.fresnel) - r) / (1.0f - r) : 0.0f;
+            baseTerm = normal + material.metallic * r * (1.0f - weight);
+            grazingTerm = dielectric + material.metallic * weight;
+        };
+        FresnelComponents terms{};
+        split(material.baseColor.x, ior.n.x, ior.k.x, terms.normal.x, terms.grazing.x);
+        split(material.baseColor.y, ior.n.y, ior.k.y, terms.normal.y, terms.grazing.y);
+        split(material.baseColor.z, ior.n.z, ior.k.z, terms.normal.z, terms.grazing.z);
+        return terms;
+    }
     const float tint = material.metallic - conductor;
+    const float grazing = dielectric + conductor;
     return {{normal + tint * material.baseColor.x, normal + tint * material.baseColor.y,
-             normal + tint * material.baseColor.z}, dielectric + conductor};
+             normal + tint * material.baseColor.z}, {grazing, grazing, grazing}};
 }
 
 Vec3 evaluateSpecularBrdf(const Material& material, Vec3 normal, Vec3 wi, Vec3 wo)
 {
-    auto result = evaluateSingleScatterSpecular(material.baseColor, material.metallic, material.roughness, material.ior,
-                                       normal, wi, wo);
-    const float ni = dot(normal, wi), no = dot(normal, wo);
-    if (energySize == 0 || material.metallic == 0 || ni <= 0 || no <= 0) return result;
+    const float ni = clamp(dot(normal, wi), 0.0f, 1.0f), no = clamp(dot(normal, wo), 0.0f, 1.0f);
+    if (ni == 0.0f || no == 0.0f) return {};
+    const Vec3 sum{wi.x + wo.x, wi.y + wo.y, wi.z + wo.z};
+    const float invLength = 1.0f / sqrt(dot(sum, sum));
+    const Vec3 h{sum.x * invLength, sum.y * invLength, sum.z * invLength};
+    const float scaleSingle = specularReflectionScale(material.roughness, ni, no, clamp(dot(normal, h), 0.0f, 1.0f));
+    const float cosine = clamp(dot(wi, h), 0.0f, 1.0f);
+    const float dielectric = (1.0f - material.metallic) * dielectricFresnel(cosine, material.ior);
+    const auto* conductor = material.conductor ? &*material.conductor : nullptr;
+    const float grazing = schlickGrazing(cosine);
+    const auto single = [&](float base, float n, float k) {
+        const float metal = conductor ? evaluateConductor(cosine, n, k, conductor->fresnel)
+                                      : base + (1.0f - base) * grazing;
+        return scaleSingle * (dielectric + material.metallic * metal);
+    };
+    const Vec3 n = conductor ? conductor->n : Vec3{}, k = conductor ? conductor->k : Vec3{};
+    Vec3 result{single(material.baseColor.x, n.x, k.x), single(material.baseColor.y, n.y, k.y),
+                single(material.baseColor.z, n.z, k.z)};
+    if (energySize == 0 || material.metallic == 0) return result;
     const float r = clamp(material.roughness, 0.045f, 1.0f);
     const float average = sampleEnergy(ggxEnergy.data(), energySize, 0.5f, r, 1);
     const float incident = sampleEnergy(ggxEnergy.data(), energySize, ni, r, 0);
     const float outgoing = sampleEnergy(ggxEnergy.data(), energySize, no, r, 0);
     const float scale = material.metallic * multiscatterBrdf(incident, outgoing, average);
-    result.x += scale * multiscatterFresnel(material.baseColor.x, average);
-    result.y += scale * multiscatterFresnel(material.baseColor.y, average);
-    result.z += scale * multiscatterFresnel(material.baseColor.z, average);
+    const auto compensation = [&](float base, float averageFresnel) {
+        return scale * (conductor ? multiscatterFromAverageFresnel(averageFresnel, average)
+                                  : multiscatterFresnel(base, average));
+    };
+    const auto tint = conductor ? conductor->averageFresnel : Vec3{};
+    result.x += compensation(material.baseColor.x, tint.x);
+    result.y += compensation(material.baseColor.y, tint.y);
+    result.z += compensation(material.baseColor.z, tint.z);
     return result;
 }
 

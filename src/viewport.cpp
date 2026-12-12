@@ -384,7 +384,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
             ID3D11Buffer* buffers[]{constants.Get(), sceneConstants.Get()};
             context->VSSetConstantBuffers(0, 2, buffers);
             context->PSSetConstantBuffers(0, 2, buffers);
-            context->DrawInstanced(meshVertexCount, 12, 0, 0);
+            context->DrawInstanced(meshVertexCount, static_cast<UINT>(scene[sceneConstantCount - 2][0]), 0, 0);
         }
         if (showOutline && scene && scene[0][3] >= 0) {
             context->OMSetRenderTargets(1, &color, nullptr);

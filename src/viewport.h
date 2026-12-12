@@ -33,7 +33,8 @@ inline ImageSize fitImage(ImageSize image, ImageSize bounds)
 class Viewport {
 public:
     static constexpr unsigned viewConstantCount = 16;
-    static constexpr unsigned sceneConstantCount = 40;
+    static constexpr unsigned maxSpheres = 64;
+    static constexpr unsigned sceneConstantCount = 5 + 3 * maxSpheres;
     struct EnvironmentTextures {
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> sky, diffuse, specular, mips;
     };

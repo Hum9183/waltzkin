@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include <vector>
 
 namespace waltzkin {
@@ -7,13 +8,26 @@ struct Vec3 {
     float x, y, z;
 };
 
+enum class ConductorFresnel { Gulbrandsen, Exact };
+
+struct ConductorIor {
+    Vec3 n, k;
+    Vec3 averageFresnel;
+    ConductorFresnel fresnel = ConductorFresnel::Gulbrandsen;
+};
+
 struct Material {
     Vec3 baseColor{0.8f, 0.8f, 0.8f}; // Linear RGB, each channel in [0, 1].
     float metallic = 0.0f;            // [0, 1].
     float roughness = 0.5f;           // Perceptual roughness in [0, 1].
     float ior = 1.5f;
+    std::optional<ConductorIor> conductor{};
 };
 
+ConductorIor conductorIorFromColors(Vec3 baseColor, Vec3 specularColor,
+                                    ConductorFresnel fresnel = ConductorFresnel::Gulbrandsen);
+ConductorIor measuredConductorIor(Vec3 n, Vec3 k);
+Vec3 conductorReflectanceAtNormal(Vec3 n, Vec3 k);
 float ggxDistributionValue(float nDotH, float alphaSquared);
 float smithVisibilityValue(float nDotI, float nDotO, float alphaSquared);
 float dielectricFresnelValue(float cosine, float ior);
@@ -25,7 +39,7 @@ constexpr int dielectricAlbedoIorCount = 17;
 void setDielectricAlbedoTable(const std::vector<float>& lut, int size);
 struct FresnelComponents {
     Vec3 normal;
-    float grazing;
+    Vec3 grazing;
 };
 FresnelComponents fresnelComponents(const Material& material, float halfCosine);
 void setGgxEnergyTable(const std::vector<float>& lut, int size);

@@ -42,6 +42,37 @@ float schlickGrazing(float cosine)
     return m * m * m * m * m;
 }
 
+float conductorFresnel(float cosine, float n, float k)
+{
+    if (n == 1.0f && k == 0.0f) return 0.0f;
+    if (cosine == 0.0f) return 1.0f;
+    const float c2 = cosine * cosine;
+    const float s2 = 1.0f - c2;
+    const float n2 = n * n;
+    const float k2 = k * k;
+    const float t = n2 - k2 - s2;
+    const float a2b2 = sqrt(t * t + 4.0f * n2 * k2);
+    const float a = sqrt(clamp(0.5f * (a2b2 + t), 0.0f, a2b2));
+    const float s = a2b2 + c2;
+    const float crossTerm = 2.0f * a * cosine;
+    const float rs = (s - crossTerm) / (s + crossTerm);
+    const float p = c2 * a2b2 + s2 * s2;
+    const float rp = rs * (p - crossTerm * s2) / (p + crossTerm * s2);
+    return clamp(0.5f * (rs + rp), 0.0f, 1.0f);
+}
+
+// Gulbrandsen 2014, equations 4–6.
+float approximateConductorFresnel(float cosine, float n, float k)
+{
+    const float c2 = cosine * cosine;
+    const float nk2 = n * n + k * k;
+    const float crossTerm = 2.0f * n * cosine;
+    const float s = nk2 + c2;
+    const float p = nk2 * c2 + 1.0f;
+    return clamp(0.5f * ((s - crossTerm) / (s + crossTerm) +
+                         (p - crossTerm) / (p + crossTerm)), 0.0f, 1.0f);
+}
+
 // Preserve the two debug components: F0 * (1 - grazing) and grazing.
 float dielectricGrazing(float fresnel, float f0)
 {
@@ -49,11 +80,15 @@ float dielectricGrazing(float fresnel, float f0)
 }
 
 // Average Fresnel and energy compensation from Kulla/Conty and Hill.
-float multiscatterFresnel(float f0, float averageEnergy)
+float multiscatterFromAverageFresnel(float averageFresnel, float averageEnergy)
 {
-    const float averageFresnel = f0 + (1.0f - f0) / 21.0f;
     return averageFresnel * averageFresnel * averageEnergy /
            (1.0f - averageFresnel * (1.0f - averageEnergy));
+}
+
+float multiscatterFresnel(float f0, float averageEnergy)
+{
+    return multiscatterFromAverageFresnel(f0 + (1.0f - f0) / 21.0f, averageEnergy);
 }
 
 // Kulla–Conty compensation for energy lost by single-scatter GGX.
@@ -75,42 +110,12 @@ float layeredDiffuseWeight(float incidentAlbedo, float outgoingAlbedo, float ave
         : 0.0f;
 }
 
-float materialFresnelChannel(float baseColor, float metallic, float dielectric, float conductorGrazing)
+float specularReflectionScale(float perceptualRoughness, float nDotI, float nDotO, float nDotH)
 {
-    return (1.0f - metallic) * dielectric +
-           metallic * (baseColor + (1.0f - baseColor) * conductorGrazing);
-}
-
-float3 evaluateSingleScatterSpecular(float3 baseColor, float metallic, float perceptualRoughness, float ior,
-                            float3 normal, float3 wi, float3 wo)
-{
-    const float nDotI = clamp(dot(normal, wi), 0.0f, 1.0f);
-    const float nDotO = clamp(dot(normal, wo), 0.0f, 1.0f);
-    if (nDotI == 0.0f || nDotO == 0.0f) {
-        const float3 zero = {0.0f, 0.0f, 0.0f};
-        return zero;
-    }
-
-    const float3 sum = {wi.x + wo.x, wi.y + wo.y, wi.z + wo.z};
-    const float inverseLength = 1.0f / sqrt(dot(sum, sum));
-    const float3 h = {sum.x * inverseLength, sum.y * inverseLength, sum.z * inverseLength};
-    const float nDotH = clamp(dot(normal, h), 0.0f, 1.0f);
-    const float iDotH = clamp(dot(wi, h), 0.0f, 1.0f);
-
     const float roughness = clamp(perceptualRoughness, 0.045f, 1.0f);
     const float alpha = roughness * roughness;
     const float alphaSquared = alpha * alpha;
-    const float specularScale = ggxDistribution(nDotH, alphaSquared)
-                              * smithVisibility(nDotI, nDotO, alphaSquared);
-
-    const float dielectric = dielectricFresnel(iDotH, ior);
-    const float grazing = schlickGrazing(iDotH);
-    const float3 result = {
-        specularScale * materialFresnelChannel(baseColor.x, metallic, dielectric, grazing),
-        specularScale * materialFresnelChannel(baseColor.y, metallic, dielectric, grazing),
-        specularScale * materialFresnelChannel(baseColor.z, metallic, dielectric, grazing)
-    };
-    return result;
+    return ggxDistribution(nDotH, alphaSquared) * smithVisibility(nDotI, nDotO, alphaSquared);
 }
 
 #endif

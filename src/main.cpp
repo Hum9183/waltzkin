@@ -427,6 +427,7 @@ bool setCameraAa(HWND window, int samples)
 void selectSphere(HWND window, int x, int y);
 bool switchEnvironment(HWND window, std::size_t index);
 bool environmentPending();
+bool switchAssets(HWND window, const std::string& id);
 
 void pollAutomation(HWND window)
 {
@@ -477,6 +478,9 @@ void pollAutomation(HWND window)
             switchEnvironment(window, static_cast<std::size_t>(preset - std::begin(environmentPresets)));
         automationWaitingForEnvironment = valid && environmentPending() &&
             static_cast<std::size_t>(preset - std::begin(environmentPresets)) != activeEnvironment;
+    } else if (action == "assets") {
+        std::string id;
+        valid = (args >> id) && switchAssets(window, id);
     } else if (action == "filteredspecular") {
         int value;
         if ((args >> value) && (value == 0 || value == 1)) {
@@ -643,29 +647,36 @@ struct Sphere {
     waltzkin::Material material;
 };
 
-constexpr auto spheres = [] {
-    constexpr float roughnessByRow[]{0.10f, 0.50f, 0.90f};
-    constexpr waltzkin::Vec3 baseColorByColumn[]{
-        {0.85f, 0.85f, 0.85f}, {0.18f, 0.18f, 0.18f},
-        {0.02f, 0.02f, 0.02f}, {0.95f, 0.95f, 0.95f}
-    };
-    constexpr float spacing = 1.65f;
-    std::array<Sphere, 12> grid{};
-    for (int row = 0; row < 3; ++row) {
-        for (int column = 0; column < 4; ++column) {
-            const auto baseColor = baseColorByColumn[column];
-            grid[row * 4 + column] = {
-                {(1.5f - column) * spacing, (1 - row) * spacing, 0.0f},
-                0.72f,
-                {baseColor, column == 3 ? 1.0f : 0.0f,
-                 roughnessByRow[row]}
-            };
-        }
-    }
-    return grid;
-}();
+struct AssetSet {
+    std::string id, name;
+    std::shared_ptr<std::vector<Sphere>> spheres = std::make_shared<std::vector<Sphere>>();
+};
 
-const Sphere* intersectScene(waltzkin::Vec3 origin, waltzkin::Vec3 ray,
+std::vector<AssetSet> assetSets;
+std::size_t activeAssets = 0;
+std::vector<std::filesystem::path> invalidAssetFiles;
+bool useComplexIor = false;
+
+bool switchAssets(HWND window, const std::string& id)
+{
+    const auto found = std::find_if(assetSets.begin(), assetSets.end(),
+        [&](const AssetSet& assets) { return assets.id == id; });
+    if (found == assetSets.end()) return false;
+    const auto index = static_cast<std::size_t>(found - assetSets.begin());
+    if (index == activeAssets) return true;
+    const auto camera = currentCamera();
+    selectedSphere = -1;
+    orbitPivot = {};
+    const auto eye = camera.eye();
+    panX = dot(eye, camera.rotate(1, 0, 0));
+    panY = dot(eye, camera.rotate(0, 1, 0));
+    distanceToSphere = -dot(eye, camera.rotate(0, 0, 1));
+    activeAssets = index;
+    redrawView(window);
+    return true;
+}
+
+const Sphere* intersectScene(const std::vector<Sphere>& spheres, waltzkin::Vec3 origin, waltzkin::Vec3 ray,
                              waltzkin::Vec3& normal, waltzkin::Vec3& position)
 {
     const Sphere* closest = nullptr;
@@ -700,15 +711,14 @@ waltzkin::Vec3 primaryRay(int x, int y, ImageSize imageSize, const Camera& camer
     return camera.rotate(dx * invLength, dy * invLength, invLength);
 }
 
-const Sphere* primaryHit(int x, int y, ImageSize imageSize, const Camera& camera,
-                         waltzkin::Vec3& normal, waltzkin::Vec3& wo, waltzkin::Vec3& position,
-                         float subpixelX = 0.5f, float subpixelY = 0.5f)
+const Sphere* primaryHit(const std::vector<Sphere>& spheres, int x, int y, ImageSize imageSize,
+                         const Camera& camera, waltzkin::Vec3& normal, waltzkin::Vec3& wo, waltzkin::Vec3& position)
 {
-    const auto ray = primaryRay(x, y, imageSize, camera, subpixelX, subpixelY);
+    const auto ray = primaryRay(x, y, imageSize, camera, 0.5f, 0.5f);
     wo = {-ray.x, -ray.y, -ray.z};
     const auto origin = camera.eye();
 
-    return intersectScene(origin, ray, normal, position);
+    return intersectScene(spheres, origin, ray, normal, position);
 }
 
 void selectSphere(HWND window, int x, int y)
@@ -721,10 +731,11 @@ void selectSphere(HWND window, int x, int y)
     x -= (client.right - fitted.width) / 2;
     y -= (client.bottom - fitted.height) / 2;
     const auto camera = currentCamera();
+    const auto& spheres = *assetSets[activeAssets].spheres;
     waltzkin::Vec3 normal{}, wo{}, hit{};
     const Sphere* sphere = nullptr;
     if (x >= 0 && y >= 0 && x < fitted.width && y < fitted.height) {
-        sphere = primaryHit(x, y, fitted, camera, normal, wo, hit);
+        sphere = primaryHit(spheres, x, y, fitted, camera, normal, wo, hit);
     }
     const auto eye = camera.eye();
     selectedSphere = sphere ? static_cast<int>(sphere - spheres.data()) : -1;
@@ -822,11 +833,142 @@ bool environmentLoadFailed = false;
 
 bool environmentPending() { return pendingEnvironment.valid(); }
 
+std::optional<AssetSet> readAssetSet(const std::filesystem::path& path, bool complexIor)
+{
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return std::nullopt;
+    const std::string json{std::istreambuf_iterator<char>(file), {}};
+    namespace jsonApi = winrt::Windows::Data::Json;
+    const auto vector = [](const jsonApi::JsonArray& values, float low, float high) {
+        if (values.Size() != 3) throw winrt::hresult_invalid_argument();
+        const auto channel = [&](unsigned index) {
+            const double value = values.GetNumberAt(index);
+            if (!(value >= low && value <= high)) throw winrt::hresult_invalid_argument();
+            return static_cast<float>(value);
+        };
+        return waltzkin::Vec3{channel(0), channel(1), channel(2)};
+    };
+    try {
+        const auto object = jsonApi::JsonObject::Parse(winrt::to_hstring(json));
+        AssetSet set{winrt::to_string(path.stem().wstring()), winrt::to_string(object.GetNamedString(L"name"))};
+        const auto entries = object.GetNamedArray(L"spheres");
+        if (set.name.empty() || set.id.empty() || set.id.find_first_of(" \t\r\n") != std::string::npos ||
+            entries.Size() == 0 || entries.Size() > Viewport::maxSpheres) return std::nullopt;
+        const auto definitions = object.GetNamedObject(L"materials");
+        for (const auto& entry : entries) {
+            const auto sphere = entry.GetObject();
+            const auto definition = definitions.GetNamedObject(sphere.GetNamedString(L"material"));
+            const auto center = vector(sphere.GetNamedArray(L"center"), -10000, 10000);
+            const double radius = sphere.GetNamedNumber(L"radius");
+            const double roughness = sphere.GetNamedNumber(L"roughness");
+            const double metallic = definition.GetNamedNumber(L"metallic", 0.0);
+            const double ior = definition.GetNamedNumber(L"ior", 1.5);
+            if (!(radius >= 0.0001 && radius <= 10000 && roughness >= 0 && roughness <= 1 &&
+                  metallic >= 0 && metallic <= 1 && ior >= 1 && ior <= 3)) return std::nullopt;
+            waltzkin::Material material;
+            material.metallic = static_cast<float>(metallic);
+            material.roughness = static_cast<float>(roughness);
+            material.ior = static_cast<float>(ior);
+            const bool measured = definition.HasKey(L"n") || definition.HasKey(L"k");
+            if (measured) {
+                if (metallic != 1 || definition.HasKey(L"baseColor") || definition.HasKey(L"specularColor"))
+                    return std::nullopt;
+                const auto n = vector(definition.GetNamedArray(L"n"), 0.0001f, 1000);
+                const auto k = vector(definition.GetNamedArray(L"k"), 0, 1000);
+                material.baseColor = waltzkin::conductorReflectanceAtNormal(n, k);
+                material.conductor = waltzkin::measuredConductorIor(n, k);
+            } else {
+                material.baseColor = vector(definition.GetNamedArray(L"baseColor"), 0, 1);
+                if (definition.HasKey(L"specularColor")) {
+                    const auto tint = vector(definition.GetNamedArray(L"specularColor"), 0, 1);
+                    material.conductor = waltzkin::conductorIorFromColors(material.baseColor, tint);
+                } else if (complexIor && metallic > 0) {
+                    material.conductor = waltzkin::conductorIorFromColors(material.baseColor, {1, 1, 1});
+                }
+            }
+            set.spheres->push_back({center, static_cast<float>(radius), material});
+        }
+        return set;
+    } catch (const winrt::hresult_error&) {
+        return std::nullopt;
+    }
+}
+
+std::filesystem::path configuredAssetPath(const wchar_t* key)
+{
+    const auto path = assetsDirectory / L"settings.json";
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return {};
+    std::string json{std::istreambuf_iterator<char>(file), {}};
+    if (json.compare(0, 3, "\xEF\xBB\xBF") == 0) json.erase(0, 3);
+    try {
+        namespace jsonApi = winrt::Windows::Data::Json;
+        const auto object = jsonApi::JsonObject::Parse(winrt::to_hstring(json));
+        const auto value = object.GetNamedString(key, L"");
+        if (value.empty()) return {};
+        return assetsDirectory / std::filesystem::path(std::wstring_view(value));
+    } catch (const winrt::hresult_error&) {
+        if (std::find(invalidAssetFiles.begin(), invalidAssetFiles.end(), path.filename()) == invalidAssetFiles.end())
+            invalidAssetFiles.push_back(path.filename());
+        return {};
+    }
+}
+
+bool loadAssetSets()
+{
+    std::vector<AssetSet> loaded;
+    std::vector<std::filesystem::path> invalid;
+    const auto scan = [&](const std::filesystem::path& directory) {
+        std::error_code error;
+        std::vector<std::filesystem::path> files;
+        for (std::filesystem::directory_iterator entry(directory, error), end;
+             !error && entry != end; entry.increment(error)) {
+            std::error_code fileError;
+            if (entry->path().extension() == L".json" && entry->is_regular_file(fileError))
+                files.push_back(entry->path());
+        }
+        std::sort(files.begin(), files.end());
+        for (const auto& path : files) {
+            auto set = readAssetSet(path, useComplexIor);
+            const auto matching = [&](const AssetSet& existing) { return set->id == existing.id; };
+            if (!set || std::any_of(loaded.begin(), loaded.end(), matching)) {
+                invalid.push_back(path.filename());
+            } else {
+                loaded.push_back(std::move(*set));
+            }
+        }
+    };
+    scan(assetsDirectory / L"builtin" / L"models");
+    const auto standard = std::find_if(loaded.begin(), loaded.end(),
+        [](const AssetSet& set) { return set.id == "standard"; });
+    if (standard == loaded.end()) return false;
+    std::rotate(loaded.begin(), standard, standard + 1);
+    const auto userModels = configuredAssetPath(L"userAssetsFolder");
+    const auto defaultUserModels = assetsDirectory / L"user" / L"models";
+    std::error_code userModelsError;
+    const auto defaultDirectory = std::filesystem::is_directory(defaultUserModels, userModelsError)
+        ? defaultUserModels : assetsDirectory / L"user-presets";
+    scan(userModels.empty() ? defaultDirectory : userModels);
+    assetSets = std::move(loaded);
+    invalidAssetFiles.insert(invalidAssetFiles.end(), invalid.begin(), invalid.end());
+    return true;
+}
+
 bool loadEnvironmentPresets()
 {
-    std::ifstream file(assetsDirectory / L"environments.json", std::ios::binary);
+    auto path = configuredAssetPath(L"lightingFile");
+    if (path.empty()) {
+        path = assetsDirectory / L"user" / L"lighting.json";
+        for (const auto* legacy : {L"lighting.json", L"environments.json"}) {
+            std::error_code error;
+            if (std::filesystem::exists(path, error) || error) break;
+            path = assetsDirectory / legacy;
+        }
+    }
+    std::ifstream file(path, std::ios::binary);
     if (!file) return false;
-    const std::string json{std::istreambuf_iterator<char>(file), {}};
+    std::string json{std::istreambuf_iterator<char>(file), {}};
+    if (json.compare(0, 3, "\xEF\xBB\xBF") == 0) json.erase(0, 3);
     namespace jsonApi = winrt::Windows::Data::Json;
     try {
         const auto entries = jsonApi::JsonArray::Parse(winrt::to_hstring(json));
@@ -992,8 +1134,9 @@ unsigned directSpecularDebugMask()
 struct Lighting {
     std::array<waltzkin::Vec3, 4> terms{};
     // D on/off times four visibility variants, with Fresnel debug components.
-    std::array<float, 16> directSpecular{};
+    std::array<float, 8> directSpecular{};
     std::array<waltzkin::Vec3, 8> directSpecularF0{};
+    std::array<waltzkin::Vec3, 8> directSpecularF90{};
     float coverage = 0.0f; // Number of paths whose camera ray hit geometry.
 
     void add(const Lighting& other)
@@ -1004,6 +1147,9 @@ struct Lighting {
             directSpecularF0[i].x += other.directSpecularF0[i].x;
             directSpecularF0[i].y += other.directSpecularF0[i].y;
             directSpecularF0[i].z += other.directSpecularF0[i].z;
+            directSpecularF90[i].x += other.directSpecularF90[i].x;
+            directSpecularF90[i].y += other.directSpecularF90[i].y;
+            directSpecularF90[i].z += other.directSpecularF90[i].z;
         }
         for (std::size_t i = 0; i < terms.size(); ++i) {
             terms[i].x += other.terms[i].x;
@@ -1019,16 +1165,16 @@ struct Lighting {
             if ((mask & (1u << i)) == 0) continue;
             if (i == 1 && debug != 7u) {
                 const unsigned visibility = (debug & 16u) ? 3u : (debug >> 5) & 3u;
-                const unsigned index = ((debug & 8u ? 4u : 0u) + visibility) * 2u;
+                const unsigned index = (debug & 8u ? 4u : 0u) + visibility;
                 const unsigned fresnel = debug & 7u;
-                const float grazing = (fresnel & 2u) ? directSpecular[index+1] : 0;
+                const auto grazing = (fresnel & 2u) ? directSpecularF90[index] : waltzkin::Vec3{};
                 const float unweightedBase = directSpecular[index];
                 const auto base = fresnel == 0 ? waltzkin::Vec3{unweightedBase, unweightedBase, unweightedBase}
-                    : (fresnel & 1u) ? directSpecularF0[index / 2] : waltzkin::Vec3{};
+                    : (fresnel & 1u) ? directSpecularF0[index] : waltzkin::Vec3{};
                 const auto lux = environments[activeEnvironment]->direct.illuminanceLux;
-                result.x += (base.x + grazing) * lux.x;
-                result.y += (base.y + grazing) * lux.y;
-                result.z += (base.z + grazing) * lux.z;
+                result.x += (base.x + grazing.x) * lux.x;
+                result.y += (base.y + grazing.y) * lux.y;
+                result.z += (base.z + grazing.z) * lux.z;
                 continue;
             }
             result.x += terms[i].x;
@@ -1039,7 +1185,8 @@ struct Lighting {
     }
 };
 
-Lighting traceSurface(const EnvironmentLighting& lighting, waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
+Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
+                        waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
                         const waltzkin::Material& material, bool specular, int depth, std::uint32_t& rng,
                         bool allowBounces, bool castShadows, bool cacheDirect = false, unsigned active = 0xFu,
                         const IndirectSample* indirectSample = nullptr)
@@ -1065,7 +1212,7 @@ Lighting traceSurface(const EnvironmentLighting& lighting, waltzkin::Vec3 positi
     waltzkin::Vec3 blockerNormal{}, blockerPosition{};
     const float directCosine = dot(normal, directDirection);
     if ((active & 3u) && directLight.enabled() && directCosine > 0.0f &&
-        (!castShadows || !intersectScene(origin, directDirection, blockerNormal, blockerPosition))) {
+        (!castShadows || !intersectScene(spheres, origin, directDirection, blockerNormal, blockerPosition))) {
 
         // L1000 HDRI stores 1000 cd/m^2 as 1. Apply the same scale to lux.
         const float weight = directCosine / (static_cast<float>(sceneUnitLuminance) * axialCosine);
@@ -1086,8 +1233,9 @@ Lighting traceSurface(const EnvironmentLighting& lighting, waltzkin::Vec3 positi
             const float distribution = waltzkin::ggxDistributionValue(nh, a2);
             for (unsigned i = 0; i < 8; ++i) {
                 const float scale = weight * visibility[i % 4] * (i < 4 ? distribution : 1.0f);
-                color.directSpecular[2*i] = scale;
-                color.directSpecular[2*i+1] = scale * fresnel.grazing;
+                color.directSpecular[i] = scale;
+                color.directSpecularF90[i] = {scale * fresnel.grazing.x, scale * fresnel.grazing.y,
+                                             scale * fresnel.grazing.z};
                 color.directSpecularF0[i] = {scale * fresnel.normal.x, scale * fresnel.normal.y,
                                             scale * fresnel.normal.z};
             }
@@ -1151,7 +1299,7 @@ Lighting traceSurface(const EnvironmentLighting& lighting, waltzkin::Vec3 positi
 
     waltzkin::Vec3 nextNormal{}, nextPosition{};
     // In comparison mode, sample the environment without tracing object reflections.
-    const Sphere* hit = allowBounces ? intersectScene(origin, wi, nextNormal, nextPosition) : nullptr;
+    const Sphere* hit = allowBounces ? intersectScene(spheres, origin, wi, nextNormal, nextPosition) : nullptr;
     if (hit && sampleEnvironment) return color;
     float pdf = (1.0f - environmentProbability) * brdfPdf;
     // Only sky hits can be generated by both techniques. Object paths continue via the BRDF.
@@ -1161,7 +1309,7 @@ Lighting traceSurface(const EnvironmentLighting& lighting, waltzkin::Vec3 positi
     }
     if (pdf <= 0.0f) return color;
     const auto radiance = hit
-        ? traceSurface(lighting, nextPosition, nextNormal, {-wi.x, -wi.y, -wi.z},
+        ? traceSurface(lighting, spheres, nextPosition, nextNormal, {-wi.x, -wi.y, -wi.z},
                        hit->material, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows).sum(0xF)
         : lighting.sky.sample(lighting.rotation.toEnvironment(wi));
     const float weight = cosine / pdf;
@@ -1174,7 +1322,8 @@ Lighting traceSurface(const EnvironmentLighting& lighting, waltzkin::Vec3 positi
     return color;
 }
 
-Lighting sampleSurface(const EnvironmentLighting& lighting, waltzkin::Vec3 position, waltzkin::Vec3 normal,
+Lighting sampleSurface(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
+                            waltzkin::Vec3 position, waltzkin::Vec3 normal,
                             waltzkin::Vec3 wo, const waltzkin::Material& material,
                             int firstSample, int sampleCount, std::uint32_t pixelSeed, std::uint32_t& rng,
                             bool allowBounces, bool castShadows, unsigned active = 0xFu,
@@ -1190,7 +1339,7 @@ Lighting sampleSurface(const EnvironmentLighting& lighting, waltzkin::Vec3 posit
         const bool specular = sampleCount == 1 ? random01(rng) < 0.5f : (brdfIndex & 1u) == 0;
         const auto direction = indirectSobolSample(index, pixelSeed, active, hasEnvironment,
                                                    cameraSample, cameraSampleCount);
-        const auto color = traceSurface(lighting, position, normal, wo, material,
+        const auto color = traceSurface(lighting, spheres, position, normal, wo, material,
                                         specular, maxBounces, rng, allowBounces, castShadows, true, active,
                                         progressiveSobol ? &direction : nullptr);
         sum.add(color);
@@ -1200,9 +1349,11 @@ Lighting sampleSurface(const EnvironmentLighting& lighting, waltzkin::Vec3 posit
 
 constexpr UINT frameReady = WM_APP + 1;
 constexpr UINT changeEnvironment = WM_APP + 2;
+constexpr UINT changeAssets = WM_APP + 4;
 
 struct RenderJob {
     const EnvironmentLighting* lighting = nullptr;
+    std::shared_ptr<const std::vector<Sphere>> spheres;
     SampleLimits limits{};
     bool allowBounces = false;
     bool castShadows = true;
@@ -1291,6 +1442,7 @@ void renderWorker(HWND window)
         if (!job.current() || start >= job.samples) continue;
 
         const auto pixelCount = static_cast<std::size_t>(job.size.width) * job.size.height;
+        const auto& spheres = *job.spheres;
         const int cameraSampleCount = job.cameraSamples;
         const int grid = static_cast<int>(std::sqrt(cameraSampleCount));
         const auto eye = job.camera.eye();
@@ -1303,7 +1455,7 @@ void renderWorker(HWND window)
             waltzkin::Vec3 offset;
             float discriminantTerm;
         };
-        std::array<CameraBound, spheres.size()> bounds{};
+        std::vector<CameraBound> bounds(spheres.size());
         for (std::size_t i = 0; i < spheres.size(); ++i) {
             const auto& sphere = spheres[i];
             const waltzkin::Vec3 offset{sphere.center.x - eye.x, sphere.center.y - eye.y,
@@ -1379,7 +1531,7 @@ void renderWorker(HWND window)
                         const auto ray = primaryRay(x, y, job.size, job.camera,
                             (sample % grid + offsetX) / grid, (sample / grid + offsetY) / grid);
                         waltzkin::Vec3 normal{}, position{};
-                        const auto* sphere = mayHitSphere[index] ? intersectScene(eye, ray, normal, position) : nullptr;
+                        const auto* sphere = mayHitSphere[index] ? intersectScene(spheres, eye, ray, normal, position) : nullptr;
                         if (!sphere) {
                             if (job.traceSkybox) {
                                 const auto radiance = job.lighting->sky.sampleSkybox(
@@ -1394,7 +1546,7 @@ void renderWorker(HWND window)
                         const waltzkin::Vec3 wo{-ray.x, -ray.y, -ray.z};
                         pixel.coverage += pathsPerCameraRay;
                         auto rng = seed ^ (0x9e3779b9u * (done + sample + 1u));
-                        pixel.add(sampleSurface(*job.lighting, position, normal, wo,
+                        pixel.add(sampleSurface(*job.lighting, spheres, position, normal, wo,
                             sphere->material, done / cameraSampleCount, pathsPerCameraRay,
                             seed, rng, job.allowBounces, job.castShadows, active, sample, cameraSampleCount));
                     }
@@ -1507,6 +1659,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         imageDialogOpen = false;
         InvalidateRect(window, nullptr, FALSE);
         return 0;
+    case changeAssets:
+        if (wParam < assetSets.size()) switchAssets(window, assetSets[wParam].id);
+        return 0;
     case changeEnvironment:
         environmentLoadFailed = !switchEnvironment(window, static_cast<std::size_t>(wParam));
         InvalidateRect(window, nullptr, FALSE);
@@ -1536,6 +1691,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         const unsigned shadow = shadowRevision.load();
         const auto& lighting = *environments[activeEnvironment];
         const auto& preset = environmentPresets[activeEnvironment];
+        const auto& assets = assetSets[activeAssets];
+        const auto& spheres = *assets.spheres;
         const Camera camera = currentCamera();
         const bool raster = renderMode == RenderMode::Rasterization;
         bool upload = false;
@@ -1555,7 +1712,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 requestedShadowRevision = shadow;
                 const int samples = preview ? 2 : targetSamples;
                 if (!cached || cached->samples < samples) {
-                    nextJob = {&lighting, preview ? SampleLimits{2,2,2,2} : sampleLimits, interObjectBounces,
+                    nextJob = {&lighting, assets.spheres, preview ? SampleLimits{2,2,2,2} : sampleLimits, interObjectBounces,
                                shadowsEnabled, camera, resolution, samples, preview ? 1 : cameraAaSamples,
                                revision, shadow, !preview};
                     pendingJob = true;
@@ -1587,9 +1744,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     for (int x = 0; x < size.width; ++x) {
                         auto index = static_cast<std::uint32_t>(y * size.width + x);
                         waltzkin::Vec3 normal{}, wo{}, position{};
-                        if (const Sphere* sphere = primaryHit(x, y, size, camera, normal, wo, position)) {
+                        if (const Sphere* sphere = primaryHit(spheres, x, y, size, camera, normal, wo, position)) {
                             auto rng = index;
-                            auto sum = sampleSurface(lighting, position, normal, wo, sphere->material,
+                            auto sum = sampleSurface(lighting, spheres, position, normal, wo, sphere->material,
                                 0, samples, index, rng, interObjectBounces, shadowsEnabled);
                             sum.coverage = samples;
                             immediate.pixels[index] = sum;
@@ -1622,12 +1779,31 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             };
             ImGui::PushItemWidth(-175.0f);
             if (section(Section::renderer, "Renderer")) {
+                constexpr float presetLabelFraction = 0.25f;
+                const float presetOffset = ImGui::GetCursorPosX() +
+                    ImGui::GetContentRegionAvail().x * presetLabelFraction;
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextUnformatted("Environment");
-                ImGui::SameLine();
+                ImGui::TextUnformatted("Models");
+                ImGui::SameLine(presetOffset);
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                if (ImGui::BeginCombo("##Models", assets.name.c_str())) {
+                    for (std::size_t i = 0; i < assetSets.size(); ++i) {
+                        const auto& entry = assetSets[i];
+                        ImGui::PushID(entry.id.c_str());
+                        if (ImGui::Selectable(entry.name.c_str(), i == activeAssets))
+                            PostMessageW(window, changeAssets, static_cast<WPARAM>(i), 0);
+                        ImGui::PopID();
+                    }
+                    ImGui::EndCombo();
+                }
+                for (const auto& path : invalidAssetFiles)
+                    ImGui::TextWrapped("Could not read %s", winrt::to_string(path.wstring()).c_str());
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted("Lighting");
+                ImGui::SameLine(presetOffset);
                 ImGui::SetNextItemWidth(-FLT_MIN);
                 ImGui::BeginDisabled(environmentPending());
-                if (ImGui::BeginCombo("##Environment", environmentPending() ? "Loading..." : preset.name.c_str())) {
+                if (ImGui::BeginCombo("##Lighting", environmentPending() ? "Loading..." : preset.name.c_str())) {
                     for (std::size_t i = 0; i < environmentPresets.size(); ++i) {
                         ImGui::PushID(environmentPresets[i].id.c_str());
                         ImGui::BeginDisabled(!environmentAvailable(i));
@@ -1640,7 +1816,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     ImGui::EndCombo();
                 }
                 ImGui::EndDisabled();
-                if (environmentLoadFailed) ImGui::TextUnformatted("Could not load the selected environment.");
+                if (environmentLoadFailed) ImGui::TextUnformatted("Could not load the selected lighting preset.");
                 bool rasterPreview = raster;
                 if (ImGui::Checkbox("Raster preview", &rasterPreview)) {
                     renderMode = rasterPreview ? RenderMode::Rasterization : RenderMode::PathTracing;
@@ -1969,6 +2145,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             scene[2][2] = directLight.illuminanceLux.z / static_cast<float>(sceneUnitLuminance);
             const unsigned componentMask = directLight.enabled() ? visibleComponents : visibleComponents & 12u;
             scene[2][3] = static_cast<float>(componentMask | (shadowsEnabled ? 16u : 0u));
+            scene[Viewport::sceneConstantCount - 2][0] = static_cast<float>(spheres.size());
             scene[Viewport::sceneConstantCount - 1][0] = static_cast<float>(specularIblMode);
             scene[Viewport::sceneConstantCount - 1][1] = static_cast<float>(filteredSpecularSampleCount());
             scene[Viewport::sceneConstantCount - 1][2] = specularMipBias;
@@ -1980,13 +2157,13 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 geometry[1] = ball.center.y;
                 geometry[2] = ball.center.z;
                 geometry[3] = ball.radius;
-                auto& material = scene[3 + spheres.size() + i];
+                auto& material = scene[3 + Viewport::maxSpheres + i];
                 material[0] = ball.material.baseColor.x;
                 material[1] = ball.material.baseColor.y;
                 material[2] = ball.material.baseColor.z;
                 material[3] = ball.material.metallic;
-                scene[3 + 2 * spheres.size() + i][0] = ball.material.roughness;
-                scene[3 + 2 * spheres.size() + i][1] = ball.material.ior;
+                scene[3 + 2 * Viewport::maxSpheres + i][0] = ball.material.roughness;
+                scene[3 + 2 * Viewport::maxSpheres + i][1] = ball.material.ior;
             }
         }
         const auto& directory = buildDirectory;
@@ -2078,6 +2255,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                       (automationImagePath.empty() || imageSaved) ? "ok" : "error")
                   << " mode=" << (raster ? "raster" : "path")
                   << " environment=" << preset.id
+                  << " assets=" << assets.id << " spheres=" << spheres.size()
                   << " resolution=" << renderSize.width << 'x' << renderSize.height << " fov=" << verticalFov
                   << " camera=" << camera.eye().x << ',' << camera.eye().y << ',' << camera.eye().z
                   << " rotation=" << pitch * (180.0f / pi) << ',' << yaw * (180.0f / pi)
@@ -2175,7 +2353,7 @@ LRESULT CALLBACK controlsProc(HWND window, UINT message, WPARAM wParam, LPARAM l
 
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCommand)
 {
     SetProcessDPIAware();
     winrt::init_apartment(winrt::apartment_type::single_threaded);
@@ -2185,8 +2363,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     buildDirectory = std::filesystem::path(executable).parent_path();
     assetsDirectory = buildDirectory.parent_path() / L"assets";
     renderCacheDirectory = buildDirectory / L"render-cache";
+    useComplexIor = std::wstring_view(commandLine) == L"--complex-ior";
+    if (!loadAssetSets()) {
+        MessageBoxW(nullptr, L"Could not load assets/builtin/models/standard.json. See README.md.",
+                    L"Waltzkin", MB_OK | MB_ICONERROR);
+        return 1;
+    }
     if (!loadEnvironmentPresets()) {
-        MessageBoxW(nullptr, L"Configure assets/environments.json before starting Waltzkin. See README.md.",
+        MessageBoxW(nullptr, L"Check lightingFile in assets/settings.json and the lighting preset file. See README.md.",
                     L"Waltzkin", MB_OK | MB_ICONERROR);
         return 1;
     }
@@ -2241,7 +2425,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         if (environments[activeEnvironment]) break;
     }
     if (activeEnvironment == environments.size()) {
-        MessageBoxW(window, L"Could not load any environment registered in assets/environments.json.",
+        MessageBoxW(window, L"Could not load any lighting preset. Check lightingFile in assets/settings.json.",
                     L"Waltzkin", MB_OK | MB_ICONERROR);
         DestroyWindow(window);
         ImGui_ImplDX11_Shutdown();

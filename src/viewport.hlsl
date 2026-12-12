@@ -80,9 +80,10 @@ cbuffer Scene : register(b1) {
     float4 cameraPosition;
     float4 directDirection;
     float4 directIlluminance;
-    float4 sphereGeometry[12];
-    float4 sphereMaterial[12];
-    float4 sphereRoughness[12];
+    float4 sphereGeometry[64];
+    float4 sphereMaterial[64];
+    float4 sphereRoughness[64];
+    float4 sceneInfo;
     float4 rasterSettings;
 };
 
@@ -113,7 +114,7 @@ float4 outlinePS(Vertex input) : SV_TARGET {
         }
     }
     if (outlineDistance >= 1e20) discard;
-    [unroll] for (uint i = 0; i < 12; ++i) {
+    [loop] for (uint i = 0; i < (uint)sceneInfo.x; ++i) {
         if (i != selected && sphereDistance(ray, sphereGeometry[i]) < outlineDistance) discard;
     }
     return float4(1, 0.55, 0.10, 1);
@@ -257,7 +258,7 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
     if ((mask & 3u) != 0 && cosine > 0 && nv > 0) {
         bool blocked = false;
         [branch] if ((mask & 16u) != 0) {
-            [unroll] for (uint i = 0; i < 12; ++i) {
+            [loop] for (uint i = 0; i < (uint)sceneInfo.x; ++i) {
                 if (i == input.id) continue;
                 float3 delta = sphereGeometry[i].xyz - input.world;
                 float along = dot(delta,wi);

@@ -1,4 +1,4 @@
-﻿# waltzkin
+# waltzkin
 
 同じシーンをCPUパストレーシングとD3D11ラスタライズで描画し、見た目を比較できるWindows向けレンダラーです。
 
@@ -8,7 +8,7 @@
 
 Visual Studio 2022 CommunityのC++デスクトップ開発ツールを使います。別の場所にインストールした場合は、`run.cmd` 内の `vcvars64.bat` のパスを変更してください。
 
-HDRIを `assets/environments/` に置き、UTF-8の `assets/environments.json` に登録します。どちらもGitの追跡対象外です。`assets/truehdri/` にある素材も、JSONから相対パスで参照できます。
+照明プリセットファイルは `assets/settings.json` の `lightingFile` で指定します。未指定時は `assets/user/lighting.json` を読み、旧配置の `assets/lighting.json` と `assets/environments.json` も探します。設定と HDRI・LightData の相対パスは `assets/` が基準です。`assets/user/`、`assets/environments/`、`assets/truehdri/` は Git 管理対象外です。
 
 HDRIの変換結果、ラスタ用の事前積分済み環境光、BRDF LUTは `build/render-cache/` に保存し、次回の起動でも再利用します。元HDRIのパス・サイズ・更新日時が変わると、新しい変換結果を生成します。アプリ内で初めて選んだ環境はバックグラウンドで準備し、同じ起動中は準備済みの環境を再利用します。
 
@@ -34,11 +34,13 @@ VS Codeでは **Ctrl+Shift+B**、PowerShellでは `.\run.cmd` でビルドして
 
 ## 操作と表示
 
+**Renderer → Models** で球のセットを切り替えます。既定の **Standard** は白・灰・黒・クローム、**Metal** は金・銀・銅・クロムです。各列とも粗さは上から 0.1、0.5、0.9 です。Metal のパストレには実測データから選んだ RGB の複素 IOR を使い、ラスタでは同じデータから計算した正面反射率を使います。
+
 **Renderer** の **Shadows** で、指向性ライトによる球同士の影をラスタとパストレで切り替えます。既定はオンです。
 
 - **Alt＋左ドラッグ**で回転、**Alt＋中ドラッグ**で平行移動、**Alt＋右ドラッグ**でドリー。
 - 起動時はパストレで表示します。**Renderer** の **Raster preview** をオンにするとラスタに切り替わります。視点とパストレの設定が同じなら、切り替えても集積を再利用します。
-- **Renderer** の **Environment** で、JSONに登録した環境を切り替えます。背景、環境光、指向性ライト、基準露出が切り替わり、パストレは集積をやり直します。
+- **Renderer → Lighting** で、JSON に登録した照明プリセットを切り替えます。HDRI（背景表示と環境光）、指向性ライト、基準露出が切り替わり、パストレは集積をやり直します。
 - ラスタ表示中は **Rasterization** の **Specular IBL** で **Split-Sum**、**Filtered**、**Precomputed** を選べます。既定は **Split-Sum** です。Filtered の **Samples** は4・8・16・32・64から選べ、**Mip Bias** の初期値は −1.0 です。Precomputed の **Lobes** では、起動時に求めた1・2・4・8ローブの近似を切り替えられます。Precomputed 選択時の初期値は4ローブです。
 - **Path Tracing** の **Sample limits** で **Camera AA** を4・16・64本から選べます。既定は4本です。ピクセルを格子状に分け、集積パスごとに各区画内のカメラレイの位置を変えます。総 spp の既定値は Direct Diffuse が16、Direct Specular が32、Indirect Diffuse と Indirect Specular が256です。16〜4096 sppを2倍刻みで選べます。総 spp をカメラレイに分配するため、64本を選ぶと各成分の下限は64 sppになります。**Inter-object bounces** は既定でオフです。
 - パストレ中に視点を動かすと、新しい視点の低解像度プレビューが表示されます。Skybox は操作中も GPU で表示領域の解像度で描画します。操作を止めると、球を外れたカメラレイの方向から Skybox の色を読み、球と同じカメラ AA で集積します。Skybox の表示切り替えには既存の集積を使います。
@@ -52,6 +54,7 @@ waltzkinのウィンドウを開いた状態で、リポジトリのルートか
 
 ```powershell
 .\control.ps1 status
+.\control.ps1 assets metal
 .\control.ps1 section rasterization
 .\control.ps1 section 'rasterization closed'
 .\control.ps1 raster
@@ -93,6 +96,28 @@ OIDN が使えない環境では、集積した画像をそのまま表示しま
 - `src/viewport.cpp`：D3D11のSkybox、球との合成、SDRの表示変換。
 - `src/viewport.hlsl`：Skybox、球のラスタライズ用シェーダー、共通のSDR表示変換。
 - `third_party/imgui/`：Dear ImGui v1.92.5のコアとWin32・D3D11バックエンド。ライセンスは同ディレクトリの `LICENSE.txt` を参照してください。
+
+金属 Fresnel の比較用に `build\waltzkin.exe --complex-ior` を指定すると、パストレのクローム球で `Base Color` と白の `Specular Color` から求めた複素 IOR を Gulbrandsen の近似式で評価します。
+
+## モデルプリセットの追加
+
+組み込みのセットは `assets/builtin/models/standard.json` と `assets/builtin/models/metal.json` にあります。ファイル名（拡張子を除く）が識別子、`name` がプルダウンの表示名です。組み込みと同じ識別子のユーザーファイルは、別名で保存してください。
+
+ユーザー用 JSON の場所は、Git 管理対象外の `assets/settings.json` で指定できます。未指定時は `assets/user/models/` を読みます。相対パスの基準は `assets/` です。両アプリに同じ絶対パスを指定すると同じユーザー用プリセットを共有できます。
+
+```json
+{
+  "userAssetsFolder": "D:/Lookdev/shared-presets",
+  "lightingFile": "user/lighting.json"
+}
+```
+
+設定は Waltzkin の起動時に読み込みます。
+
+`materials` に材質を定義し、`spheres` の各要素に `material`、`center`、`radius`、`roughness` を指定します。1セットにつき1〜64球を登録できます。材質の `baseColor` と任意の `specularColor` はリニア RGB です。測定値を使う金属は、色パラメーターの代わりに `metallic: 1` と RGB の `n`、`k` を指定します。
+
+Metal の光学定数は、各 RGB チャンネルを約 660、549、451 nm の測定値で代表させています。
+[Johnson and Christy の金・銀・銅の測定](https://doi.org/10.1103/PhysRevB.6.4370) · [クロムの測定](https://doi.org/10.1103/PhysRevB.9.5056)
 
 ## TODO
 
