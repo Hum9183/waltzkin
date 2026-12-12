@@ -1,5 +1,6 @@
 #pragma once
 #include <optional>
+#include <cstdint>
 #include <vector>
 
 namespace waltzkin {
@@ -8,12 +9,9 @@ struct Vec3 {
     float x, y, z;
 };
 
-enum class ConductorFresnel { Gulbrandsen, Exact };
-
 struct ConductorIor {
     Vec3 n, k;
     Vec3 averageFresnel;
-    ConductorFresnel fresnel = ConductorFresnel::Gulbrandsen;
 };
 
 struct Material {
@@ -26,16 +24,16 @@ struct Material {
     Vec3 absorption{};                // Beer-Lambert coefficients per scene unit.
 };
 
-ConductorIor conductorIorFromColors(Vec3 baseColor, Vec3 specularColor,
-                                    ConductorFresnel fresnel = ConductorFresnel::Gulbrandsen);
-ConductorIor measuredConductorIor(Vec3 n, Vec3 k);
-Vec3 conductorReflectanceAtNormal(Vec3 n, Vec3 k);
+// For metals, edgeTint corresponds to Specular Color in Arnold Standard Surface.
+ConductorIor conductorIorFromColors(Vec3 baseColor, Vec3 edgeTint = {1, 1, 1});
 float ggxDistributionValue(float nDotH, float alphaSquared);
 float smithVisibilityValue(float nDotI, float nDotO, float alphaSquared);
 float dielectricFresnelValue(float cosine, float ior);
 Vec3 sampleVisibleGgx(Vec3 view, float alpha, float u, float phi);
 Vec3 evaluateDiffuseBrdf(const Material& material, float nDotI, float nDotO);
-Vec3 evaluateSpecularBrdf(const Material& material, Vec3 normal, Vec3 wi, Vec3 wo);
+// A seed selects Smith random walk for opaque conductors. Otherwise use Kulla-Conty.
+Vec3 evaluateSpecularBrdf(const Material& material, Vec3 normal, Vec3 wi, Vec3 wo,
+                          std::optional<std::uint32_t> smithSeed = std::nullopt);
 // IOR slices cover 1.0 through 3.0 at intervals of 0.125.
 constexpr int dielectricAlbedoIorCount = 17;
 void setDielectricAlbedoTable(const std::vector<float>& lut, int size);

@@ -34,7 +34,7 @@ VS Codeでは **Ctrl+Shift+B**、PowerShellでは `.\run.cmd` でビルドして
 
 ## 操作と表示
 
-**Renderer → Models** で球のセットを切り替えます。既定の **Standard** は白・灰・黒・クローム、**Metal** は金・銀・銅・クロムです。各列とも粗さは上から 0.1、0.5、0.9 です。Metal のパストレには実測データから選んだ RGB の複素 IOR を使い、ラスタでは同じデータから計算した正面反射率を使います。
+**Renderer → Models** で球のセットを切り替えます。既定の **Standard** は白・灰・黒・クローム、**Metal** は金・銀・銅・クロムです。各列とも粗さは上から 0.1、0.5、0.9 です。Metal の色は実測データから算出しています。
 
 **Renderer** の **Shadows** で、指向性ライトによる球同士の影をラスタとパストレで切り替えます。既定はオンです。
 
@@ -48,6 +48,8 @@ VS Codeでは **Ctrl+Shift+B**、PowerShellでは `.\run.cmd` でビルドして
 - **Post Process** の **Exposure** と **Soft Clip** は、見出しのチェックボックスで適用を切り替えます。Soft Clip は既定でオン、Knee は 0.8 です。**Camera EV**、**Stops**、**Multiplier** は同じ露出を連動して編集する欄です。**Reset** で現在の環境の基準露出と Soft Clip の既定値に戻します。
 - **Debug** では Diffuse と Specular の適用をそれぞれ切り替え、展開すると Direct と Indirect を個別に選べます。親をオフにすると子の設定を保持したままグレーアウトします。Direct Specular では D、F、V も確認できます。Post Process と Debug の変更では既存の集積を使います。
 
+- **Path Tracing → Metal scattering** は不透明な金属の Direct / Indirect Specular に適用されます。既定は **Kulla-Conty** です。**Smith random walk** は GGX の単一散乱を解析的に評価し、微小面での2回目以降の反射を確率的に積分します。低 spp では輝点が残る場合があります。球同士の反射設定とは独立です。ラスタとガラスの散乱モデルは変わりません。
+
 ## 開発用の操作窓口
 
 waltzkinのウィンドウを開いた状態で、リポジトリのルートから `control.ps1` を実行できます。
@@ -55,6 +57,8 @@ waltzkinのウィンドウを開いた状態で、リポジトリのルートか
 ```powershell
 .\control.ps1 status
 .\control.ps1 assets metal
+.\control.ps1 metalms smith
+.\control.ps1 metalms kulla
 .\control.ps1 section rasterization
 .\control.ps1 section 'rasterization closed'
 .\control.ps1 raster
@@ -97,7 +101,7 @@ OIDN が使えない環境では、集積した画像をそのまま表示しま
 - `src/viewport.hlsl`：Skybox、球のラスタライズ用シェーダー、共通のSDR表示変換。
 - `third_party/imgui/`：Dear ImGui v1.92.5のコアとWin32・D3D11バックエンド。ライセンスは同ディレクトリの `LICENSE.txt` を参照してください。
 
-金属 Fresnel の比較用に `build\waltzkin.exe --complex-ior` を指定すると、パストレのクローム球で `Base Color` と白の `Specular Color` から求めた複素 IOR を Gulbrandsen の近似式で評価します。
+パストレでは金属の正面反射率とエッジの色から [Gulbrandsen の式](https://jcgt.org/published/0003/04/03/) で複素 IOR を導出し、導体のフレネル式で反射率を評価します。ラスタでは `edgeTint` を使わず、正面反射率を使って Schlick 近似を行います。
 
 ## モデルプリセットの追加
 
@@ -118,12 +122,16 @@ Colored Glass は透過材質の吸収を比較するパストレ用のセット
 
 透過材質ではリニア RGB の透過率 `transmissionColor`（各成分 0〜1）と基準距離 `transmissionDepth`（シーン単位で 0.0001〜10000）を対で指定できます。内部を距離 d だけ通ると、各成分に `transmissionColor ^ (d / transmissionDepth)` を掛けます。両方省略すると吸収はありません。
 
-`materials` に材質を定義し、`spheres` の各要素に `material`、`center`、`radius`、`roughness` を指定します。1セットにつき1〜64球を登録できます。材質の `baseColor` と任意の `specularColor` はリニア RGB です。測定値を使う金属は、色パラメーターの代わりに `metallic: 1` と RGB の `n`、`k` を指定します。
+`materials` に材質を定義し、`spheres` の各要素に `material`、`center`、`radius`、`roughness` を指定します。1セットにつき1〜64球を登録できます。金属の `baseColor` は正面反射率を表すリニア RGB です。任意の `edgeTint` は金属における Arnold Standard Surface の Specular Color に相当し、各成分の範囲は 0〜1、既定値は白 `[1, 1, 1]` です。材質に `specularColor`、`n`、`k` のいずれかを含むモデルは読み込めません。
 
-Metal の光学定数は、各 RGB チャンネルを約 660、549、451 nm の測定値で代表させています。
+Metal の正面反射率は約 660、549、451 nm の測定値から計算しています。斜め方向の反射率は、白いエッジを仮定した近似です。
 [Johnson and Christy の金・銀・銅の測定](https://doi.org/10.1103/PhysRevB.6.4370) · [クロムの測定](https://doi.org/10.1103/PhysRevB.9.5056)
+
+## 調査記録
+
+- [ガラスの反射・透過と Arnold Standard Surface の比較](docs/research/arnold-transmission.md) — 平面での散乱、球の Shadow Density、全反射と LPE の読み方。
 
 ## TODO
 
 - [ ] Arnold と Waltzkin の背景およびクローム反射の鮮明さの差を切り分ける。BNS Cafe を同じ HDRI・カメラ・900×900 で比較し、Arnold のピクセルフィルター（Gaussian / Box）と HDRI の mip bias を一つずつ変更する。背景とクロームの Indirect Specular を同じ条件で再測定する。予備計測では Arnold の背景の輝度勾配が3領域で14〜25%小さく、単体 Arnold では Box のほうが Gaussian より細部がシャープだった。
-- [ ] 金属 Fresnel に複素 IOR（`n, k`）を導入する。実在金属は実測値を基準とし、`Base Color` と `Edge Tint` から指定する方法は [Gulbrandsen の公開式](https://jcgt.org/published/0003/04/03/) を候補にする。平面テストで角度ごとの反射強度と色を現行の Schlick 近似と比較する。
+- [ ] 金属のフレネル反射を平面テストで角度ごとに評価し、ラスタの Schlick 近似と比較する。

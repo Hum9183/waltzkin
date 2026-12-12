@@ -272,6 +272,7 @@ bool directMasking = true;
 bool directVisibilityDenominator = true;
 bool directF0 = true;
 bool directF90 = true;
+bool smithMetals = false;
 bool interObjectBounces = false;
 bool shadowsEnabled = true;
 bool skyboxVisible = true;
@@ -602,6 +603,13 @@ void pollAutomation(HWND window)
         if ((args >> value) && (value == 0 || value == 1)) {
             setShadows(window, value != 0);
         } else valid = false;
+    } else if (action == "metalms") {
+        std::string mode;
+        if ((args >> mode) && (mode == "smith" || mode == "kulla")) {
+            const bool enabled = mode == "smith";
+            if (smithMetals != enabled) redrawView(window);
+            smithMetals = enabled;
+        } else valid = false;
     } else if (action == "bounces") {
         int value;
         if ((args >> value) && (value == 0 || value == 1)) {
@@ -659,7 +667,6 @@ struct AssetSet {
 std::vector<AssetSet> assetSets;
 std::size_t activeAssets = 0;
 std::vector<std::filesystem::path> invalidAssetFiles;
-bool useComplexIor = false;
 
 bool switchAssets(HWND window, const std::string& id)
 {
@@ -842,7 +849,7 @@ bool environmentLoadFailed = false;
 
 bool environmentPending() { return pendingEnvironment.valid(); }
 
-std::optional<AssetSet> readAssetSet(const std::filesystem::path& path, bool complexIor)
+std::optional<AssetSet> readAssetSet(const std::filesystem::path& path)
 {
     std::ifstream file(path, std::ios::binary);
     if (!file) return std::nullopt;
@@ -864,6 +871,11 @@ std::optional<AssetSet> readAssetSet(const std::filesystem::path& path, bool com
         if (set.name.empty() || set.id.empty() || set.id.find_first_of(" \t\r\n") != std::string::npos ||
             entries.Size() == 0 || entries.Size() > Viewport::maxSpheres) return std::nullopt;
         const auto definitions = object.GetNamedObject(L"materials");
+        for (const auto& item : definitions) {
+            const auto definition = item.Value().GetObject();
+            if (definition.HasKey(L"n") || definition.HasKey(L"k") ||
+                definition.HasKey(L"specularColor")) return std::nullopt;
+        }
         for (const auto& entry : entries) {
             const auto sphere = entry.GetObject();
             const auto definition = definitions.GetNamedObject(sphere.GetNamedString(L"material"));
@@ -892,22 +904,12 @@ std::optional<AssetSet> readAssetSet(const std::filesystem::path& path, bool com
                 };
                 material.absorption = {absorption(color.x), absorption(color.y), absorption(color.z)};
             }
-            const bool measured = definition.HasKey(L"n") || definition.HasKey(L"k");
-            if (measured) {
-                if (metallic != 1 || definition.HasKey(L"baseColor") || definition.HasKey(L"specularColor"))
-                    return std::nullopt;
-                const auto n = vector(definition.GetNamedArray(L"n"), 0.0001f, 1000);
-                const auto k = vector(definition.GetNamedArray(L"k"), 0, 1000);
-                material.baseColor = waltzkin::conductorReflectanceAtNormal(n, k);
-                material.conductor = waltzkin::measuredConductorIor(n, k);
-            } else {
-                material.baseColor = vector(definition.GetNamedArray(L"baseColor"), 0, 1);
-                if (definition.HasKey(L"specularColor")) {
-                    const auto tint = vector(definition.GetNamedArray(L"specularColor"), 0, 1);
-                    material.conductor = waltzkin::conductorIorFromColors(material.baseColor, tint);
-                } else if (complexIor && metallic > 0) {
-                    material.conductor = waltzkin::conductorIorFromColors(material.baseColor, {1, 1, 1});
-                }
+            material.baseColor = vector(definition.GetNamedArray(L"baseColor"), 0, 1);
+            if (metallic > 0) {
+                const auto edgeTint = definition.HasKey(L"edgeTint")
+                    ? vector(definition.GetNamedArray(L"edgeTint"), 0, 1)
+                    : waltzkin::Vec3{1, 1, 1};
+                material.conductor = waltzkin::conductorIorFromColors(material.baseColor, edgeTint);
             }
             set.spheres->push_back({center, static_cast<float>(radius), material});
         }
@@ -958,7 +960,7 @@ bool loadAssetSets()
             return rank(a) == rank(b) ? a < b : rank(a) < rank(b);
         });
         for (const auto& path : files) {
-            auto set = readAssetSet(path, useComplexIor);
+            auto set = readAssetSet(path);
             const auto matching = [&](const AssetSet& existing) { return set->id == existing.id; };
             if (!set || std::any_of(loaded.begin(), loaded.end(), matching)) {
                 invalid.push_back(path.filename());
@@ -1146,11 +1148,13 @@ void finishEnvironmentSwitch(HWND window)
 }
 
 waltzkin::Vec3 selectBrdf(const waltzkin::Material& material, waltzkin::Vec3 n,
-                          waltzkin::Vec3 wi, waltzkin::Vec3 wo, unsigned lobes)
+                          waltzkin::Vec3 wi, waltzkin::Vec3 wo, unsigned lobes,
+                          bool smith, std::uint32_t& rng)
 {
     if (lobes == 1) return waltzkin::evaluateDiffuseBrdf(material, dot(n, wi), dot(n, wo));
-    if (lobes == 2) return waltzkin::evaluateSpecularBrdf(material, n, wi, wo);
-    return lobes == 3 ? waltzkin::evaluateBrdf(material, n, wi, wo) : waltzkin::Vec3{};
+    std::optional<std::uint32_t> seed;
+    if (smith && material.conductor && material.transmission == 0) seed = randomBits(rng);
+    return waltzkin::evaluateSpecularBrdf(material, n, wi, wo, seed);
 }
 
 unsigned directSpecularDebugMask()
@@ -1217,7 +1221,7 @@ struct Lighting {
 Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
                       waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
                       const Sphere& sphere, bool specular, int depth, std::uint32_t& rng,
-                      bool allowBounces, bool castShadows, bool cacheDirect = false, unsigned active = allLightingComponents,
+                      bool allowBounces, bool castShadows, bool smith, bool cacheDirect = false, unsigned active = allLightingComponents,
                       const IndirectSample* indirectSample = nullptr);
 
 struct DielectricScatter {
@@ -1363,7 +1367,7 @@ std::optional<DielectricScatter> sampleDielectricBoundary(waltzkin::Vec3 normal,
 void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
                                      waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
                                      const Sphere& sphere, int depth, std::uint32_t& rng,
-                                     bool allowBounces, bool castShadows, unsigned active, Lighting& color)
+                                     bool allowBounces, bool castShadows, bool smith, unsigned active, Lighting& color)
 {
     constexpr float offset = 0.0001f;
     const float ior = sphere.material.ior;
@@ -1453,7 +1457,7 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
         const auto* hit = allowBounces ? intersectScene(spheres, origin, wi, nextNormal, nextPosition) : nullptr;
         if (hit) {
             radiance = traceSurface(lighting, spheres, nextPosition, nextNormal, {-wi.x, -wi.y, -wi.z},
-                                    *hit, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows).sum(allLightingComponents);
+                                    *hit, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows, smith).sum(allLightingComponents);
         } else {
             radiance = lighting.sky.sample(lighting.rotation.toEnvironment(wi));
             // The other matching strategies own these disk hits.
@@ -1478,7 +1482,7 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
 Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
                       waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
                       const Sphere& sphere, bool specular, int depth, std::uint32_t& rng,
-                      bool allowBounces, bool castShadows, bool cacheDirect, unsigned active,
+                      bool allowBounces, bool castShadows, bool smith, bool cacheDirect, unsigned active,
                       const IndirectSample* indirectSample)
 {
     const auto& material = sphere.material;
@@ -1539,7 +1543,7 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
         }
         for (unsigned i = 0; i < 2; ++i) {
             if ((active & (1u << i)) == 0) continue;
-            const auto brdf = selectBrdf(material, normal, directDirection, wo, 1u << i);
+            const auto brdf = selectBrdf(material, normal, directDirection, wo, 1u << i, smith, rng);
             const auto lux = directLight.illuminanceLux;
             color.terms[i] = {brdf.x * lux.x * weight, brdf.y * lux.y * weight,
                               brdf.z * lux.z * weight};
@@ -1549,7 +1553,7 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
     if (dielectricPath) {
         if (active & (8u | transmissionComponent))
             traceDielectric(lighting, spheres, position, normal, wo, sphere, depth,
-                            rng, allowBounces, castShadows, active, color);
+                            rng, allowBounces, castShadows, smith, active, color);
         return color;
     }
     if ((active & 12u) == 0) return color;
@@ -1614,12 +1618,12 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
     if (pdf <= 0.0f) return color;
     const auto radiance = hit
         ? traceSurface(lighting, spheres, nextPosition, nextNormal, {-wi.x, -wi.y, -wi.z},
-                       *hit, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows).sum(allLightingComponents)
+                       *hit, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows, smith).sum(allLightingComponents)
         : lighting.sky.sample(lighting.rotation.toEnvironment(wi));
     const float weight = cosine / pdf;
     for (unsigned i = 0; i < 2; ++i) {
         if ((active & (4u << i)) == 0) continue;
-        const auto brdf = selectBrdf(material, normal, wi, wo, 1u << i);
+        const auto brdf = selectBrdf(material, normal, wi, wo, 1u << i, smith, rng);
         color.terms[2+i] = {brdf.x * radiance.x * weight, brdf.y * radiance.y * weight,
                             brdf.z * radiance.z * weight};
     }
@@ -1630,7 +1634,7 @@ Lighting sampleSurface(const EnvironmentLighting& lighting, const std::vector<Sp
                             waltzkin::Vec3 position, waltzkin::Vec3 normal,
                             waltzkin::Vec3 wo, const Sphere& sphere,
                             int firstSample, int sampleCount, std::uint32_t pixelSeed, std::uint32_t& rng,
-                            bool allowBounces, bool castShadows, unsigned active = allLightingComponents,
+                            bool allowBounces, bool castShadows, bool smith, unsigned active = allLightingComponents,
                             unsigned cameraSample = 0, unsigned cameraSampleCount = 1)
 {
     constexpr int maxBounces = 8;
@@ -1644,7 +1648,7 @@ Lighting sampleSurface(const EnvironmentLighting& lighting, const std::vector<Sp
         const auto direction = indirectSobolSample(index, pixelSeed, active, hasEnvironment,
                                                    cameraSample, cameraSampleCount);
         const auto color = traceSurface(lighting, spheres, position, normal, wo, sphere,
-                                        specular, maxBounces, rng, allowBounces, castShadows, true, active,
+                                        specular, maxBounces, rng, allowBounces, castShadows, smith, true, active,
                                         progressiveSobol ? &direction : nullptr);
         sum.add(color);
     }
@@ -1668,6 +1672,7 @@ struct RenderJob {
     unsigned revision = 0;
     unsigned shadowGeneration = 0;
     bool traceSkybox = false;
+    bool smith = false;
 
     bool current() const
     {
@@ -1852,7 +1857,7 @@ void renderWorker(HWND window)
                         auto rng = seed ^ (0x9e3779b9u * (done + sample + 1u));
                         pixel.add(sampleSurface(*job.lighting, spheres, position, normal, wo,
                             *sphere, done / cameraSampleCount, pathsPerCameraRay,
-                            seed, rng, job.allowBounces, job.castShadows, active, sample, cameraSampleCount));
+                            seed, rng, job.allowBounces, job.castShadows, job.smith, active, sample, cameraSampleCount));
                     }
                 }
                 return true;
@@ -2018,7 +2023,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (!cached || cached->samples < samples) {
                     nextJob = {&lighting, assets.spheres, preview ? SampleLimits{2,2,2,2,2} : sampleLimits, interObjectBounces,
                                shadowsEnabled, camera, resolution, samples, preview ? 1 : cameraAaSamples,
-                               revision, shadow, !preview};
+                               revision, shadow, !preview, smithMetals};
                     pendingJob = true;
                     renderRequested.notify_one();
                 }
@@ -2051,7 +2056,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                         if (const Sphere* sphere = primaryHit(spheres, x, y, size, camera, normal, wo, position)) {
                             auto rng = index;
                             auto sum = sampleSurface(lighting, spheres, position, normal, wo, *sphere,
-                                0, samples, index, rng, interObjectBounces, shadowsEnabled);
+                                0, samples, index, rng, interObjectBounces, shadowsEnabled, smithMetals);
                             sum.coverage = samples;
                             immediate.pixels[index] = sum;
                         }
@@ -2211,6 +2216,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     ImGui::TextDisabled("OIDN unavailable");
                 }
                 if (ImGui::Checkbox("Inter-object bounces", &interObjectBounces)) {
+                    redrawView(window);
+                }
+                int metalMode = smithMetals ? 1 : 0;
+                if (ImGui::Combo("Metal scattering", &metalMode, "Kulla-Conty\0Smith random walk\0")) {
+                    smithMetals = metalMode == 1;
                     redrawView(window);
                 }
                 const int limits[]{16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
@@ -2571,6 +2581,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                   << " mask=" << std::hex << visibleComponents << std::dec
                   << " exposure=" << exposureEV << " exposureenabled=" << exposureEnabled << " knee=" << knee
                   << " softclip=" << softClip << " selected=" << selectedSphere << " bounces=" << interObjectBounces
+                  << " metalms=" << (smithMetals ? "smith" : "kulla")
                   << " shadows=" << shadowsEnabled << " skybox=" << skyboxVisible
                   << " actualsize=" << actualSize
                   << " denoise=" << denoiseEnabled << " denoised=" << showDenoised
@@ -2661,7 +2672,7 @@ LRESULT CALLBACK controlsProc(HWND window, UINT message, WPARAM wParam, LPARAM l
 
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCommand)
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 {
     SetProcessDPIAware();
     winrt::init_apartment(winrt::apartment_type::single_threaded);
@@ -2671,7 +2682,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCo
     buildDirectory = std::filesystem::path(executable).parent_path();
     assetsDirectory = buildDirectory.parent_path() / L"assets";
     renderCacheDirectory = buildDirectory / L"render-cache";
-    useComplexIor = std::wstring_view(commandLine) == L"--complex-ior";
     if (!loadAssetSets()) {
         MessageBoxW(nullptr, L"Could not load assets/builtin/models/standard.json. See README.md.",
                     L"Waltzkin", MB_OK | MB_ICONERROR);

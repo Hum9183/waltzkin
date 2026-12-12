@@ -61,18 +61,6 @@ float conductorFresnel(float cosine, float n, float k)
     return clamp(0.5f * (rs + rp), 0.0f, 1.0f);
 }
 
-// Gulbrandsen 2014, equations 4–6.
-float approximateConductorFresnel(float cosine, float n, float k)
-{
-    const float c2 = cosine * cosine;
-    const float nk2 = n * n + k * k;
-    const float crossTerm = 2.0f * n * cosine;
-    const float s = nk2 + c2;
-    const float p = nk2 * c2 + 1.0f;
-    return clamp(0.5f * ((s - crossTerm) / (s + crossTerm) +
-                         (p - crossTerm) / (p + crossTerm)), 0.0f, 1.0f);
-}
-
 // Preserve the two debug components: F0 * (1 - grazing) and grazing.
 float dielectricGrazing(float fresnel, float f0)
 {

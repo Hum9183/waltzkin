@@ -88,57 +88,34 @@ float dielectricFresnelValue(float cosine, float ior)
     return dielectricFresnel(cosine, ior);
 }
 
-static float evaluateConductor(float cosine, float n, float k, ConductorFresnel model)
-{
-    return model == ConductorFresnel::Exact ? conductorFresnel(cosine, n, k)
-                                           : approximateConductorFresnel(cosine, n, k);
-}
-
-static float averageConductorFresnel(float n, float k, ConductorFresnel fresnel)
+static float averageConductorFresnel(float n, float k)
 {
     constexpr int samples = 128;
     float average = 0.0f;
     for (int i = 0; i < samples; ++i) {
         const float cosine = (i + 0.5f) / samples;
-        average += evaluateConductor(cosine, n, k, fresnel) * (2.0f * cosine / samples);
+        average += conductorFresnel(cosine, n, k) * (2.0f * cosine / samples);
     }
     return average;
 }
 
-ConductorIor measuredConductorIor(Vec3 n, Vec3 k)
+ConductorIor conductorIorFromColors(Vec3 baseColor, Vec3 edgeTint)
 {
-    constexpr auto model = ConductorFresnel::Exact;
-    return {n, k, {averageConductorFresnel(n.x, k.x, model), averageConductorFresnel(n.y, k.y, model),
-                   averageConductorFresnel(n.z, k.z, model)}, model};
-}
-
-Vec3 conductorReflectanceAtNormal(Vec3 n, Vec3 k)
-{
-    return {conductorFresnel(1.0f, n.x, k.x), conductorFresnel(1.0f, n.y, k.y),
-            conductorFresnel(1.0f, n.z, k.z)};
-}
-
-ConductorIor conductorIorFromColors(Vec3 baseColor, Vec3 specularColor, ConductorFresnel fresnel)
-{
-    // Gulbrandsen 2014, equations 2 and 12. The normal reflectance
-    // is limited below one so the upper IOR bound stays finite.
-    const auto convert = [fresnel](float base, float tint, float& n, float& k, float& average) {
-        const float r = clamp(base, 0.0f, 0.99f);
-        const float root = sqrt(r);
-        const float lower = (1.0f - r) / (1.0f + r);
-        const float upper = (1.0f + root) / (1.0f - root);
-        const float edge = clamp(tint, 0.0f, 1.0f);
-        n = edge * lower + (1.0f - edge) * upper;
-        const float plus = n + 1.0f, minus = n - 1.0f;
-        k = sqrt(std::max(0.0f, (r * plus * plus - minus * minus) / (1.0f - r)));
-
-        average = averageConductorFresnel(n, k, fresnel);
+    // Gulbrandsen: interpolate n between its bounds, then solve for k at fixed F0.
+    const auto convert = [](float base, float tint, float& n, float& k, float& average) {
+        const double r = clamp(base, 0.0f, 0.999999f);
+        const double root = std::sqrt(r);
+        const double lower = (1.0 - r) / (1.0 + r);
+        const double upper = (1.0 + root) / (1.0 - root);
+        const double eta = lower + (1.0 - clamp(tint, 0.0f, 1.0f)) * (upper - lower);
+        n = static_cast<float>(eta);
+        k = static_cast<float>(std::sqrt(std::max(0.0, (upper - eta) * (eta - 1.0 / upper))));
+        average = averageConductorFresnel(n, k);
     };
     ConductorIor result{};
-    result.fresnel = fresnel;
-    convert(baseColor.x, specularColor.x, result.n.x, result.k.x, result.averageFresnel.x);
-    convert(baseColor.y, specularColor.y, result.n.y, result.k.y, result.averageFresnel.y);
-    convert(baseColor.z, specularColor.z, result.n.z, result.k.z, result.averageFresnel.z);
+    convert(baseColor.x, edgeTint.x, result.n.x, result.k.x, result.averageFresnel.x);
+    convert(baseColor.y, edgeTint.y, result.n.y, result.k.y, result.averageFresnel.y);
+    convert(baseColor.z, edgeTint.z, result.n.z, result.k.z, result.averageFresnel.z);
     return result;
 }
 
@@ -181,8 +158,8 @@ FresnelComponents fresnelComponents(const Material& material, float halfCosine)
     if (material.conductor) {
         const auto& ior = *material.conductor;
         const auto split = [&](float base, float n, float k, float& baseTerm, float& grazingTerm) {
-            const float r = ior.fresnel == ConductorFresnel::Exact ? base : clamp(base, 0.0f, 0.99f);
-            const float weight = r < 1.0f ? (evaluateConductor(halfCosine, n, k, ior.fresnel) - r) / (1.0f - r) : 0.0f;
+            const float r = clamp(base, 0.0f, 0.999999f);
+            const float weight = r < 1.0f ? (conductorFresnel(halfCosine, n, k) - r) / (1.0f - r) : 0.0f;
             baseTerm = normal + material.metallic * r * (1.0f - weight);
             grazingTerm = dielectric + material.metallic * weight;
         };
@@ -198,7 +175,81 @@ FresnelComponents fresnelComponents(const Material& material, float halfCosine)
              normal + tint * material.baseColor.z}, {grazing, grazing, grazing}};
 }
 
-Vec3 evaluateSpecularBrdf(const Material& material, Vec3 normal, Vec3 wi, Vec3 wo)
+// Heitz et al. (2016), Smith height walk. The analytic single-scatter
+// term is already in the BRDF. Connect orders >= 2 to the requested
+// light direction, returning f (the caller applies N.L exactly once).
+static Vec3 smithMultiple(const ConductorIor& ior, Vec3 normal, Vec3 view, Vec3 light,
+                          float alpha, std::uint32_t seed)
+{
+    // Separate stream so path length cannot shift the outer MIS samples.
+    std::uint64_t state = seed;
+    auto uniform = [&]() {
+        auto z = (state += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return (static_cast<float>((z ^ (z >> 31)) >> 41) + 0.5f) * 0x1p-23f;
+    };
+    const auto unit = [](Vec3 v) {
+        const float s = 1.0f / sqrt(dot(v,v));
+        return Vec3{v.x*s, v.y*s, v.z*s};
+    };
+    const Vec3 t = unit(std::abs(normal.y) < 0.99f ? Vec3{normal.z,0,-normal.x}
+                                                   : Vec3{0,-normal.z,normal.y});
+    const Vec3 b{normal.y*t.z-normal.z*t.y, normal.z*t.x-normal.x*t.z, normal.x*t.y-normal.y*t.x};
+    const auto local = [&](Vec3 w) { return Vec3{dot(t,w), dot(b,w), clamp(dot(normal,w),0.f,1.f)}; };
+    Vec3 v = local(view);
+    const Vec3 l = local(light);
+    const float a2 = alpha*alpha;
+    const float sinTerm = a2 * (1-l.z*l.z);
+    const double lambda = sinTerm / (2.0*l.z*(sqrt(l.z*l.z+sinTerm)+l.z));
+    const auto reflectance = [&](float c) {
+        c = clamp(c,0.f,1.f);
+        return Vec3{conductorFresnel(c,ior.n.x,ior.k.x), conductorFresnel(c,ior.n.y,ior.k.y),
+                    conductorFresnel(c,ior.n.z,ior.k.z)};
+    };
+    Vec3 result{}, throughput{1,1,1};
+    double depth = 0; // -log(CDF(height)), zero above the microsurface
+    for (unsigned order = 1; ; ++order) {
+        const float lateral = a2 * std::max(0.f,1-v.z*v.z);
+        const float root = sqrt(v.z*v.z+lateral);
+        const float area = v.z < 0 ? 0.5f*lateral/(root-v.z) : 0.5f*(root+v.z);
+        if (area <= 0) break;
+        depth -= static_cast<double>(v.z)*std::log(uniform())/area;
+        if (depth <= 0) break;
+        if (order > 1 && v.z+l.z > 0) {
+            const auto h = unit({v.x+l.x,v.y+l.y,v.z+l.z});
+            const float d = h.x*h.x+h.y*h.y+a2*h.z*h.z;
+            const float scale = static_cast<float>(a2*std::exp(-lambda*depth) /
+                                                    (4.0*pi*d*d*area*l.z));
+            const auto f = reflectance(dot(v,h));
+            result.x += throughput.x*f.x*scale;
+            result.y += throughput.y*f.y*scale;
+            result.z += throughput.z*f.z*scale;
+        }
+        // Spherical cap VNDF sampling also accepts directions below the horizon.
+        const auto s = unit({alpha*v.x,alpha*v.y,v.z});
+        const float height = (1+s.z)*uniform();
+        if (height <= 0) break;
+        const float z = height-s.z;
+        const float radius = sqrt(std::max(0.f,1-z*z));
+        const float phi = 2*pi*uniform();
+        const auto m = unit({alpha*(s.x+radius*std::cos(phi)),alpha*(s.y+radius*std::sin(phi)),height});
+        const float c = dot(v,m);
+        if (c <= 0) break;
+        const auto f = reflectance(c);
+        throughput = {throughput.x*f.x,throughput.y*f.y,throughput.z*f.z};
+        if (order >= 5) {
+            const float p = std::min(0.95f,std::max({throughput.x,throughput.y,throughput.z}));
+            if (uniform() >= p) break;
+            throughput = {throughput.x/p,throughput.y/p,throughput.z/p};
+        }
+        v = unit({v.x-2*c*m.x,v.y-2*c*m.y,v.z-2*c*m.z});
+    }
+    return result;
+}
+
+Vec3 evaluateSpecularBrdf(const Material& material, Vec3 normal, Vec3 wi, Vec3 wo,
+                          std::optional<std::uint32_t> smithSeed)
 {
     const float ni = clamp(dot(normal, wi), 0.0f, 1.0f), no = clamp(dot(normal, wo), 0.0f, 1.0f);
     if (ni == 0.0f || no == 0.0f) return {};
@@ -211,14 +262,21 @@ Vec3 evaluateSpecularBrdf(const Material& material, Vec3 normal, Vec3 wi, Vec3 w
     const auto* conductor = material.conductor ? &*material.conductor : nullptr;
     const float grazing = schlickGrazing(cosine);
     const auto single = [&](float base, float n, float k) {
-        const float metal = conductor ? evaluateConductor(cosine, n, k, conductor->fresnel)
+        const float metal = conductor ? conductorFresnel(cosine, n, k)
                                       : base + (1.0f - base) * grazing;
         return scaleSingle * (dielectric + material.metallic * metal);
     };
     const Vec3 n = conductor ? conductor->n : Vec3{}, k = conductor ? conductor->k : Vec3{};
     Vec3 result{single(material.baseColor.x, n.x, k.x), single(material.baseColor.y, n.y, k.y),
                 single(material.baseColor.z, n.z, k.z)};
-    if (energySize == 0 || material.metallic == 0) return result;
+    if (material.metallic == 0) return result;
+    if (smithSeed && conductor && material.transmission == 0) {
+        const float roughness = clamp(material.roughness, 0.045f, 1.f);
+        const auto extra = smithMultiple(*conductor, normal, wo, wi, roughness*roughness, *smithSeed);
+        return {result.x + material.metallic*extra.x, result.y + material.metallic*extra.y,
+                result.z + material.metallic*extra.z};
+    }
+    if (energySize == 0) return result;
     const float r = clamp(material.roughness, 0.045f, 1.0f);
     const float average = sampleEnergy(ggxEnergy.data(), energySize, 0.5f, r, 1);
     const float incident = sampleEnergy(ggxEnergy.data(), energySize, ni, r, 0);

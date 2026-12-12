@@ -2,10 +2,10 @@
   "name": "Metal",
   "opticalData": "Johnson and Christy, 1972 (Au, Ag, Cu) and 1974 (Cr). RGB approximation sampled near 660, 549 and 451 nm.",
   "materials": {
-    "gold": {"metallic":1,"n":[0.14,0.43,1.38],"k":[3.697,2.455,1.914]},
-    "silver": {"metallic":1,"n":[0.05,0.06,0.04],"k":[4.483,3.586,2.657]},
-    "copper": {"metallic":1,"n":[0.22,1.02,1.24],"k":[3.747,2.577,2.397]},
-    "chromium": {"metallic":1,"n":[3.09,3.18,2.33],"k":[3.34,3.33,3.14]}
+    "gold": {"metallic":1,"baseColor":[0.962585375,0.78691576,0.408220334]},
+    "silver": {"metallic":1,"baseColor":[0.990565944,0.982836296,0.980346996]},
+    "copper": {"metallic":1,"baseColor":[0.943329674,0.619450163,0.539170892]},
+    "chromium": {"metallic":1,"baseColor":[0.556730276,0.554642121,0.55509941]}
   },
   "spheres": [
     { "material": "gold", "center": [2.475, 1.65, 0], "radius": 0.72, "roughness": 0.1 },
