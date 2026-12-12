@@ -1,5 +1,5 @@
 {
-  "name": "Transmission",
+  "name": "Glass",
   "materials": {
     "water": {"baseColor": [1, 1, 1], "ior": 1.333, "transmission": 1},
     "fusedSilica": {"baseColor": [1, 1, 1], "ior": 1.458, "transmission": 1},

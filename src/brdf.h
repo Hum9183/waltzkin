@@ -23,6 +23,7 @@ struct Material {
     float ior = 1.5f;
     std::optional<ConductorIor> conductor{};
     float transmission = 0.0f;        // [0, 1].
+    Vec3 absorption{};                // Beer-Lambert coefficients per scene unit.
 };
 
 ConductorIor conductorIorFromColors(Vec3 baseColor, Vec3 specularColor,

@@ -101,7 +101,7 @@ OIDN が使えない環境では、集積した画像をそのまま表示しま
 
 ## モデルプリセットの追加
 
-組み込みのセットは `assets/builtin/models/standard.json` と `assets/builtin/models/metal.json` にあります。ファイル名（拡張子を除く）が識別子、`name` がプルダウンの表示名です。組み込みと同じ識別子のユーザーファイルは、別名で保存してください。
+組み込みの Standard、Metal、Glass（`transmission`）、Colored Glass（`absorption`） は `assets/builtin/models/` にあります。ファイル名（拡張子を除く）が識別子、`name` がプルダウンの表示名です。組み込みと同じ識別子のユーザーファイルは、別名で保存してください。
 
 ユーザー用 JSON の場所は、Git 管理対象外の `assets/settings.json` で指定できます。未指定時は `assets/user/models/` を読みます。相対パスの基準は `assets/` です。両アプリに同じ絶対パスを指定すると同じユーザー用プリセットを共有できます。
 
@@ -113,6 +113,10 @@ OIDN が使えない環境では、集積した画像をそのまま表示しま
 ```
 
 設定は Waltzkin の起動時に読み込みます。
+
+Colored Glass は透過材質の吸収を比較するパストレ用のセットです。緑、琥珀、青、赤の順に並び、IOR は 1.5 です。色は比較用の例で、実測値ではありません。
+
+透過材質ではリニア RGB の透過率 `transmissionColor`（各成分 0〜1）と基準距離 `transmissionDepth`（シーン単位で 0.0001〜10000）を対で指定できます。内部を距離 d だけ通ると、各成分に `transmissionColor ^ (d / transmissionDepth)` を掛けます。両方省略すると吸収はありません。
 
 `materials` に材質を定義し、`spheres` の各要素に `material`、`center`、`radius`、`roughness` を指定します。1セットにつき1〜64球を登録できます。材質の `baseColor` と任意の `specularColor` はリニア RGB です。測定値を使う金属は、色パラメーターの代わりに `metallic: 1` と RGB の `n`、`k` を指定します。
 

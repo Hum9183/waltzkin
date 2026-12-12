@@ -882,6 +882,16 @@ std::optional<AssetSet> readAssetSet(const std::filesystem::path& path, bool com
             material.roughness = static_cast<float>(roughness);
             material.ior = static_cast<float>(ior);
             material.transmission = static_cast<float>(transmission);
+            if (definition.HasKey(L"transmissionColor") || definition.HasKey(L"transmissionDepth")) {
+                const auto color = vector(definition.GetNamedArray(L"transmissionColor"), 0, 1);
+                const double depth = definition.GetNamedNumber(L"transmissionDepth");
+                if (transmission == 0 || !(depth >= 0.0001 && depth <= 10000)) return std::nullopt;
+                const auto absorption = [depth](float channel) {
+                    return channel == 0 ? std::numeric_limits<float>::infinity()
+                                        : static_cast<float>(-std::log(channel) / depth);
+                };
+                material.absorption = {absorption(color.x), absorption(color.y), absorption(color.z)};
+            }
             const bool measured = definition.HasKey(L"n") || definition.HasKey(L"k");
             if (measured) {
                 if (metallic != 1 || definition.HasKey(L"baseColor") || definition.HasKey(L"specularColor"))
@@ -940,7 +950,13 @@ bool loadAssetSets()
             if (entry->path().extension() == L".json" && entry->is_regular_file(fileError))
                 files.push_back(entry->path());
         }
-        std::sort(files.begin(), files.end());
+        std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
+            const auto rank = [](const auto& path) {
+                const auto id = path.stem();
+                return id == "standard" ? 0 : id == "metal" ? 1 : id == "transmission" ? 2 : 3;
+            };
+            return rank(a) == rank(b) ? a < b : rank(a) < rank(b);
+        });
         for (const auto& path : files) {
             auto set = readAssetSet(path, useComplexIor);
             const auto matching = [&](const AssetSet& existing) { return set->id == existing.id; };
@@ -1359,6 +1375,8 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
                                  position.z - sphere.center.z};
     bool inside = dot(outward, wo) < 0.0f;
     float throughput = 1.0f;
+    waltzkin::Vec3 attenuation{1, 1, 1};
+    const auto sigma = sphere.material.absorption;
     unsigned term = 3;
     constexpr int rouletteStart = 8;
     constexpr float survival = 0.9f;
@@ -1390,9 +1408,9 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
         if (exitLight) {
             const auto weight = static_cast<float>(throughput * exitLight->escapeDensity /
                 (relativeIor * relativeIor * sceneUnitLuminance * axialCosine));
-            result.x += light.illuminanceLux.x * weight;
-            result.y += light.illuminanceLux.y * weight;
-            result.z += light.illuminanceLux.z * weight;
+            result.x += light.illuminanceLux.x * weight * attenuation.x;
+            result.y += light.illuminanceLux.y * weight * attenuation.y;
+            result.z += light.illuminanceLux.z * weight * attenuation.z;
         }
         if (!scatter) return;
         const bool transmit = scatter->transmitted;
@@ -1415,6 +1433,12 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
             // inter-object bounces are disabled.
             const float t = intersectSphere(sphere, origin, wi);
             if (t <= 0.0f) return;
+            // Attenuate each interior segment before sampling light at the next interface.
+            if (sigma.x != 0 || sigma.y != 0 || sigma.z != 0) {
+                attenuation.x *= std::exp(-sigma.x * t);
+                attenuation.y *= std::exp(-sigma.y * t);
+                attenuation.z *= std::exp(-sigma.z * t);
+            }
             position = {origin.x + t*wi.x, origin.y + t*wi.y, origin.z + t*wi.z};
             const waltzkin::Vec3 inward{sphere.center.x - position.x, sphere.center.y - position.y,
                                         sphere.center.z - position.z};
@@ -1444,9 +1468,9 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
             }
         }
         auto& terminal = color.terms[term];
-        terminal.x += radiance.x * throughput;
-        terminal.y += radiance.y * throughput;
-        terminal.z += radiance.z * throughput;
+        terminal.x += radiance.x * throughput * attenuation.x;
+        terminal.y += radiance.y * throughput * attenuation.y;
+        terminal.z += radiance.z * throughput * attenuation.z;
         return;
     }
 }
