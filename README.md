@@ -41,7 +41,8 @@ VS Codeでは **Ctrl+Shift+B**、PowerShellでは `.\run.cmd` でビルドして
 - **Renderer** の **Environment** で、JSONに登録した環境を切り替えます。背景、環境光、指向性ライト、基準露出が切り替わり、パストレは集積をやり直します。
 - ラスタ表示中は **Rasterization** の **Specular IBL** で **Split-Sum**、**Filtered**、**Precomputed** を選べます。既定は **Split-Sum** です。Filtered の **Samples** は4・8・16・32・64から選べ、**Mip Bias** の初期値は −1.0 です。Precomputed の **Lobes** では、起動時に求めた1・2・4・8ローブの近似を切り替えられます。Precomputed 選択時の初期値は4ローブです。
 - **Path Tracing** の **Sample limits** で **Camera AA** を4・16・64本から選べます。既定は4本です。ピクセルを格子状に分け、集積パスごとに各区画内のカメラレイの位置を変えます。総 spp の既定値は Direct Diffuse が16、Direct Specular が32、Indirect Diffuse と Indirect Specular が256です。16〜4096 sppを2倍刻みで選べます。総 spp をカメラレイに分配するため、64本を選ぶと各成分の下限は64 sppになります。**Inter-object bounces** は既定でオフです。
-- パストレ中に視点を動かすと、新しい視点の低解像度プレビューが表示されます。操作を止めると表示領域の解像度で段階的に集積します。Skyboxは操作中も表示領域の解像度です。
+- パストレ中に視点を動かすと、新しい視点の低解像度プレビューが表示されます。Skybox は操作中も GPU で表示領域の解像度で描画します。操作を止めると、球を外れたカメラレイの方向から Skybox の色を読み、球と同じカメラ AA で集積します。Skybox の表示切り替えには既存の集積を使います。
+- 静止時の Skybox は、画面の1ピクセルが覆う HDRI の範囲を使って、拡大時はバイキュービック、縮小時はバイリニアと mip 間補間で読みます。mip bias は 0 です。
 - **Post Process** の **Exposure** と **Soft Clip** は、見出しのチェックボックスで適用を切り替えます。Soft Clip は既定でオン、Knee は 0.8 です。**Camera EV**、**Stops**、**Multiplier** は同じ露出を連動して編集する欄です。**Reset** で現在の環境の基準露出と Soft Clip の既定値に戻します。
 - **Debug** では Diffuse と Specular の適用をそれぞれ切り替え、展開すると Direct と Indirect を個別に選べます。親をオフにすると子の設定を保持したままグレーアウトします。Direct Specular では D、F、V も確認できます。Post Process と Debug の変更では既存の集積を使います。
 

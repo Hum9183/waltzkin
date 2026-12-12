@@ -162,11 +162,21 @@ float Environment::directionPdf(waltzkin::Vec3 direction) const
     return cellPdf(x, y);
 }
 
-waltzkin::Vec3 Environment::sample(waltzkin::Vec3 direction) const
+std::array<float, 2> Environment::uv(waltzkin::Vec3 direction)
 {
     constexpr float piFloat = static_cast<float>(pi);
-    const float u = 0.5f + std::atan2(direction.x, direction.z) / (2.0f * piFloat);
-    const float v = std::acos(std::clamp(direction.y, -1.0f, 1.0f)) / piFloat;
+    return {0.5f + std::atan2(direction.x, direction.z) / (2.0f * piFloat),
+            std::acos(std::clamp(direction.y, -1.0f, 1.0f)) / piFloat};
+}
+
+namespace {
+waltzkin::Vec3 blend(waltzkin::Vec3 a, waltzkin::Vec3 b, float t)
+{
+    return {a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), a.z + t * (b.z - a.z)};
+}
+
+waltzkin::Vec3 sampleBilinear(const std::vector<waltzkin::Vec3>& pixels, int width, int height, float u, float v)
+{
     const float x = u * width - 0.5f;
     const float y = std::clamp(v * height - 0.5f, 0.0f, float(height - 1));
     const int left = static_cast<int>(std::floor(x));
@@ -180,12 +190,72 @@ waltzkin::Vec3 Environment::sample(waltzkin::Vec3 direction) const
     const auto b = pixels[top * width + x1];
     const auto c = pixels[bottom * width + x0];
     const auto d = pixels[bottom * width + x1];
-    const auto interpolate = [tx, ty](float a, float b, float c, float d) {
-        const float upper = a + tx * (b - a);
-        const float lower = c + tx * (d - c);
-        return upper + ty * (lower - upper);
-    };
-    return {interpolate(a.x, b.x, c.x, d.x),
-            interpolate(a.y, b.y, c.y, d.y),
-            interpolate(a.z, b.z, c.z, d.z)};
+    return blend(blend(a, b, tx), blend(c, d, tx), ty);
+}
+
+std::array<float, 4> cubicWeights(float t)
+{
+    const float s = 1.0f - t;
+    return {s * s * s / 6.0f, (4.0f + t * t * (3.0f * t - 6.0f)) / 6.0f,
+            (4.0f + s * s * (3.0f * s - 6.0f)) / 6.0f, t * t * t / 6.0f};
+}
+}
+
+waltzkin::Vec3 Environment::sample(waltzkin::Vec3 direction) const
+{
+    const auto [u, v] = uv(direction);
+    return sampleBilinear(pixels, width, height, u, v);
+}
+
+void Environment::buildSkyboxMips()
+{
+    skyboxMips.clear();
+    for (int w = width / 2, h = height / 2; w >= 1; w /= 2, h = std::max(1, h / 2)) {
+        skyboxMips.emplace_back(static_cast<std::size_t>(w) * h);
+        const auto level = skyboxMips.size() - 1;
+        const auto& source = level == 0 ? pixels : skyboxMips[level - 1];
+        auto& mip = skyboxMips.back();
+        const int stride = 2 * w;
+        for (int y = 0; y < h; ++y) {
+            const int top = 2 * y * stride;
+            const int bottom = std::min(top + stride, static_cast<int>(source.size()) - stride);
+            for (int x = 0; x < w; ++x) {
+                mip[y * w + x] = blend(blend(source[top + 2*x], source[top + 2*x + 1], 0.5f),
+                                       blend(source[bottom + 2*x], source[bottom + 2*x + 1], 0.5f), 0.5f);
+            }
+        }
+    }
+}
+
+waltzkin::Vec3 Environment::sampleSkybox(waltzkin::Vec3 direction, float footprint) const
+{
+    const auto [u, v] = uv(direction);
+    if (footprint > 1.0f) {
+        const int last = static_cast<int>(skyboxMips.size());
+        const float lod = std::min(std::log2(footprint), static_cast<float>(last));
+        const int level = static_cast<int>(lod);
+        const auto fetch = [&](int i) {
+            return sampleBilinear(i == 0 ? pixels : skyboxMips[i - 1],
+                                  width >> i, std::max(1, height >> i), u, v);
+        };
+        const auto lower = fetch(level);
+        return level == last ? lower : blend(lower, fetch(level + 1), lod - level);
+    }
+
+    // Cubic B-spline in magnification with a wrap in longitude and clamp at the poles.
+    const float x = u * width - 0.5f, y = v * height - 0.5f;
+    const int left = static_cast<int>(std::floor(x)), top = static_cast<int>(std::floor(y));
+    const auto wx = cubicWeights(x - left), wy = cubicWeights(y - top);
+    waltzkin::Vec3 sum{};
+    for (int j = 0; j < 4; ++j) {
+        const int row = std::clamp(top + j - 1, 0, height - 1) * width;
+        for (int i = 0; i < 4; ++i) {
+            const auto color = pixels[row + (left + i - 1 + width) % width];
+            const float weight = wx[i] * wy[j];
+            sum.x += color.x * weight;
+            sum.y += color.y * weight;
+            sum.z += color.z * weight;
+        }
+    }
+    return sum;
 }

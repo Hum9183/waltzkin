@@ -272,7 +272,7 @@ bool directF90 = true;
 bool interObjectBounces = false;
 bool shadowsEnabled = true;
 bool skyboxVisible = true;
-bool actualSize = false;
+bool actualSize = true;
 bool denoiseEnabled = true;
 std::atomic<unsigned> shadowRevision{0};
 bool exposureEnabled = true;
@@ -903,6 +903,7 @@ std::optional<EnvironmentLighting> prepareEnvironment(std::size_t index)
         !viewport.prepareEnvironment(lighting.sky, filtered, lighting.textures)) {
         return std::nullopt;
     }
+    lighting.sky.buildSkyboxMips();
     const float environmentYaw = std::remainder(preset.yawDegrees, 360.0f) * (pi / 180.0f);
     const float environmentPitch = std::remainder(preset.pitchDegrees, 360.0f) * (pi / 180.0f);
     lighting.rotation = {std::sin(environmentYaw), std::cos(environmentYaw),
@@ -1211,6 +1212,7 @@ struct RenderJob {
     int cameraSamples = 1;
     unsigned revision = 0;
     unsigned shadowGeneration = 0;
+    bool traceSkybox = false;
 
     bool current() const
     {
@@ -1225,6 +1227,7 @@ struct Frame {
     int targetSamples = 0;
     std::vector<Lighting> pixels;
     SampleLimits counts{};
+    std::vector<waltzkin::Vec3> skybox{};
 };
 
 std::future<std::vector<ViewportPixel>> denoiseJob;
@@ -1288,10 +1291,6 @@ void renderWorker(HWND window)
         if (!job.current() || start >= job.samples) continue;
 
         const auto pixelCount = static_cast<std::size_t>(job.size.width) * job.size.height;
-        struct SurfacePixel {
-            std::size_t index;
-            Lighting sum{};
-        };
         const int cameraSampleCount = job.cameraSamples;
         const int grid = static_cast<int>(std::sqrt(cameraSampleCount));
         const auto eye = job.camera.eye();
@@ -1313,22 +1312,37 @@ void renderWorker(HWND window)
             const float radius = sphere.radius + std::sqrt(distanceSquared) * pixelAngle + 0.0001f;
             bounds[i] = {offset, distanceSquared - radius * radius};
         }
-        std::vector<SurfacePixel> surfaces;
-        const std::vector<Lighting> transparent(pixelCount);
+        std::vector<unsigned char> mayHitSphere(pixelCount);
+        std::vector<float> skyboxFootprints(job.traceSkybox ? pixelCount : 0);
+        const auto skyboxUv = [&](waltzkin::Vec3 ray) {
+            return Environment::uv(job.lighting->rotation.toEnvironment(ray));
+        };
+        const auto texelDistance = [](std::array<float, 2> a, std::array<float, 2> b) {
+            const float du = a[0] - b[0];
+            const float wrapped = std::min(std::abs(du), 1.0f - std::abs(du));
+            const float dx = Environment::width * wrapped;
+            const float dy = Environment::height * (a[1] - b[1]);
+            return dx * dx + dy * dy;
+        };
         for (int y = 0; y < job.size.height && job.current(); ++y) {
             for (int x = 0; x < job.size.width; ++x) {
                 const auto index = static_cast<std::size_t>(y) * job.size.width + x;
                 const auto ray = primaryRay(x, y, job.size, job.camera, 0.5f, 0.5f);
-                if (std::any_of(bounds.begin(), bounds.end(), [&](const CameraBound& bound) {
+                mayHitSphere[index] = std::any_of(bounds.begin(), bounds.end(), [&](const CameraBound& bound) {
                     const float along = dot(ray, bound.offset);
                     return bound.discriminantTerm <= 0.0f ||
                            (along > 0.0f && along * along >= bound.discriminantTerm);
-                })) {
-                    surfaces.push_back({index, previous ? previous->pixels[index] : Lighting{}});
+                });
+                if (job.traceSkybox) {
+                    const auto center = skyboxUv(ray);
+                    const auto right = skyboxUv(primaryRay(x + 1, y, job.size, job.camera, 0.5f, 0.5f));
+                    const auto below = skyboxUv(primaryRay(x, y + 1, job.size, job.camera, 0.5f, 0.5f));
+                    skyboxFootprints[index] = std::sqrt(std::max(texelDistance(center, right),
+                                                                texelDistance(center, below)));
                 }
             }
         }
-        previous.reset();
+        if (!job.current()) continue;
 
         // Each full pass divides the existing spp budget across the camera rays.
         for (int done = start; done < job.samples && job.current();) {
@@ -1338,39 +1352,59 @@ void renderWorker(HWND window)
             for (unsigned i = 0; i < job.limits.size(); ++i) {
                 if (done < job.limits[i]) active |= 1u << i;
             }
-            auto frame = std::make_shared<Frame>(Frame{job.size, job.revision, total, job.samples, transparent});
+            auto frame = previous ? std::make_shared<Frame>(*previous) : std::make_shared<Frame>();
+            frame->size = job.size;
+            frame->revision = job.revision;
+            frame->samples = total;
+            frame->targetSamples = job.samples;
+            frame->pixels.resize(pixelCount);
+            if (job.traceSkybox) frame->skybox.resize(pixelCount);
+            const int pathsPerCameraRay = batch / cameraSampleCount;
             for (unsigned i = 0; i < job.limits.size(); ++i) frame->counts[i] = std::min(total, job.limits[i]);
 
             // Each pixel keeps its sample sequence and sum on one worker per pass.
-            renderPixelRanges(surfaces.size(), [&](std::size_t begin, std::size_t end) {
-                for (auto i = begin; i < end; ++i) {
+            renderPixelRanges(pixelCount, [&](std::size_t begin, std::size_t end) {
+                for (auto index = begin; index < end; ++index) {
                     if (!job.current()) return false;
-                    auto& pixel = surfaces[i];
-                    const int x = static_cast<int>(pixel.index % job.size.width);
-                    const int y = static_cast<int>(pixel.index / job.size.width);
-                    const auto seed = static_cast<std::uint32_t>(pixel.index);
+                    if (!mayHitSphere[index] && !job.traceSkybox) continue;
+                    auto& pixel = frame->pixels[index];
+                    const int x = static_cast<int>(index % job.size.width);
+                    const int y = static_cast<int>(index / job.size.width);
+                    const auto seed = static_cast<std::uint32_t>(index);
                     for (int sample = 0; sample < cameraSampleCount; ++sample) {
                         // Keep the camera and path random sequences independent.
                         auto cameraRng = seed ^ (0x85ebca6bu * (done + 1u)) ^ (0xc2b2ae35u * (sample + 1u));
                         const float offsetX = cameraSampleCount == 1 ? 0.5f : random01(cameraRng);
                         const float offsetY = cameraSampleCount == 1 ? 0.5f : random01(cameraRng);
-                        waltzkin::Vec3 normal{}, wo{}, position{};
-                        const auto* sphere = primaryHit(x, y, job.size, job.camera, normal, wo, position,
+                        const auto ray = primaryRay(x, y, job.size, job.camera,
                             (sample % grid + offsetX) / grid, (sample / grid + offsetY) / grid);
-                        if (!sphere) continue;
-                        pixel.sum.coverage += batch / cameraSampleCount;
+                        waltzkin::Vec3 normal{}, position{};
+                        const auto* sphere = mayHitSphere[index] ? intersectScene(eye, ray, normal, position) : nullptr;
+                        if (!sphere) {
+                            if (job.traceSkybox) {
+                                const auto radiance = job.lighting->sky.sampleSkybox(
+                                    job.lighting->rotation.toEnvironment(ray), skyboxFootprints[index]);
+                                auto& sky = frame->skybox[index];
+                                sky.x += radiance.x * pathsPerCameraRay;
+                                sky.y += radiance.y * pathsPerCameraRay;
+                                sky.z += radiance.z * pathsPerCameraRay;
+                            }
+                            continue;
+                        }
+                        const waltzkin::Vec3 wo{-ray.x, -ray.y, -ray.z};
+                        pixel.coverage += pathsPerCameraRay;
                         auto rng = seed ^ (0x9e3779b9u * (done + sample + 1u));
-                        pixel.sum.add(sampleSurface(*job.lighting, position, normal, wo,
-                            sphere->material, done / cameraSampleCount, batch / cameraSampleCount,
+                        pixel.add(sampleSurface(*job.lighting, position, normal, wo,
+                            sphere->material, done / cameraSampleCount, pathsPerCameraRay,
                             seed, rng, job.allowBounces, job.castShadows, active, sample, cameraSampleCount));
                     }
-                    frame->pixels[pixel.index] = pixel.sum;
                 }
                 return true;
             });
 
             std::lock_guard<std::mutex> lock(renderMutex);
             if (!job.current() || stopping) break;
+            previous = frame;
             shadowFrames[job.castShadows] = std::move(frame);
             PostMessageW(window, frameReady, 0, 0);
             done = total;
@@ -1523,7 +1557,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (!cached || cached->samples < samples) {
                     nextJob = {&lighting, preview ? SampleLimits{2,2,2,2} : sampleLimits, interObjectBounces,
                                shadowsEnabled, camera, resolution, samples, preview ? 1 : cameraAaSamples,
-                               revision, shadow};
+                               revision, shadow, !preview};
                     pendingJob = true;
                     renderRequested.notify_one();
                 }
@@ -1912,10 +1946,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 
         const unsigned visibleComponents = visibleLightingComponents();
         const auto& rotation = lighting.rotation;
+        const bool tracedSkybox = skyboxVisible && !raster && !preview && !frame->skybox.empty();
         const float view[Viewport::viewConstantCount]{
             camera.sy, camera.cy, camera.sp, camera.cp, exposureEnabled ? std::exp2(exposureEV) : 1.0f,
             raster ? 0.0f : 1.0f, softClip ? 1.0f : 0.0f, knee,
-            rotation.sy, rotation.cy, rotation.sp, rotation.cp, skyboxVisible ? 1.0f : 0.0f,
+            rotation.sy, rotation.cy, rotation.sp, rotation.cp, skyboxVisible && !tracedSkybox ? 1.0f : 0.0f,
             camera.scaleX, camera.scaleY};
         float scene[Viewport::sceneConstantCount][4]{};
         if (raster || selectedSphere >= 0) {
@@ -1963,6 +1998,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         static unsigned shownMask = 0;
         static unsigned shownDebug = 0;
         static bool showingDenoised = false;
+        static bool showingTracedSkybox = false;
+        static std::vector<ViewportPixel> composedWithSkybox;
         const unsigned debug = directSpecularDebugMask();
         const bool wantsDenoised = denoiseEnabled && !raster && !preview && displayed &&
             displayed->revision == viewRevision && displayed->samples == displayed->targetSamples &&
@@ -2005,12 +2042,28 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         const bool showDenoised = wantsDenoised && denoiseSource.lock() == displayed && !denoisedBeauty.empty();
         upload |= showDenoised != showingDenoised;
-        if (!raster) showingDenoised = showDenoised;
+        const auto& foreground = showDenoised ? denoisedBeauty : composed;
+        if (!raster) {
+            upload |= tracedSkybox != showingTracedSkybox;
+            if (upload && tracedSkybox) {
+                composedWithSkybox = foreground;
+                const float inverseSamples = 1.0f / frame->samples;
+                for (std::size_t i = 0; i < composedWithSkybox.size(); ++i) {
+                    const auto& sky = frame->skybox[i];
+                    auto& pixel = composedWithSkybox[i];
+                    pixel.red += sky.x * inverseSamples;
+                    pixel.green += sky.y * inverseSamples;
+                    pixel.blue += sky.z * inverseSamples;
+                }
+            }
+            showingDenoised = showDenoised;
+            showingTracedSkybox = tracedSkybox;
+        }
         const bool automationReady = automationRequest && !automationWaitingForEnvironment &&
             (!automationCapture || raster || (!preview &&
                 static_cast<unsigned>(frame->samples) >= automationMinSamples &&
                 (!wantsDenoised || !denoiseJob.valid())));
-        const auto& image = showDenoised ? denoisedBeauty : composed;
+        const auto& image = tracedSkybox ? composedWithSkybox : foreground;
         const auto& imagePath = !pendingImagePath.empty() ? pendingImagePath : automationImagePath;
         bool imageSaved = false;
         const bool presented = viewport.draw(client.right, client.bottom, view,
