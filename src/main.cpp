@@ -250,14 +250,17 @@ int filteredSpecularSampleCount()
 }
 constexpr bool defaultSoftClip = true;
 bool softClip = defaultSoftClip;
-using SampleLimits = std::array<int, 4>;
-SampleLimits sampleLimits{16, 32, 256, 256};
+constexpr unsigned transmissionTerm = 4;
+constexpr unsigned transmissionComponent = 1u << transmissionTerm;
+constexpr unsigned allLightingComponents = 0xFu | transmissionComponent;
+using SampleLimits = std::array<int, transmissionTerm + 1>;
+SampleLimits sampleLimits{16, 32, 256, 256, 256};
 constexpr int cameraAaOptions[]{4, 16, 64};
 int cameraAaSamples = cameraAaOptions[0];
 int targetSamples = 256;
 
 bool setCameraAa(HWND window, int samples);
-unsigned lightingComponents = 0xF;
+unsigned lightingComponents = allLightingComponents;
 constexpr unsigned diffuseComponents = 1u | 4u;
 constexpr unsigned specularComponents = 2u | 8u;
 bool diffuseEnabled = true;
@@ -282,7 +285,8 @@ float knee = 0.8f;
 unsigned visibleLightingComponents()
 {
     const unsigned enabledGroups = (diffuseEnabled ? diffuseComponents : 0u)
-                                 | (specularEnabled ? specularComponents : 0u);
+                                 | (specularEnabled ? specularComponents : 0u)
+                                 | (renderMode == RenderMode::PathTracing ? transmissionComponent : 0u);
     return lightingComponents & enabledGroups;
 }
 
@@ -559,7 +563,7 @@ void pollAutomation(HWND window)
         } else valid = false;
     } else if (action == "mask") {
         unsigned value;
-        if ((args >> std::hex >> value) && value <= 0xF) {
+        if ((args >> std::hex >> value) && value <= allLightingComponents) {
             lightingComponents = value;
             diffuseEnabled = true;
             specularEnabled = true;
@@ -676,27 +680,32 @@ bool switchAssets(HWND window, const std::string& id)
     return true;
 }
 
+float intersectSphere(const Sphere& sphere, waltzkin::Vec3 origin, waltzkin::Vec3 ray)
+{
+    const waltzkin::Vec3 offset{origin.x - sphere.center.x, origin.y - sphere.center.y,
+                                origin.z - sphere.center.z};
+    const float b = dot(offset, ray);
+    const float discriminant = b*b - (dot(offset, offset) - sphere.radius*sphere.radius);
+    if (discriminant < 0.0f) return 0.0f;
+    const float root = std::sqrt(discriminant);
+    const float entry = -b - root;
+    return entry > 0.0f ? entry : -b + root;
+}
+
 const Sphere* intersectScene(const std::vector<Sphere>& spheres, waltzkin::Vec3 origin, waltzkin::Vec3 ray,
                              waltzkin::Vec3& normal, waltzkin::Vec3& position)
 {
     const Sphere* closest = nullptr;
     float closestDistance = std::numeric_limits<float>::infinity();
     for (const Sphere& sphere : spheres) {
-        const waltzkin::Vec3 offset{origin.x - sphere.center.x, origin.y - sphere.center.y,
-                                   origin.z - sphere.center.z};
-        const float b = dot(offset, ray);
-        const float discriminant = b*b - (dot(offset, offset) - sphere.radius*sphere.radius);
-        if (discriminant < 0.0f) continue;
-        const float root = std::sqrt(discriminant);
-        const float entry = -b - root;
-        const float t = entry > 0.0f ? entry : -b + root;
+        const float t = intersectSphere(sphere, origin, ray);
         if (t <= 0.0f || t >= closestDistance) continue;
         closest = &sphere;
         closestDistance = t;
-        normal = {(offset.x + t*ray.x) / sphere.radius,
-                  (offset.y + t*ray.y) / sphere.radius,
-                  (offset.z + t*ray.z) / sphere.radius};
         position = {origin.x + t*ray.x, origin.y + t*ray.y, origin.z + t*ray.z};
+        normal = {(position.x - sphere.center.x) / sphere.radius,
+                  (position.y - sphere.center.y) / sphere.radius,
+                  (position.z - sphere.center.z) / sphere.radius};
         if (dot(normal, ray) > 0.0f) normal = {-normal.x, -normal.y, -normal.z};
     }
     return closest;
@@ -863,12 +872,16 @@ std::optional<AssetSet> readAssetSet(const std::filesystem::path& path, bool com
             const double roughness = sphere.GetNamedNumber(L"roughness");
             const double metallic = definition.GetNamedNumber(L"metallic", 0.0);
             const double ior = definition.GetNamedNumber(L"ior", 1.5);
+            const double transmission = definition.GetNamedNumber(L"transmission", 0.0);
             if (!(radius >= 0.0001 && radius <= 10000 && roughness >= 0 && roughness <= 1 &&
-                  metallic >= 0 && metallic <= 1 && ior >= 1 && ior <= 3)) return std::nullopt;
+                  metallic >= 0 && metallic <= 1 && ior >= 1 && ior <= 3 &&
+                  transmission >= 0 && transmission <= 1 && (transmission == 0 || metallic == 0)))
+                return std::nullopt;
             waltzkin::Material material;
             material.metallic = static_cast<float>(metallic);
             material.roughness = static_cast<float>(roughness);
             material.ior = static_cast<float>(ior);
+            material.transmission = static_cast<float>(transmission);
             const bool measured = definition.HasKey(L"n") || definition.HasKey(L"k");
             if (measured) {
                 if (metallic != 1 || definition.HasKey(L"baseColor") || definition.HasKey(L"specularColor"))
@@ -1132,7 +1145,7 @@ unsigned directSpecularDebugMask()
 }
 
 struct Lighting {
-    std::array<waltzkin::Vec3, 4> terms{};
+    std::array<waltzkin::Vec3, transmissionTerm + 1> terms{};
     // D on/off times four visibility variants, with Fresnel debug components.
     std::array<float, 8> directSpecular{};
     std::array<waltzkin::Vec3, 8> directSpecularF0{};
@@ -1186,11 +1199,271 @@ struct Lighting {
 };
 
 Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
-                        waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
-                        const waltzkin::Material& material, bool specular, int depth, std::uint32_t& rng,
-                        bool allowBounces, bool castShadows, bool cacheDirect = false, unsigned active = 0xFu,
-                        const IndirectSample* indirectSample = nullptr)
+                      waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
+                      const Sphere& sphere, bool specular, int depth, std::uint32_t& rng,
+                      bool allowBounces, bool castShadows, bool cacheDirect = false, unsigned active = allLightingComponents,
+                      const IndirectSample* indirectSample = nullptr);
+
+struct DielectricScatter {
+    waltzkin::Vec3 direction;
+    bool transmitted;
+    int microfacetHits;
+};
+
+waltzkin::Vec3 unitVector(waltzkin::Vec3 v)
 {
+    const float scale = 1.0f / std::sqrt(dot(v, v));
+    return {v.x * scale, v.y * scale, v.z * scale};
+}
+
+bool scatterDielectricFacet(waltzkin::Vec3 view, waltzkin::Vec3 facet, float relativeIor,
+                            std::uint32_t& rng, waltzkin::Vec3& ray)
+{
+    const float cosine = std::clamp(dot(facet, view), 0.0f, 1.0f);
+    const bool transmit = random01(rng) >= waltzkin::dielectricFresnelValue(cosine, relativeIor);
+    float viewScale = -1.0f;
+    float normalScale = 2.0f * cosine;
+    if (transmit) {
+        const float eta = 1.0f / relativeIor;
+        const float sinSquared = eta*eta*(1.0f - cosine*cosine);
+        viewScale = -eta;
+        normalScale = eta*cosine - std::sqrt(std::max(0.0f, 1.0f - sinSquared));
+    }
+    ray = unitVector({viewScale*view.x + normalScale*facet.x, viewScale*view.y + normalScale*facet.y,
+                      viewScale*view.z + normalScale*facet.z});
+    return transmit;
+}
+
+// Heitz et al. 2016, equations 34 and 41. Evaluate the phase function
+// at one collision and weight it by the probability of escaping the interface.
+double dielectricEscapeDensity(waltzkin::Vec3 view, waltzkin::Vec3 target, float alpha,
+                               float relativeIor, double heightCdf)
+{
+    if (target.z == 0.0f) return 0.0;
+    const bool reflect = target.z > 0.0f;
+    const double eta = reflect ? 1.0 : relativeIor;
+    double hx = view.x + eta*target.x, hy = view.y + eta*target.y, hz = view.z + eta*target.z;
+    const double lengthSquared = hx*hx + hy*hy + hz*hz;
+    if (lengthSquared == 0.0 || hz == 0.0) return 0.0;
+    const double invLength = std::copysign(1.0 / std::sqrt(lengthSquared), hz);
+    hx *= invLength;
+    hy *= invLength;
+    hz *= invLength;
+    const double vh = view.x*hx + view.y*hy + view.z*hz;
+    const double lh = target.x*hx + target.y*hy + target.z*hz;
+    if (vh <= 0.0 || (reflect ? lh <= 0.0 : lh >= 0.0)) return 0.0;
+
+    const double alphaSquared = static_cast<double>(alpha)*alpha;
+    const double vz = view.z;
+    const double viewSinTerm = alphaSquared * std::max(0.0, 1.0 - vz*vz);
+    const double viewRoot = std::sqrt(vz*vz + viewSinTerm);
+    const double projectedArea = vz < 0.0 ? viewSinTerm / (2.0*(viewRoot - vz)) : (viewRoot + vz)*0.5;
+    if (projectedArea == 0.0) return 0.0;
+    const double ggx = hx*hx + hy*hy + alphaSquared*hz*hz;
+    const double density = alphaSquared / (pi*ggx*ggx*projectedArea);
+    const float fresnel = waltzkin::dielectricFresnelValue(static_cast<float>(std::min(1.0, vh)), relativeIor);
+    const double z = std::abs(target.z);
+    const double sinTerm = alphaSquared * std::max(0.0, 1.0 - z*z);
+    const double lambda = sinTerm / (2.0*z*(std::sqrt(z*z + sinTerm) + z));
+    const double escape = std::pow(reflect ? heightCdf : 1.0 - heightCdf, lambda);
+    if (reflect) return density * escape * fresnel * 0.25;
+    const double jacobian = lh + vh/eta;
+    return jacobian == 0.0 ? 0.0 : density * escape * (1.0-fresnel) * vh * -lh / (jacobian*jacobian);
+}
+
+struct DielectricLightSample {
+    waltzkin::Vec3 direction;
+    double escapeDensity = 0.0;
+};
+
+std::optional<DielectricScatter> sampleDielectricBoundary(waltzkin::Vec3 normal, waltzkin::Vec3 view,
+                                                          float alpha, float relativeIor, std::uint32_t& rng,
+                                                          DielectricLightSample* lightSample = nullptr)
+{
+    if (alpha == 0.0f || relativeIor == 1.0f) {
+        waltzkin::Vec3 ray;
+        const bool transmitted = scatterDielectricFacet(view, normal, relativeIor, rng, ray);
+        return DielectricScatter{ray, transmitted, 1};
+    }
+
+    const auto axis = std::abs(normal.y) < 0.99f ? waltzkin::Vec3{0, 1, 0} : waltzkin::Vec3{1, 0, 0};
+    const auto tangent = unitVector(cross(axis, normal));
+    const auto bitangent = cross(normal, tangent);
+    const auto localLight = lightSample ? waltzkin::Vec3{dot(tangent, lightSample->direction),
+        dot(bitangent, lightSample->direction), dot(normal, lightSample->direction)} : waltzkin::Vec3{};
+    waltzkin::Vec3 ray{-dot(tangent, view), -dot(bitangent, view), -std::clamp(dot(normal, view), 0.0f, 1.0f)};
+    // Heitz et al. 2016, Algorithms 1, 3 and 7, using CDF height coordinates.
+    // A symmetric height distribution flips C(h) to 1-C(h) on refraction.
+    double heightCdf = 1.0;
+    float side = 1.0f;
+    constexpr int maxMicrofacetHits = 128;
+    for (int hits = 0; hits <= maxMicrofacetHits; ++hits) {
+        const double z = ray.z;
+        const double sinSquared = std::max(0.0, 1.0 - z*z);
+        const double alphaSinSquared = static_cast<double>(alpha)*alpha*sinSquared;
+        const double root = std::sqrt(z*z + alphaSinSquared);
+        const double u = std::max(1.0e-12, static_cast<double>(random01(rng)));
+        if (z > 0.0) {
+            const double lambda = alphaSinSquared / (2.0*z*(root + z));
+            const double logHeight = std::log(heightCdf);
+            const double logSurvival = std::log1p(-u);
+            if (logSurvival <= lambda*logHeight) {
+                const float worldZ = side*ray.z;
+                const auto direction = unitVector({tangent.x*ray.x + bitangent.x*ray.y + normal.x*worldZ,
+                                                   tangent.y*ray.x + bitangent.y*ray.y + normal.y*worldZ,
+                                                   tangent.z*ray.x + bitangent.z*ray.y + normal.z*worldZ});
+                return DielectricScatter{direction, side < 0.0f, hits};
+            }
+            heightCdf *= std::exp(-logSurvival / lambda);
+        } else if (z < 0.0) {
+            const double lambda = (root - z) / (2.0*z);
+            heightCdf *= std::exp(-std::log1p(-u) / lambda);
+        }
+        if (hits == maxMicrofacetHits) break;
+        if (lightSample) {
+            lightSample->escapeDensity += dielectricEscapeDensity({-ray.x, -ray.y, -ray.z},
+                {localLight.x, localLight.y, side*localLight.z}, alpha, relativeIor, heightCdf);
+        }
+
+        // Dupuy and Benyoub 2023. The spherical cap also covers views below
+        // the macrosurface when the ray is still between microfacets.
+        const auto stretched = unitVector({-alpha*ray.x, -alpha*ray.y, -ray.z});
+        const float elevation = static_cast<float>(1.0 - (1.0 - random01(rng)) * (1.0 + stretched.z));
+        const float radial = std::sqrt(std::max(0.0f, 1.0f - elevation*elevation));
+        const float phi = 2.0f*pi*random01(rng);
+        const auto facet = unitVector({alpha*(radial*std::cos(phi) + stretched.x),
+                                       alpha*(radial*std::sin(phi) + stretched.y), elevation + stretched.z});
+        if (scatterDielectricFacet({-ray.x, -ray.y, -ray.z}, facet, relativeIor, rng, ray)) {
+            ray.z = -ray.z;
+            heightCdf = 1.0 - heightCdf;
+            side = -side;
+            relativeIor = 1.0f / relativeIor;
+        }
+        heightCdf = std::clamp(heightCdf, 1.0e-14, 1.0 - 1.0e-14);
+    }
+    return std::nullopt;
+}
+
+void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
+                                     waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
+                                     const Sphere& sphere, int depth, std::uint32_t& rng,
+                                     bool allowBounces, bool castShadows, unsigned active, Lighting& color)
+{
+    constexpr float offset = 0.0001f;
+    const float ior = sphere.material.ior;
+    const float roughness = sphere.material.roughness;
+    const bool rough = roughness > 0.01f && ior != 1.0f;
+    const float clampedRoughness = std::max(0.045f, roughness);
+    const float alpha = rough ? clampedRoughness * clampedRoughness : 0.0f;
+    const waltzkin::Vec3 outward{position.x - sphere.center.x, position.y - sphere.center.y,
+                                 position.z - sphere.center.z};
+    bool inside = dot(outward, wo) < 0.0f;
+    float throughput = 1.0f;
+    unsigned term = 3;
+    constexpr int rouletteStart = 8;
+    constexpr float survival = 0.9f;
+    for (int boundary = 0; ; ++boundary) {
+        if (boundary >= rouletteStart) {
+            if (random01(rng) >= survival) return;
+            throughput /= survival;
+        }
+        const float relativeIor = inside ? 1.0f / ior : ior;
+        const auto& light = lighting.direct;
+        const bool sampleExitLight = rough && inside && boundary > 0 && light.enabled();
+        float axialCosine = 1.0f;
+        std::optional<DielectricLightSample> exitLight;
+        if (sampleExitLight) {
+            const float u = random01(rng), v = random01(rng);
+            const auto direction = light.sample(u, v, axialCosine);
+            if (dot(normal, direction) < 0.0f) {
+                const waltzkin::Vec3 outside{position.x - offset*normal.x, position.y - offset*normal.y,
+                                             position.z - offset*normal.z};
+                waltzkin::Vec3 blockerNormal{}, blockerPosition{};
+                if ((!castShadows && !allowBounces) ||
+                    !intersectScene(spheres, outside, direction, blockerNormal, blockerPosition))
+                    exitLight = DielectricLightSample{direction};
+            }
+        }
+        const auto scatter = sampleDielectricBoundary(normal, wo, alpha, relativeIor, rng,
+                                                       exitLight ? &*exitLight : nullptr);
+        auto& result = color.terms[term];
+        if (exitLight) {
+            const auto weight = static_cast<float>(throughput * exitLight->escapeDensity /
+                (relativeIor * relativeIor * sceneUnitLuminance * axialCosine));
+            result.x += light.illuminanceLux.x * weight;
+            result.y += light.illuminanceLux.y * weight;
+            result.z += light.illuminanceLux.z * weight;
+        }
+        if (!scatter) return;
+        const bool transmit = scatter->transmitted;
+        if (boundary == 0) {
+            term = transmit ? transmissionTerm : 3;
+            if ((active & (1u << term)) == 0) return;
+        }
+        if (transmit) {
+            // Only the net change of medium carries the radiance eta factor.
+            throughput /= relativeIor * relativeIor;
+            inside = !inside;
+        }
+        const auto wi = scatter->direction;
+        const float side = transmit ? -offset : offset;
+        const waltzkin::Vec3 origin{position.x + side*normal.x, position.y + side*normal.y,
+                                    position.z + side*normal.z};
+
+        if (inside) {
+            // The entrance and exit are part of the same sphere even when
+            // inter-object bounces are disabled.
+            const float t = intersectSphere(sphere, origin, wi);
+            if (t <= 0.0f) return;
+            position = {origin.x + t*wi.x, origin.y + t*wi.y, origin.z + t*wi.z};
+            const waltzkin::Vec3 inward{sphere.center.x - position.x, sphere.center.y - position.y,
+                                        sphere.center.z - position.z};
+            const float inverseRadius = 1.0f / std::sqrt(dot(inward, inward));
+            normal = {inward.x * inverseRadius, inward.y * inverseRadius, inward.z * inverseRadius};
+            wo = {-wi.x, -wi.y, -wi.z};
+            continue;
+        }
+
+        waltzkin::Vec3 radiance{};
+        waltzkin::Vec3 nextNormal{}, nextPosition{};
+        const auto* hit = allowBounces ? intersectScene(spheres, origin, wi, nextNormal, nextPosition) : nullptr;
+        if (hit) {
+            radiance = traceSurface(lighting, spheres, nextPosition, nextNormal, {-wi.x, -wi.y, -wi.z},
+                                    *hit, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows).sum(allLightingComponents);
+        } else {
+            radiance = lighting.sky.sample(lighting.rotation.toEnvironment(wi));
+            // The other matching strategies own these disk hits.
+            const bool sampledReflection = rough && boundary == 0 && !transmit && scatter->microfacetHits == 1;
+            if (!sampledReflection && !sampleExitLight && light.enabled() && dot(wi, light.direction) >= std::cos(DirectLight::angularRadius)) {
+                // The same uniform-radiance disk used by direct-light sampling.
+                const float sine = std::sin(DirectLight::angularRadius);
+                const float scale = 1.0f / (static_cast<float>(sceneUnitLuminance) * pi * sine * sine);
+                radiance.x += light.illuminanceLux.x * scale;
+                radiance.y += light.illuminanceLux.y * scale;
+                radiance.z += light.illuminanceLux.z * scale;
+            }
+        }
+        auto& terminal = color.terms[term];
+        terminal.x += radiance.x * throughput;
+        terminal.y += radiance.y * throughput;
+        terminal.z += radiance.z * throughput;
+        return;
+    }
+}
+
+Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
+                      waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
+                      const Sphere& sphere, bool specular, int depth, std::uint32_t& rng,
+                      bool allowBounces, bool castShadows, bool cacheDirect, unsigned active,
+                      const IndirectSample* indirectSample)
+{
+    const auto& material = sphere.material;
+    const bool dielectricPath = material.transmission > 0.0f &&
+        (material.transmission == 1.0f || random01(rng) < material.transmission);
+    if (dielectricPath) {
+        active &= ~5u;
+        if (material.roughness <= 0.01f || material.ior == 1.0f) active &= ~2u;
+    }
     const auto& directLight = lighting.direct;
 
     if ((active & 12u) == 4u) specular = false;
@@ -1248,7 +1521,14 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
                               brdf.z * lux.z * weight};
         }
     }
-    if (depth == 0 || (active & 12u) == 0) return color;
+    if (depth == 0) return color;
+    if (dielectricPath) {
+        if (active & (8u | transmissionComponent))
+            traceDielectric(lighting, spheres, position, normal, wo, sphere, depth,
+                            rng, allowBounces, castShadows, active, color);
+        return color;
+    }
+    if ((active & 12u) == 0) return color;
     const float roughness = std::clamp(material.roughness, 0.045f, 1.0f);
     const float alpha = roughness * roughness;
     const float alphaSquared = alpha * alpha;
@@ -1310,7 +1590,7 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
     if (pdf <= 0.0f) return color;
     const auto radiance = hit
         ? traceSurface(lighting, spheres, nextPosition, nextNormal, {-wi.x, -wi.y, -wi.z},
-                       hit->material, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows).sum(0xF)
+                       *hit, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows).sum(allLightingComponents)
         : lighting.sky.sample(lighting.rotation.toEnvironment(wi));
     const float weight = cosine / pdf;
     for (unsigned i = 0; i < 2; ++i) {
@@ -1324,9 +1604,9 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
 
 Lighting sampleSurface(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
                             waltzkin::Vec3 position, waltzkin::Vec3 normal,
-                            waltzkin::Vec3 wo, const waltzkin::Material& material,
+                            waltzkin::Vec3 wo, const Sphere& sphere,
                             int firstSample, int sampleCount, std::uint32_t pixelSeed, std::uint32_t& rng,
-                            bool allowBounces, bool castShadows, unsigned active = 0xFu,
+                            bool allowBounces, bool castShadows, unsigned active = allLightingComponents,
                             unsigned cameraSample = 0, unsigned cameraSampleCount = 1)
 {
     constexpr int maxBounces = 8;
@@ -1339,7 +1619,7 @@ Lighting sampleSurface(const EnvironmentLighting& lighting, const std::vector<Sp
         const bool specular = sampleCount == 1 ? random01(rng) < 0.5f : (brdfIndex & 1u) == 0;
         const auto direction = indirectSobolSample(index, pixelSeed, active, hasEnvironment,
                                                    cameraSample, cameraSampleCount);
-        const auto color = traceSurface(lighting, spheres, position, normal, wo, material,
+        const auto color = traceSurface(lighting, spheres, position, normal, wo, sphere,
                                         specular, maxBounces, rng, allowBounces, castShadows, true, active,
                                         progressiveSobol ? &direction : nullptr);
         sum.add(color);
@@ -1547,7 +1827,7 @@ void renderWorker(HWND window)
                         pixel.coverage += pathsPerCameraRay;
                         auto rng = seed ^ (0x9e3779b9u * (done + sample + 1u));
                         pixel.add(sampleSurface(*job.lighting, spheres, position, normal, wo,
-                            sphere->material, done / cameraSampleCount, pathsPerCameraRay,
+                            *sphere, done / cameraSampleCount, pathsPerCameraRay,
                             seed, rng, job.allowBounces, job.castShadows, active, sample, cameraSampleCount));
                     }
                 }
@@ -1712,7 +1992,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 requestedShadowRevision = shadow;
                 const int samples = preview ? 2 : targetSamples;
                 if (!cached || cached->samples < samples) {
-                    nextJob = {&lighting, assets.spheres, preview ? SampleLimits{2,2,2,2} : sampleLimits, interObjectBounces,
+                    nextJob = {&lighting, assets.spheres, preview ? SampleLimits{2,2,2,2,2} : sampleLimits, interObjectBounces,
                                shadowsEnabled, camera, resolution, samples, preview ? 1 : cameraAaSamples,
                                revision, shadow, !preview};
                     pendingJob = true;
@@ -1746,7 +2026,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                         waltzkin::Vec3 normal{}, wo{}, position{};
                         if (const Sphere* sphere = primaryHit(spheres, x, y, size, camera, normal, wo, position)) {
                             auto rng = index;
-                            auto sum = sampleSurface(lighting, spheres, position, normal, wo, sphere->material,
+                            auto sum = sampleSurface(lighting, spheres, position, normal, wo, *sphere,
                                 0, samples, index, rng, interObjectBounces, shadowsEnabled);
                             sum.coverage = samples;
                             immediate.pixels[index] = sum;
@@ -1912,7 +2192,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 const int limits[]{16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
                 const char* labels[]{"16","32","64","128","256","512","1024","2048","4096"};
                 const char* names[]{"Direct Diffuse spp", "Direct Specular spp",
-                                    "Indirect Diffuse spp", "Indirect Specular spp"};
+                                    "Indirect Diffuse spp", "Indirect Specular spp", "Transmission spp"};
                 if (lookdevTreeNode(Section::sampleLimits, "Sample limits")) {
                     const char* aaLabels[]{"4", "16", "64"};
                     int aaIndex = static_cast<int>(std::find(std::begin(cameraAaOptions), std::end(cameraAaOptions),
@@ -2068,8 +2348,12 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     ImGui::EndDisabled();
                     ImGui::Unindent(groupIndent);
                 }
+                ImGui::BeginDisabled(raster);
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + checkboxRowIndent);
+                ImGui::CheckboxFlags("Transmission", &lightingComponents, transmissionComponent);
+                ImGui::EndDisabled();
                 if (ImGui::Button("All")) {
-                    lightingComponents = 0xF;
+                    lightingComponents = allLightingComponents;
                     diffuseEnabled = true;
                     specularEnabled = true;
                 }
@@ -2180,7 +2464,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         const unsigned debug = directSpecularDebugMask();
         const bool wantsDenoised = denoiseEnabled && !raster && !preview && displayed &&
             displayed->revision == viewRevision && displayed->samples == displayed->targetSamples &&
-            visibleComponents == 0xF && debug == 7u;
+            visibleComponents == allLightingComponents && debug == 7u;
         if (denoiseJob.valid() && denoiseJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             denoisedBeauty = denoiseJob.get();
         }
@@ -2191,7 +2475,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 const auto& pixel = frame->pixels[i];
                 waltzkin::Vec3 color{};
                 if (pixel.coverage > 0.0f) {
-                    for (unsigned term = 0; term < 4; ++term) {
+                    for (unsigned term = 0; term < pixel.terms.size(); ++term) {
                         if ((visibleComponents & (1u << term)) == 0) continue;
                         const int count = frame == displayed.get() ? frame->counts[term] : frame->samples;
                         const auto sum = pixel.sum(1u << term, debug);
@@ -2274,7 +2558,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             if (!automationImagePath.empty() && imageSaved) reply << " image=" << automationImagePath.filename().string();
             if (!raster && frame == displayed.get()) {
                 reply << " counts=" << frame->counts[0] << ',' << frame->counts[1]
-                      << ',' << frame->counts[2] << ',' << frame->counts[3];
+                      << ',' << frame->counts[2] << ',' << frame->counts[3] << ',' << frame->counts[transmissionTerm];
             }
             reply << '\n';
             automationRequest = false;

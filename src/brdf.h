@@ -22,6 +22,7 @@ struct Material {
     float roughness = 0.5f;           // Perceptual roughness in [0, 1].
     float ior = 1.5f;
     std::optional<ConductorIor> conductor{};
+    float transmission = 0.0f;        // [0, 1].
 };
 
 ConductorIor conductorIorFromColors(Vec3 baseColor, Vec3 specularColor,
