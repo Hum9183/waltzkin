@@ -1,0 +1,30 @@
+{
+  "materials": {
+    "green-0": {"name": "Green Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "transmissionColor": [0.22, 0.86, 0.42], "transmissionDepth": 1.0, "roughness": 0},
+    "amber-0": {"name": "Amber Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "transmissionColor": [0.95, 0.52, 0.12], "transmissionDepth": 1.0, "roughness": 0},
+    "blue-0": {"name": "Blue Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "transmissionColor": [0.15, 0.44, 0.92], "transmissionDepth": 1.0, "roughness": 0},
+    "red-0": {"name": "Red Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "transmissionColor": [0.9, 0.14, 0.09], "transmissionDepth": 1.0, "roughness": 0},
+    "green-25": {"name": "Green Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "transmissionColor": [0.22, 0.86, 0.42], "transmissionDepth": 1.0, "roughness": 0.25},
+    "amber-25": {"name": "Amber Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "transmissionColor": [0.95, 0.52, 0.12], "transmissionDepth": 1.0, "roughness": 0.25},
+    "blue-25": {"name": "Blue Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "transmissionColor": [0.15, 0.44, 0.92], "transmissionDepth": 1.0, "roughness": 0.25},
+    "red-25": {"name": "Red Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "transmissionColor": [0.9, 0.14, 0.09], "transmissionDepth": 1.0, "roughness": 0.25},
+    "green-50": {"name": "Green Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "transmissionColor": [0.22, 0.86, 0.42], "transmissionDepth": 1.0, "roughness": 0.5},
+    "amber-50": {"name": "Amber Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "transmissionColor": [0.95, 0.52, 0.12], "transmissionDepth": 1.0, "roughness": 0.5},
+    "blue-50": {"name": "Blue Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "transmissionColor": [0.15, 0.44, 0.92], "transmissionDepth": 1.0, "roughness": 0.5},
+    "red-50": {"name": "Red Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "transmissionColor": [0.9, 0.14, 0.09], "transmissionDepth": 1.0, "roughness": 0.5},
+    "glass-0": {"name": "Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "roughness": 0},
+    "glass-25": {"name": "Rough Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "roughness": 0.25},
+    "water-0": {"name": "Water", "baseColor": [1, 1, 1], "ior": 1.333, "transmission": 1, "roughness": 0.0},
+    "fusedSilica-0": {"name": "Fused Silica", "baseColor": [1, 1, 1], "ior": 1.458, "transmission": 1, "roughness": 0.0},
+    "acrylic-0": {"name": "Acrylic", "baseColor": [1, 1, 1], "ior": 1.49, "transmission": 1, "roughness": 0.0},
+    "diamond-0": {"name": "Diamond", "baseColor": [1, 1, 1], "ior": 2.417, "transmission": 1, "roughness": 0.0},
+    "water-25": {"name": "Water", "baseColor": [1, 1, 1], "ior": 1.333, "transmission": 1, "roughness": 0.25},
+    "fusedSilica-25": {"name": "Fused Silica", "baseColor": [1, 1, 1], "ior": 1.458, "transmission": 1, "roughness": 0.25},
+    "acrylic-25": {"name": "Acrylic", "baseColor": [1, 1, 1], "ior": 1.49, "transmission": 1, "roughness": 0.25},
+    "diamond-25": {"name": "Diamond", "baseColor": [1, 1, 1], "ior": 2.417, "transmission": 1, "roughness": 0.25},
+    "water-50": {"name": "Water", "baseColor": [1, 1, 1], "ior": 1.333, "transmission": 1, "roughness": 0.5},
+    "fusedSilica-50": {"name": "Fused Silica", "baseColor": [1, 1, 1], "ior": 1.458, "transmission": 1, "roughness": 0.5},
+    "acrylic-50": {"name": "Acrylic", "baseColor": [1, 1, 1], "ior": 1.49, "transmission": 1, "roughness": 0.5},
+    "diamond-50": {"name": "Diamond", "baseColor": [1, 1, 1], "ior": 2.417, "transmission": 1, "roughness": 0.5}
+  }
+}

@@ -1,0 +1,162 @@
+#include "mesh.h"
+#include <assimp/Importer.hpp>
+#include <assimp/postprocess.h>
+#include <assimp/scene.h>
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace waltzkin {
+namespace {
+float axis(Vec3 v, int i) { return i == 0 ? v.x : i == 1 ? v.y : v.z; }
+Vec3 sub(Vec3 a, Vec3 b) { return {a.x-b.x, a.y-b.y, a.z-b.z}; }
+Vec3 scale(Vec3 v, float s) { return {v.x*s, v.y*s, v.z*s}; }
+Vec3 cross3(Vec3 a, Vec3 b) { return {a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x}; }
+float dot3(Vec3 a, Vec3 b) { return a.x*b.x+a.y*b.y+a.z*b.z; }
+void expand(Vec3& lo, Vec3& hi, Vec3 p)
+{
+    lo = {std::min(lo.x,p.x), std::min(lo.y,p.y), std::min(lo.z,p.z)};
+    hi = {std::max(hi.x,p.x), std::max(hi.y,p.y), std::max(hi.z,p.z)};
+}
+constexpr float inf = std::numeric_limits<float>::infinity();
+}
+
+std::shared_ptr<const Mesh> Mesh::load(const std::filesystem::path& file, Vec3 center, float radius)
+{
+    Assimp::Importer importer;
+    const auto scene = importer.ReadFile(file.u8string(), aiProcess_Triangulate |
+        aiProcess_PreTransformVertices | aiProcess_ValidateDataStructure);
+    if (!scene) return {};
+    auto mesh = std::make_shared<Mesh>();
+    Vec3 lo{inf,inf,inf}, hi{-inf,-inf,-inf};
+    std::vector<unsigned> slots(scene->mNumMaterials, UINT32_MAX);
+    for (unsigned m=0; m<scene->mNumMeshes; ++m) {
+        const auto& part = *scene->mMeshes[m];
+        if (!(part.mPrimitiveTypes & aiPrimitiveType_TRIANGLE)) continue;
+        const unsigned index = part.mMaterialIndex;
+        if (index >= scene->mNumMaterials) return {};
+        auto& slot = slots[index];
+        if (slot == UINT32_MAX) {
+            // Only the source binding survives import. Shading comes from Waltzkin.
+            std::string name = scene->mMaterials[index]->GetName().C_Str();
+            if (name.empty() || name == AI_DEFAULT_MATERIAL_NAME) name = "Default";
+            const auto base = name;
+            for (unsigned suffix = 2; std::find(mesh->names.begin(), mesh->names.end(), name) != mesh->names.end(); ++suffix)
+                name = base + "_" + std::to_string(suffix);
+            slot = static_cast<unsigned>(mesh->names.size());
+            mesh->names.push_back(name);
+        }
+        auto point = [&](unsigned i) {
+            const auto& p = part.mVertices[i];
+            return Vec3{p.x,p.y,p.z};
+        };
+        for (unsigned f=0; f<part.mNumFaces; ++f) {
+            const auto& face = part.mFaces[f];
+            if (face.mNumIndices != 3) continue;
+            const auto* idx = face.mIndices;
+            Triangle tri{point(idx[0]),point(idx[1]),point(idx[2]),{},slot};
+            for (auto p : {tri.a,tri.b,tri.c}) {
+                if (!std::isfinite(dot3(p,p))) return {};
+                expand(lo,hi,p);
+            }
+            mesh->triangles.push_back(tri);
+        }
+    }
+    if (mesh->triangles.empty()) return {};
+    const auto pivot = sub(hi,scale(sub(hi,lo),0.5f));
+    float extent = 0;
+    for (auto& tri : mesh->triangles)
+        for (auto p : {tri.a,tri.b,tri.c}) {
+            const auto d = sub(p,pivot);
+            extent = std::max(extent,dot3(d,d));
+        }
+    if (!(extent > 0 && std::isfinite(extent))) return {};
+    const float factor = radius / std::sqrt(extent);
+    auto& tris = mesh->triangles;
+    for (auto& tri : tris) {
+        for (auto p : {&tri.a,&tri.b,&tri.c}) *p = sub(center,scale(sub(pivot,*p),factor));
+        const auto n = cross3(sub(tri.b,tri.a),sub(tri.c,tri.a));
+        const float length = std::sqrt(dot3(n,n));
+        if (length > 0) tri.normal = scale(n,1.f/length);
+    }
+    tris.erase(std::remove_if(tris.begin(),tris.end(),[](const Triangle& t) {
+        return !(dot3(t.normal,t.normal)>0);
+    }),tris.end());
+    if (tris.empty() || tris.size()>UINT32_MAX/2) return {};
+    mesh->build(0,static_cast<unsigned>(tris.size()));
+    return mesh;
+}
+
+unsigned Mesh::build(unsigned start, unsigned count)
+{
+    Node node{{inf,inf,inf},{-inf,-inf,-inf},start,count,0};
+    for (unsigned i=start; i<start+count; ++i) {
+        const auto& t = triangles[i];
+        for (auto p : {t.a,t.b,t.c}) expand(node.low,node.high,p);
+    }
+    const auto index = static_cast<unsigned>(nodes.size());
+    nodes.push_back(node);
+    if (count>6) {
+        const auto d = sub(node.high,node.low);
+        const int k = d.x>d.y ? (d.x>d.z ? 0 : 2) : (d.y>d.z ? 1 : 2);
+        auto key = [k](const Triangle& t) { return axis(t.a,k)+axis(t.b,k)+axis(t.c,k); };
+        auto first = triangles.begin()+start;
+        std::nth_element(first,first+count/2,first+count,[&](const Triangle& a,const Triangle& b) {
+            return key(a)<key(b);
+        });
+        build(start,count/2);
+        const unsigned right = build(start+count/2,count-count/2);
+        nodes[index].right = right;
+    }
+    return index;
+}
+
+bool Mesh::intersect(Vec3 origin, Vec3 direction, float& distance, Vec3& normal, unsigned* slot) const
+{
+    // Median splits bound depth by the bit width of the triangle count.
+    unsigned stack[34]{}, top = 1;
+    bool hit = false;
+    while (top) {
+        const unsigned index = stack[--top];
+        const auto& node = nodes[index];
+        float nearT = 0, farT = distance;
+        for (int k=0; k<3; ++k) {
+            const float o = axis(origin,k), d = axis(direction,k);
+            const float lo = axis(node.low,k), hi = axis(node.high,k);
+            if (d==0) {
+                if (o<lo || o>hi) farT = -1;
+                continue;
+            }
+            const float a = (lo-o)/d, b = (hi-o)/d;
+            nearT = std::max(nearT,std::min(a,b));
+            farT = std::min(farT,std::max(a,b));
+        }
+        if (nearT>farT) continue;
+        if (node.right) {
+            stack[top++] = node.right;
+            stack[top++] = index+1;
+            continue;
+        }
+        for (unsigned i=node.start; i<node.start+node.count; ++i) {
+            const auto& tri = triangles[i];
+            const auto e = sub(tri.b,tri.a), f = sub(tri.c,tri.a);
+            const auto p = cross3(direction,f);
+            const float det = dot3(e,p);
+            if (det==0) continue;
+            const auto s = sub(origin,tri.a);
+            const float u = dot3(s,p)/det;
+            if (u<0 || u>1) continue;
+            const auto q = cross3(s,e);
+            const float v = dot3(direction,q)/det;
+            if (v<0 || u+v>1) continue;
+            const float t = dot3(f,q)/det;
+            if (!(t>0 && t<distance)) continue;
+            distance = t;
+            if (slot) *slot = tri.slot;
+            normal = dot3(tri.normal,direction)>0 ? scale(tri.normal,-1) : tri.normal;
+            hit = true;
+        }
+    }
+    return hit;
+}
+}

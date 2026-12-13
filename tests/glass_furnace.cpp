@@ -33,8 +33,14 @@ bool measureBoundary(float eta, float alpha, std::uint32_t rng, TransmissionCoun
 
 bool checkAbsorption(const EnvironmentLighting& env)
 {
-    const auto model = readAssetSet("../assets/builtin/models/absorption.json");
+    if (!loadMaterials("../assets/builtin/materials/dielectric.json") ||
+        !loadMaterials("../assets/builtin/materials/metal.json") ||
+        !loadMaterials("../assets/builtin/materials/glass.json")) return false;
+    auto model = readAssetSet("../assets/builtin/models/spheres.json");
     if (!model || model->spheres->size() != 12) return false;
+    if (model->preset().id != "standard" || model->presets.size() != 4 ||
+        !selectPreset(*model, "metal") || !selectPreset(*model, "glass") ||
+        !selectPreset(*model, "colored_glass")) return false;
     // Linear transmittance at one scene unit, in preset column order.
     constexpr double colors[4][3] = {
         {0.22,0.86,0.42}, {0.95,0.52,0.12}, {0.15,0.44,0.92}, {0.90,0.14,0.09}

@@ -1,0 +1,20 @@
+{
+  "opticalData": "Johnson and Christy, 1972 (Au, Ag, Cu) and 1974 (Cr). RGB approximation sampled near 660, 549 and 451 nm.",
+  "materials": {
+    "gold-10": {"name": "Gold", "metallic": 1, "baseColor": [0.962585375, 0.78691576, 0.408220334], "roughness": 0.1},
+    "silver-10": {"name": "Silver", "metallic": 1, "baseColor": [0.990565944, 0.982836296, 0.980346996], "roughness": 0.1},
+    "copper-10": {"name": "Copper", "metallic": 1, "baseColor": [0.943329674, 0.619450163, 0.539170892], "roughness": 0.1},
+    "chromium-10": {"name": "Chromium", "metallic": 1, "baseColor": [0.556730276, 0.554642121, 0.55509941], "roughness": 0.1},
+    "gold-50": {"name": "Gold", "metallic": 1, "baseColor": [0.962585375, 0.78691576, 0.408220334], "roughness": 0.5},
+    "silver-50": {"name": "Silver", "metallic": 1, "baseColor": [0.990565944, 0.982836296, 0.980346996], "roughness": 0.5},
+    "copper-50": {"name": "Copper", "metallic": 1, "baseColor": [0.943329674, 0.619450163, 0.539170892], "roughness": 0.5},
+    "chromium-50": {"name": "Chromium", "metallic": 1, "baseColor": [0.556730276, 0.554642121, 0.55509941], "roughness": 0.5},
+    "gold-90": {"name": "Gold", "metallic": 1, "baseColor": [0.962585375, 0.78691576, 0.408220334], "roughness": 0.9},
+    "silver-90": {"name": "Silver", "metallic": 1, "baseColor": [0.990565944, 0.982836296, 0.980346996], "roughness": 0.9},
+    "copper-90": {"name": "Copper", "metallic": 1, "baseColor": [0.943329674, 0.619450163, 0.539170892], "roughness": 0.9},
+    "chromium-90": {"name": "Chromium", "metallic": 1, "baseColor": [0.556730276, 0.554642121, 0.55509941], "roughness": 0.9},
+    "chrome-10": {"name": "Chrome", "baseColor": [0.95, 0.95, 0.95], "metallic": 1, "roughness": 0.1},
+    "chrome-50": {"name": "Chrome", "baseColor": [0.95, 0.95, 0.95], "metallic": 1, "roughness": 0.5},
+    "chrome-90": {"name": "Chrome", "baseColor": [0.95, 0.95, 0.95], "metallic": 1, "roughness": 0.9}
+  }
+}

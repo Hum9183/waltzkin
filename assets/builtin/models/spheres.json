@@ -1,0 +1,88 @@
+{
+  "name": "Spheres",
+  "defaultMaterialPreset": "standard",
+  "spheres": [
+    {"center": [2.475, 1.65, 0], "radius": 0.72, "materialSlot": "Slot_01"},
+    {"center": [0.825, 1.65, 0], "radius": 0.72, "materialSlot": "Slot_02"},
+    {"center": [-0.825, 1.65, 0], "radius": 0.72, "materialSlot": "Slot_03"},
+    {"center": [-2.475, 1.65, 0], "radius": 0.72, "materialSlot": "Slot_04"},
+    {"center": [2.475, 0, 0], "radius": 0.72, "materialSlot": "Slot_05"},
+    {"center": [0.825, 0, 0], "radius": 0.72, "materialSlot": "Slot_06"},
+    {"center": [-0.825, 0, 0], "radius": 0.72, "materialSlot": "Slot_07"},
+    {"center": [-2.475, 0, 0], "radius": 0.72, "materialSlot": "Slot_08"},
+    {"center": [2.475, -1.65, 0], "radius": 0.72, "materialSlot": "Slot_09"},
+    {"center": [0.825, -1.65, 0], "radius": 0.72, "materialSlot": "Slot_10"},
+    {"center": [-0.825, -1.65, 0], "radius": 0.72, "materialSlot": "Slot_11"},
+    {"center": [-2.475, -1.65, 0], "radius": 0.72, "materialSlot": "Slot_12"}
+  ],
+  "materialPresets": {
+    "standard": {
+      "name": "Standard",
+      "assignments": {
+        "Slot_01": "dielectric.white-10",
+        "Slot_02": "dielectric.gray-10",
+        "Slot_03": "dielectric.black-10",
+        "Slot_04": "metal.chrome-10",
+        "Slot_05": "dielectric.white-50",
+        "Slot_06": "dielectric.gray-50",
+        "Slot_07": "dielectric.black-50",
+        "Slot_08": "metal.chrome-50",
+        "Slot_09": "dielectric.white-90",
+        "Slot_10": "dielectric.gray-90",
+        "Slot_11": "dielectric.black-90",
+        "Slot_12": "metal.chrome-90"
+      }
+    },
+    "metal": {
+      "name": "Metal",
+      "assignments": {
+        "Slot_01": "metal.gold-10",
+        "Slot_02": "metal.silver-10",
+        "Slot_03": "metal.copper-10",
+        "Slot_04": "metal.chromium-10",
+        "Slot_05": "metal.gold-50",
+        "Slot_06": "metal.silver-50",
+        "Slot_07": "metal.copper-50",
+        "Slot_08": "metal.chromium-50",
+        "Slot_09": "metal.gold-90",
+        "Slot_10": "metal.silver-90",
+        "Slot_11": "metal.copper-90",
+        "Slot_12": "metal.chromium-90"
+      }
+    },
+    "glass": {
+      "name": "Glass",
+      "assignments": {
+        "Slot_01": "glass.water-0",
+        "Slot_02": "glass.fusedSilica-0",
+        "Slot_03": "glass.acrylic-0",
+        "Slot_04": "glass.diamond-0",
+        "Slot_05": "glass.water-25",
+        "Slot_06": "glass.fusedSilica-25",
+        "Slot_07": "glass.acrylic-25",
+        "Slot_08": "glass.diamond-25",
+        "Slot_09": "glass.water-50",
+        "Slot_10": "glass.fusedSilica-50",
+        "Slot_11": "glass.acrylic-50",
+        "Slot_12": "glass.diamond-50"
+      }
+    },
+    "colored_glass": {
+      "name": "Colored Glass",
+      "assignments": {
+        "Slot_01": "glass.green-0",
+        "Slot_02": "glass.amber-0",
+        "Slot_03": "glass.blue-0",
+        "Slot_04": "glass.red-0",
+        "Slot_05": "glass.green-25",
+        "Slot_06": "glass.amber-25",
+        "Slot_07": "glass.blue-25",
+        "Slot_08": "glass.red-25",
+        "Slot_09": "glass.green-50",
+        "Slot_10": "glass.amber-50",
+        "Slot_11": "glass.blue-50",
+        "Slot_12": "glass.red-50"
+      }
+    }
+  }
+}

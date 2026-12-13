@@ -6,6 +6,7 @@
 #include <winrt/Windows.Data.Json.h>
 
 #include "brdf.h"
+#include "mesh.h"
 #include "environment.h"
 #include "indirect_lighting.h"
 #include "viewport.h"
@@ -53,7 +54,7 @@ struct SettingsSection {
 };
 
 enum class Section { renderer, postProcess, pathTracing, rasterization, debug, camera,
-                     exposure, softClip, sampleLimits, diffuse, specular, directSpecular, fresnel, visibility };
+                     exposure, softClip, sampleLimits, diffuse, specular, directSpecular, fresnel, visibility, materials, assignments };
 SettingsSection settingsSections[]{
     {"renderer", L"renderer", true}, {"post-process", L"post-process", true},
     {"path-tracing", L"path-tracing", true}, {"rasterization", L"rasterization", true},
@@ -61,6 +62,7 @@ SettingsSection settingsSections[]{
     {"exposure", L"exposure", false}, {"soft-clip", L"soft-clip", false},
     {"sample-limits", L"sample-limits", false}, {"diffuse", L"diffuse", true},
     {"specular", L"specular", true}, {"direct-specular", L"direct-specular", false},
+    {"materials", L"materials", true}, {"assignments", L"assignments", false},
     {"fresnel", L"fresnel", false}, {"visibility", L"visibility", false},
 };
 
@@ -135,6 +137,7 @@ constexpr UINT chooseImageFile = WM_APP + 3;
 std::filesystem::path pendingImagePath;
 std::filesystem::path lastImageFolder;
 bool imageDialogOpen = false;
+bool materialMenuOpen = false;
 
 void selectImageFile(HWND owner, bool raster)
 {
@@ -432,7 +435,10 @@ bool setCameraAa(HWND window, int samples)
 void selectSphere(HWND window, int x, int y);
 bool switchEnvironment(HWND window, std::size_t index);
 bool environmentPending();
+bool meshActive();
 bool switchAssets(HWND window, const std::string& id);
+bool switchMaterial(HWND window, const std::string& id, int slot = -1);
+bool switchPreset(HWND window, const std::string& id);
 
 void pollAutomation(HWND window)
 {
@@ -473,7 +479,8 @@ void pollAutomation(HWND window)
         }
         return;
     } else if (action == "raster" || action == "path") {
-        renderMode = action == "raster" ? RenderMode::Rasterization : RenderMode::PathTracing;
+        if (action == "raster" && meshActive()) valid = false;
+        else renderMode = action == "raster" ? RenderMode::Rasterization : RenderMode::PathTracing;
     } else if (action == "environment") {
         std::string id;
         args >> id;
@@ -483,9 +490,19 @@ void pollAutomation(HWND window)
             switchEnvironment(window, static_cast<std::size_t>(preset - std::begin(environmentPresets)));
         automationWaitingForEnvironment = valid && environmentPending() &&
             static_cast<std::size_t>(preset - std::begin(environmentPresets)) != activeEnvironment;
-    } else if (action == "assets") {
+    } else if (action == "preset") {
+        std::string id;
+        valid = (args >> id) && switchPreset(window, id);
+    } else if (action == "materials") {
+        std::string id;
+        valid = (args >> id) && switchMaterial(window, id);
+    } else if (action == "assets" || action == "models") {
         std::string id;
         valid = (args >> id) && switchAssets(window, id);
+    } else if (action == "assign") {
+        int slot;
+        std::string id;
+        valid = (args >> slot >> id) && slot > 0 && switchMaterial(window, id, slot - 1);
     } else if (action == "filteredspecular") {
         int value;
         if ((args >> value) && (value == 0 || value == 1)) {
@@ -657,16 +674,161 @@ struct Sphere {
     waltzkin::Vec3 center;
     float radius;
     waltzkin::Material material;
+    std::shared_ptr<const waltzkin::Mesh> mesh{};
+    unsigned meshSlot = 0;
+};
+
+struct MaterialEntry {
+    std::string id, name;
+    waltzkin::Material value;
+};
+
+struct MaterialCategory {
+    std::string id, label;
+    size_t begin, end;
+};
+
+std::vector<MaterialEntry> materialLibrary;
+std::vector<MaterialCategory> materialCategories;
+
+int materialIndex(const std::string& id)
+{
+    for (size_t i = 0; i < materialLibrary.size(); ++i)
+        if (materialLibrary[i].id == id) return static_cast<int>(i);
+    return -1;
+}
+
+// Windows positions submenus against the monitor, outside the Settings client area.
+HMENU createMaterialMenu(int current)
+{
+    const auto menu = CreatePopupMenu();
+    if (!menu) return nullptr;
+    for (const auto& group : materialCategories) {
+        const auto child = CreatePopupMenu();
+        if (!child || !AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(child),
+                                   winrt::to_hstring(group.label).c_str())) {
+            if (child) DestroyMenu(child);
+            DestroyMenu(menu);
+            return nullptr;
+        }
+        for (size_t k = group.begin; k < group.end; ++k) {
+            auto label = materialLibrary[k].name;
+            for (auto pos = label.find('&'); pos != std::string::npos; pos = label.find('&',pos+2))
+                label.insert(pos,1,'&');
+            const UINT flags = MF_STRING | (static_cast<int>(k) == current ? MF_CHECKED : MF_UNCHECKED);
+            if (!AppendMenuW(child, flags, k+1, winrt::to_hstring(label).c_str())) {
+                DestroyMenu(menu);
+                return nullptr;
+            }
+        }
+    }
+    return menu;
+}
+
+bool materialButton(int value)
+{
+    const float h = ImGui::GetFrameHeight();
+    const float w = std::max(h,ImGui::GetContentRegionAvail().x);
+    const auto pos = ImGui::GetCursorScreenPos();
+    const bool clicked = ImGui::InvisibleButton("##Material", {w,h}, ImGuiButtonFlags_EnableNav);
+    const bool hovered = ImGui::IsItemHovered() || (!materialMenuOpen && ImGui::IsItemFocused());
+    auto* draw = ImGui::GetWindowDrawList();
+    const ImVec2 end{pos.x+w,pos.y+h};
+    draw->AddRectFilled(pos,end,ImGui::GetColorU32(hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg));
+    draw->AddRectFilled({end.x-h,pos.y},end,ImGui::GetColorU32(hovered ? ImGuiCol_ButtonHovered : ImGuiCol_Button));
+    const auto text = ImGui::GetColorU32(ImGuiCol_Text);
+    const float x = end.x-h*0.5f, y = pos.y+h*0.5f, r = h*0.24f;
+    draw->AddTriangleFilled({x-r,y-r*0.7f},{x+r,y-r*0.7f},{x,y+r},text);
+    const auto pad = ImGui::GetStyle().FramePadding;
+    if (w > h+pad.x) {
+        draw->PushClipRect(pos,{end.x-h,end.y},true);
+        draw->AddText({pos.x+pad.x,pos.y+pad.y},text,
+                      value < 0 ? "Select material" : materialLibrary[value].name.c_str());
+        draw->PopClipRect();
+    }
+    return clicked;
+}
+
+struct Assignment {
+    std::string label;
+    int initial, current;
+};
+
+struct MaterialPreset {
+    std::string id, name;
+    std::vector<Assignment> slots{};
+    int overrideIndex = -1;
+    bool overrideAll = false;
 };
 
 struct AssetSet {
     std::string id, name;
+    std::vector<MaterialPreset> presets{};
+    size_t selected = 0;
+    const MaterialPreset& preset() const { return presets[selected]; }
     std::shared_ptr<std::vector<Sphere>> spheres = std::make_shared<std::vector<Sphere>>();
 };
 
 std::vector<AssetSet> assetSets;
 std::size_t activeAssets = 0;
+bool meshActive() { return assetSets[activeAssets].spheres->front().mesh != nullptr; }
 std::vector<std::filesystem::path> invalidAssetFiles;
+
+constexpr int overrideSlot = -1, resetSlots = -2;
+bool editMaterial(AssetSet& model, int slot, int value)
+{
+    if (value < -1 || value >= static_cast<int>(materialLibrary.size())) return false;
+    auto& preset = model.presets[model.selected];
+    if (slot == resetSlots) {
+        preset.overrideAll = false;
+        preset.overrideIndex = materialIndex("dielectric.gray-50");
+        for (auto& a : preset.slots) a.current = a.initial;
+    } else if (slot == overrideSlot) {
+        preset.overrideAll = value >= 0;
+        if (preset.overrideAll) preset.overrideIndex = value;
+    } else {
+        if (preset.overrideAll || slot < 0 || static_cast<size_t>(slot) >= preset.slots.size()) return false;
+        auto& a = preset.slots[slot];
+        a.current = value < 0 ? a.initial : value;
+    }
+    // Rendering threads retain their previous snapshot. Only bindings are copied.
+    auto objects = std::make_shared<std::vector<Sphere>>(*model.spheres);
+    for (size_t i = 0; i < objects->size(); ++i) {
+        const auto& a = preset.slots[i];
+        const int index = preset.overrideAll ? preset.overrideIndex : a.current;
+        (*objects)[i].material = materialLibrary[index].value;
+    }
+    model.spheres = std::move(objects);
+    return true;
+}
+
+bool selectPreset(AssetSet& model, const std::string& id)
+{
+    for (size_t i = 0; i < model.presets.size(); ++i) {
+        const auto& preset = model.presets[i];
+        if (preset.id != id) continue;
+        model.selected = i;
+        return editMaterial(model, overrideSlot, preset.overrideAll ? preset.overrideIndex : -1);
+    }
+    return false;
+}
+
+bool switchPreset(HWND window, const std::string& id)
+{
+    if (!selectPreset(assetSets[activeAssets], id)) return false;
+    redrawView(window);
+    return true;
+}
+
+bool switchMaterial(HWND window, const std::string& id, int slot)
+{
+    const int value = materialIndex(id);
+    if (id == "reset" && slot == overrideSlot) slot = resetSlots;
+    else if (value < 0 && id != "off" && id != "reset") return false;
+    if (!editMaterial(assetSets[activeAssets], slot, value)) return false;
+    redrawView(window);
+    return true;
+}
 
 bool switchAssets(HWND window, const std::string& id)
 {
@@ -683,6 +845,7 @@ bool switchAssets(HWND window, const std::string& id)
     panY = dot(eye, camera.rotate(0, 1, 0));
     distanceToSphere = -dot(eye, camera.rotate(0, 0, 1));
     activeAssets = index;
+    if (meshActive()) renderMode = RenderMode::PathTracing;
     redrawView(window);
     return true;
 }
@@ -700,11 +863,25 @@ float intersectSphere(const Sphere& sphere, waltzkin::Vec3 origin, waltzkin::Vec
 }
 
 const Sphere* intersectScene(const std::vector<Sphere>& spheres, waltzkin::Vec3 origin, waltzkin::Vec3 ray,
-                             waltzkin::Vec3& normal, waltzkin::Vec3& position)
+                             waltzkin::Vec3& normal, waltzkin::Vec3& position, const Sphere* only = nullptr)
 {
     const Sphere* closest = nullptr;
     float closestDistance = std::numeric_limits<float>::infinity();
     for (const Sphere& sphere : spheres) {
+        // Mesh slots are contiguous. Traverse each BVH once and select the hit slot.
+        if (sphere.meshSlot != 0) continue;
+        if (only && only != &sphere && (!sphere.mesh || only->mesh != sphere.mesh)) continue;
+        if (sphere.mesh) {
+            unsigned slot = 0;
+            if (sphere.mesh->intersect(origin, ray, closestDistance, normal, &slot)) {
+                closest = &sphere;
+                if (slot && static_cast<size_t>(spheres.data()+spheres.size()-closest) > slot &&
+                    closest[slot].mesh == sphere.mesh) closest += slot;
+                position = {origin.x + closestDistance*ray.x, origin.y + closestDistance*ray.y,
+                            origin.z + closestDistance*ray.z};
+            }
+            continue;
+        }
         const float t = intersectSphere(sphere, origin, ray);
         if (t <= 0.0f || t >= closestDistance) continue;
         closest = &sphere;
@@ -754,7 +931,7 @@ void selectSphere(HWND window, int x, int y)
         sphere = primaryHit(spheres, x, y, fitted, camera, normal, wo, hit);
     }
     const auto eye = camera.eye();
-    selectedSphere = sphere ? static_cast<int>(sphere - spheres.data()) : -1;
+    selectedSphere = sphere && !sphere->mesh ? static_cast<int>(sphere - spheres.data()) : -1;
     orbitPivot = sphere ? sphere->center : waltzkin::Vec3{};
     const waltzkin::Vec3 offset{eye.x-orbitPivot.x, eye.y-orbitPivot.y, eye.z-orbitPivot.z};
     panX = dot(offset, camera.rotate(1, 0, 0));
@@ -849,70 +1026,189 @@ bool environmentLoadFailed = false;
 
 bool environmentPending() { return pendingEnvironment.valid(); }
 
-std::optional<AssetSet> readAssetSet(const std::filesystem::path& path)
+namespace jsonApi = winrt::Windows::Data::Json;
+
+waltzkin::Vec3 readVector(const jsonApi::JsonArray& values, float low, float high)
+{
+    if (values.Size() != 3) throw winrt::hresult_invalid_argument();
+    const auto channel = [&](unsigned index) {
+        const double value = values.GetNumberAt(index);
+        if (!(value >= low && value <= high)) throw winrt::hresult_invalid_argument();
+        return static_cast<float>(value);
+    };
+    return waltzkin::Vec3{channel(0), channel(1), channel(2)};
+}
+
+waltzkin::Material readMaterial(const jsonApi::JsonObject& definition, double roughness)
+{
+    if (definition.HasKey(L"n") || definition.HasKey(L"k") || definition.HasKey(L"specularColor"))
+        throw winrt::hresult_invalid_argument();
+    const double metallic = definition.GetNamedNumber(L"metallic", 0.0);
+    const double ior = definition.GetNamedNumber(L"ior", 1.5);
+    const double transmission = definition.GetNamedNumber(L"transmission", 0.0);
+    if (!(roughness >= 0 && roughness <= 1 &&
+          metallic >= 0 && metallic <= 1 && ior >= 1 && ior <= 3 &&
+          transmission >= 0 && transmission <= 1 && (transmission == 0 || metallic == 0)))
+        throw winrt::hresult_invalid_argument();
+    waltzkin::Material material;
+    material.metallic = static_cast<float>(metallic);
+    material.roughness = static_cast<float>(roughness);
+    material.ior = static_cast<float>(ior);
+    material.transmission = static_cast<float>(transmission);
+    if (definition.HasKey(L"transmissionColor") || definition.HasKey(L"transmissionDepth")) {
+        const auto color = readVector(definition.GetNamedArray(L"transmissionColor"), 0, 1);
+        const double depth = definition.GetNamedNumber(L"transmissionDepth");
+        if (transmission == 0 || !(depth >= 0.0001 && depth <= 10000)) throw winrt::hresult_invalid_argument();
+        const auto absorption = [depth](float channel) {
+            return channel == 0 ? std::numeric_limits<float>::infinity()
+                                : static_cast<float>(-std::log(channel) / depth);
+        };
+        material.absorption = {absorption(color.x), absorption(color.y), absorption(color.z)};
+    }
+    material.baseColor = readVector(definition.GetNamedArray(L"baseColor"), 0, 1);
+    if (metallic > 0) {
+        const auto edgeTint = definition.HasKey(L"edgeTint")
+            ? readVector(definition.GetNamedArray(L"edgeTint"), 0, 1)
+            : waltzkin::Vec3{1, 1, 1};
+        material.conductor = waltzkin::conductorIorFromColors(material.baseColor, edgeTint);
+    }
+    return material;
+}
+
+jsonApi::JsonObject readJson(const std::filesystem::path& path)
 {
     std::ifstream file(path, std::ios::binary);
-    if (!file) return std::nullopt;
-    const std::string json{std::istreambuf_iterator<char>(file), {}};
-    namespace jsonApi = winrt::Windows::Data::Json;
-    const auto vector = [](const jsonApi::JsonArray& values, float low, float high) {
-        if (values.Size() != 3) throw winrt::hresult_invalid_argument();
-        const auto channel = [&](unsigned index) {
-            const double value = values.GetNumberAt(index);
-            if (!(value >= low && value <= high)) throw winrt::hresult_invalid_argument();
-            return static_cast<float>(value);
-        };
-        return waltzkin::Vec3{channel(0), channel(1), channel(2)};
-    };
+    if (!file) throw winrt::hresult_invalid_argument();
+    std::string text{std::istreambuf_iterator<char>(file), {}};
+    if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
+    return jsonApi::JsonObject::Parse(winrt::to_hstring(text));
+}
+
+bool loadMaterials(const std::filesystem::path& path)
+{
+    const auto before = materialLibrary.size();
     try {
-        const auto object = jsonApi::JsonObject::Parse(winrt::to_hstring(json));
-        AssetSet set{winrt::to_string(path.stem().wstring()), winrt::to_string(object.GetNamedString(L"name"))};
-        const auto entries = object.GetNamedArray(L"spheres");
+        const auto root = readJson(path);
+        const auto category = path.stem().u8string();
+        const auto validPart = [](const std::string& text) {
+            return !text.empty() && text.find_first_of("., \t\r\n") == std::string::npos;
+        };
+        if (!validPart(category) || std::any_of(materialCategories.begin(), materialCategories.end(),
+            [&](const auto& group){ return group.id == category; })) return false;
+        const auto add = [&](const std::string& key, const jsonApi::JsonObject& definition, double roughness,
+                             const std::string& name) {
+            if (!validPart(key) || name.empty()) throw winrt::hresult_invalid_argument();
+            const auto id = category + "." + key;
+            const auto material = readMaterial(definition,roughness);
+            std::ostringstream label;
+            label << name << " (Roughness " << material.roughness << ")";
+            materialLibrary.push_back({id,label.str(),material});
+        };
+        if (root.HasKey(L"presets")) return false;
+        if (!root.HasKey(L"materials")) {
+            add("default",root,root.GetNamedNumber(L"roughness"),
+                winrt::to_string(root.GetNamedString(L"name")));
+        } else {
+            const auto definitions = root.GetNamedObject(L"materials");
+            for (const auto& item : definitions) {
+                const auto def = item.Value().GetObject();
+                add(winrt::to_string(item.Key()),def,def.GetNamedNumber(L"roughness"),
+                    winrt::to_string(def.GetNamedString(L"name",item.Key())));
+            }
+        }
+        if (materialLibrary.size() == before) return false;
+        auto label = category;
+        if (label[0] >= 'a' && label[0] <= 'z') label[0] = static_cast<char>(label[0] - 'a' + 'A');
+        materialCategories.push_back({category,label,before,materialLibrary.size()});
+        return true;
+    } catch (const winrt::hresult_error&) {
+        materialLibrary.resize(before);
+        return false;
+    }
+}
+
+bool readMaterialPresets(const jsonApi::JsonObject& model, const MaterialPreset& base, AssetSet& set)
+{
+    const auto initial = winrt::to_string(model.GetNamedString(L"defaultMaterialPreset", L""));
+    if (initial.empty()) {
+        set.presets.push_back(base);
+        set.presets.back().id = "default";
+    }
+    if (model.HasKey(L"materialPresets")) {
+        for (const auto& item : model.GetNamedObject(L"materialPresets")) {
+            auto preset = base;
+            preset.id = winrt::to_string(item.Key());
+            if (preset.id.empty() || preset.id.find_first_of(" \t\r\n") != std::string::npos ||
+                (initial.empty() && preset.id == "default")) return false;
+            const auto definition = item.Value().GetObject();
+            preset.name = winrt::to_string(definition.GetNamedString(L"name"));
+            const auto map = definition.GetNamedObject(L"assignments");
+            if (preset.name.empty() || map.Size() != preset.slots.size()) return false;
+            for (auto& slot : preset.slots) {
+                const auto key = winrt::to_hstring(slot.label);
+                const int index = materialIndex(winrt::to_string(map.GetNamedString(key)));
+                if (index < 0) return false;
+                slot.initial = slot.current = index;
+            }
+            set.presets.push_back(std::move(preset));
+        }
+    }
+    return initial.empty() || selectPreset(set, initial);
+}
+
+std::optional<AssetSet> readAssetSet(const std::filesystem::path& path)
+{
+    try {
+        const auto object = readJson(path);
+        AssetSet set{path.stem().u8string(), winrt::to_string(object.GetNamedString(L"name"))};
+        MaterialPreset base{"", "Default"};
+        base.overrideIndex = materialIndex("dielectric.gray-50");
+        if (object.HasKey(L"layout") || object.HasKey(L"materials") || object.HasKey(L"assignments"))
+            return std::nullopt;
+        const bool meshes = object.HasKey(L"meshes");
+        if (meshes && object.HasKey(L"spheres")) return std::nullopt;
+        const auto entries = object.GetNamedArray(meshes ? L"meshes" : L"spheres");
         if (set.name.empty() || set.id.empty() || set.id.find_first_of(" \t\r\n") != std::string::npos ||
             entries.Size() == 0 || entries.Size() > Viewport::maxSpheres) return std::nullopt;
-        const auto definitions = object.GetNamedObject(L"materials");
-        for (const auto& item : definitions) {
-            const auto definition = item.Value().GetObject();
-            if (definition.HasKey(L"n") || definition.HasKey(L"k") ||
-                definition.HasKey(L"specularColor")) return std::nullopt;
-        }
-        for (const auto& entry : entries) {
-            const auto sphere = entry.GetObject();
-            const auto definition = definitions.GetNamedObject(sphere.GetNamedString(L"material"));
-            const auto center = vector(sphere.GetNamedArray(L"center"), -10000, 10000);
-            const double radius = sphere.GetNamedNumber(L"radius");
-            const double roughness = sphere.GetNamedNumber(L"roughness");
-            const double metallic = definition.GetNamedNumber(L"metallic", 0.0);
-            const double ior = definition.GetNamedNumber(L"ior", 1.5);
-            const double transmission = definition.GetNamedNumber(L"transmission", 0.0);
-            if (!(radius >= 0.0001 && radius <= 10000 && roughness >= 0 && roughness <= 1 &&
-                  metallic >= 0 && metallic <= 1 && ior >= 1 && ior <= 3 &&
-                  transmission >= 0 && transmission <= 1 && (transmission == 0 || metallic == 0)))
-                return std::nullopt;
-            waltzkin::Material material;
-            material.metallic = static_cast<float>(metallic);
-            material.roughness = static_cast<float>(roughness);
-            material.ior = static_cast<float>(ior);
-            material.transmission = static_cast<float>(transmission);
-            if (definition.HasKey(L"transmissionColor") || definition.HasKey(L"transmissionDepth")) {
-                const auto color = vector(definition.GetNamedArray(L"transmissionColor"), 0, 1);
-                const double depth = definition.GetNamedNumber(L"transmissionDepth");
-                if (transmission == 0 || !(depth >= 0.0001 && depth <= 10000)) return std::nullopt;
-                const auto absorption = [depth](float channel) {
-                    return channel == 0 ? std::numeric_limits<float>::infinity()
-                                        : static_cast<float>(-std::log(channel) / depth);
-                };
-                material.absorption = {absorption(color.x), absorption(color.y), absorption(color.z)};
+        std::vector<std::string> meshIds;
+        for (unsigned i = 0; i < entries.Size(); ++i) {
+            const auto entry = entries.GetObjectAt(i);
+            const auto center = readVector(entry.GetNamedArray(L"center"), -10000, 10000);
+            const double radius = entry.GetNamedNumber(L"radius");
+            if (!(radius >= 0.0001 && radius <= 10000)) return std::nullopt;
+            Sphere shape{center,static_cast<float>(radius),{}};
+            if (meshes) {
+                const auto id = winrt::to_string(entry.GetNamedString(L"id", L""));
+                if ((entries.Size() > 1 && id.empty()) || id.find('/') != std::string::npos ||
+                    std::find(meshIds.begin(),meshIds.end(),id) != meshIds.end()) return std::nullopt;
+                meshIds.push_back(id);
+                const auto file = path.parent_path() / std::filesystem::path(std::wstring_view(entry.GetNamedString(L"file")));
+                shape.mesh = waltzkin::Mesh::load(file,center,shape.radius);
+                if (!shape.mesh) return std::nullopt;
             }
-            material.baseColor = vector(definition.GetNamedArray(L"baseColor"), 0, 1);
-            if (metallic > 0) {
-                const auto edgeTint = definition.HasKey(L"edgeTint")
-                    ? vector(definition.GetNamedArray(L"edgeTint"), 0, 1)
-                    : waltzkin::Vec3{1, 1, 1};
-                material.conductor = waltzkin::conductorIorFromColors(material.baseColor, edgeTint);
+            const auto fallback = entry.GetNamedString(L"material", L"dielectric.gray-50");
+            const auto mapping = entry.HasKey(L"materials") ? entry.GetNamedObject(L"materials") : jsonApi::JsonObject{};
+            const auto count = meshes ? shape.mesh->slots().size() : 1;
+            for (const auto& item : mapping)
+                if (!meshes || std::find(shape.mesh->slots().begin(),shape.mesh->slots().end(),
+                    winrt::to_string(item.Key())) == shape.mesh->slots().end()) return std::nullopt;
+            for (unsigned j = 0; j < count; ++j) {
+                shape.meshSlot = j;
+                std::string label = meshes ? shape.mesh->slots()[j] : "Sphere " + std::to_string(i+1);
+                const auto id = mapping.GetNamedString(winrt::to_hstring(label),fallback);
+                const int index = materialIndex(winrt::to_string(id));
+                if (index < 0) return std::nullopt;
+                shape.material = materialLibrary[index].value;
+                if (meshes && !meshIds[i].empty()) label = meshIds[i] + " / " + label;
+                if (!meshes && entry.HasKey(L"materialSlot"))
+                    label = winrt::to_string(entry.GetNamedString(L"materialSlot"));
+                if (label.empty() || std::any_of(base.slots.begin(),base.slots.end(),
+                    [&](const Assignment& a){ return a.label == label; })) return std::nullopt;
+                base.slots.push_back({label,index,index});
+                set.spheres->push_back(shape);
             }
-            set.spheres->push_back({center, static_cast<float>(radius), material});
         }
+        if (!readMaterialPresets(object,base,set)) return std::nullopt;
         return set;
     } catch (const winrt::hresult_error&) {
         return std::nullopt;
@@ -943,7 +1239,8 @@ bool loadAssetSets()
 {
     std::vector<AssetSet> loaded;
     std::vector<std::filesystem::path> invalid;
-    const auto scan = [&](const std::filesystem::path& directory) {
+    enum class Kind { models, materials };
+    const auto scan = [&](const std::filesystem::path& directory, Kind kind) {
         std::error_code error;
         std::vector<std::filesystem::path> files;
         for (std::filesystem::directory_iterator entry(directory, error), end;
@@ -952,14 +1249,12 @@ bool loadAssetSets()
             if (entry->path().extension() == L".json" && entry->is_regular_file(fileError))
                 files.push_back(entry->path());
         }
-        std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
-            const auto rank = [](const auto& path) {
-                const auto id = path.stem();
-                return id == "standard" ? 0 : id == "metal" ? 1 : id == "transmission" ? 2 : 3;
-            };
-            return rank(a) == rank(b) ? a < b : rank(a) < rank(b);
-        });
+        std::sort(files.begin(), files.end());
         for (const auto& path : files) {
+            if (kind == Kind::materials) {
+                if (!loadMaterials(path)) invalid.push_back(path.filename());
+                continue;
+            }
             auto set = readAssetSet(path);
             const auto matching = [&](const AssetSet& existing) { return set->id == existing.id; };
             if (!set || std::any_of(loaded.begin(), loaded.end(), matching)) {
@@ -969,17 +1264,16 @@ bool loadAssetSets()
             }
         }
     };
-    scan(assetsDirectory / L"builtin" / L"models");
+    scan(assetsDirectory / L"builtin" / L"materials", Kind::materials);
+    const auto userMaterials = configuredAssetPath(L"userMaterialsFolder");
+    scan(userMaterials.empty() ? assetsDirectory / L"user" / L"materials" : userMaterials, Kind::materials);
+    scan(assetsDirectory / L"builtin" / L"models", Kind::models);
     const auto standard = std::find_if(loaded.begin(), loaded.end(),
-        [](const AssetSet& set) { return set.id == "standard"; });
+        [](const AssetSet& set) { return set.id == "spheres"; });
     if (standard == loaded.end()) return false;
     std::rotate(loaded.begin(), standard, standard + 1);
-    const auto userModels = configuredAssetPath(L"userAssetsFolder");
-    const auto defaultUserModels = assetsDirectory / L"user" / L"models";
-    std::error_code userModelsError;
-    const auto defaultDirectory = std::filesystem::is_directory(defaultUserModels, userModelsError)
-        ? defaultUserModels : assetsDirectory / L"user-presets";
-    scan(userModels.empty() ? defaultDirectory : userModels);
+    const auto userModels = configuredAssetPath(L"userModelsFolder");
+    scan(userModels.empty() ? assetsDirectory / L"user" / L"models" : userModels, Kind::models);
     assetSets = std::move(loaded);
     invalidAssetFiles.insert(invalidAssetFiles.end(), invalid.begin(), invalid.end());
     return true;
@@ -990,11 +1284,6 @@ bool loadEnvironmentPresets()
     auto path = configuredAssetPath(L"lightingFile");
     if (path.empty()) {
         path = assetsDirectory / L"user" / L"lighting.json";
-        for (const auto* legacy : {L"lighting.json", L"environments.json"}) {
-            std::error_code error;
-            if (std::filesystem::exists(path, error) || error) break;
-            path = assetsDirectory / legacy;
-        }
     }
     std::ifstream file(path, std::ios::binary);
     if (!file) return false;
@@ -1364,12 +1653,29 @@ std::optional<DielectricScatter> sampleDielectricBoundary(waltzkin::Vec3 normal,
     return std::nullopt;
 }
 
+#ifdef WALTZKIN_MESH_FURNACE
+thread_local int meshVisits, meshMiss, meshRoulette;
+float meshBiasScale = 1.f;
+#endif
+#ifdef WALTZKIN_COMPARE_SPHERES
+struct SpherePath {
+    int segments = 0;
+    double length = 0;
+    waltzkin::Vec3 exit{};
+};
+thread_local SpherePath spherePath;
+int comparisonRouletteStart = 8;
+#endif
+
 void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
                                      waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
                                      const Sphere& sphere, int depth, std::uint32_t& rng,
                                      bool allowBounces, bool castShadows, bool smith, unsigned active, Lighting& color)
 {
     constexpr float offset = 0.0001f;
+#ifdef WALTZKIN_MESH_FURNACE
+    ++meshVisits;
+#endif
     const float ior = sphere.material.ior;
     const float roughness = sphere.material.roughness;
     const bool rough = roughness > 0.01f && ior != 1.0f;
@@ -1377,16 +1683,25 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
     const float alpha = rough ? clampedRoughness * clampedRoughness : 0.0f;
     const waltzkin::Vec3 outward{position.x - sphere.center.x, position.y - sphere.center.y,
                                  position.z - sphere.center.z};
-    bool inside = dot(outward, wo) < 0.0f;
+    bool inside = !sphere.mesh && dot(outward, wo) < 0.0f;
     float throughput = 1.0f;
     waltzkin::Vec3 attenuation{1, 1, 1};
     const auto sigma = sphere.material.absorption;
     unsigned term = 3;
+#ifdef WALTZKIN_COMPARE_SPHERES
+    const int rouletteStart = comparisonRouletteStart;
+#else
     constexpr int rouletteStart = 8;
+#endif
     constexpr float survival = 0.9f;
     for (int boundary = 0; ; ++boundary) {
         if (boundary >= rouletteStart) {
-            if (random01(rng) >= survival) return;
+            if (random01(rng) >= survival) {
+#ifdef WALTZKIN_MESH_FURNACE
+                ++meshRoulette;
+#endif
+                return;
+            }
             throughput /= survival;
         }
         const float relativeIor = inside ? 1.0f / ior : ior;
@@ -1429,33 +1744,59 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
         }
         const auto wi = scatter->direction;
         if (inside) {
-            // From the surface the nonzero intersection is a chord. Work in
-            // unit-sphere coordinates so ray bias never changes its length.
-            const float sign = transmit ? -1.f : 1.f;
-            const waltzkin::Vec3 inward{sign*normal.x, sign*normal.y, sign*normal.z};
-            const float chord = 2.f * dot(inward, wi);
-            const float t = sphere.radius * chord;
-            if (t <= 0.0f) return;
+            float t;
+            if (sphere.mesh) {
+                float bias = (transmit ? -1.f : 1.f) * sphere.radius * 1.e-6f;
+#ifdef WALTZKIN_MESH_FURNACE
+                bias *= meshBiasScale;
+#endif
+                const waltzkin::Vec3 start{position.x + bias*normal.x, position.y + bias*normal.y,
+                                           position.z + bias*normal.z};
+                t = std::numeric_limits<float>::infinity();
+                if (!sphere.mesh->intersect(start, wi, t, normal)) {
+#ifdef WALTZKIN_MESH_FURNACE
+                    ++meshMiss;
+#endif
+                    return;
+                }
+                position = {start.x + t*wi.x, start.y + t*wi.y, start.z + t*wi.z};
+            } else {
+                // From the surface the nonzero intersection is a chord. Work in
+                // unit-sphere coordinates so ray bias never changes its length.
+                const float sign = transmit ? -1.f : 1.f;
+                const waltzkin::Vec3 inward{sign*normal.x, sign*normal.y, sign*normal.z};
+                const float chord = 2.f * dot(inward, wi);
+                t = sphere.radius * chord;
+                if (t <= 0.0f) return;
+                normal = unitVector({inward.x - chord*wi.x, inward.y - chord*wi.y, inward.z - chord*wi.z});
+                position = {sphere.center.x - sphere.radius*normal.x,
+                            sphere.center.y - sphere.radius*normal.y,
+                            sphere.center.z - sphere.radius*normal.z};
+            }
+#ifdef WALTZKIN_COMPARE_SPHERES
+            ++spherePath.segments;
+            spherePath.length += t;
+#endif
             // Attenuate each interior segment before sampling light at the next interface.
             if (sigma.x != 0 || sigma.y != 0 || sigma.z != 0) {
                 attenuation.x *= std::exp(-sigma.x * t);
                 attenuation.y *= std::exp(-sigma.y * t);
                 attenuation.z *= std::exp(-sigma.z * t);
             }
-            normal = unitVector({inward.x - chord*wi.x, inward.y - chord*wi.y, inward.z - chord*wi.z});
-            position = {sphere.center.x - sphere.radius*normal.x,
-                        sphere.center.y - sphere.radius*normal.y,
-                        sphere.center.z - sphere.radius*normal.z};
             wo = {-wi.x, -wi.y, -wi.z};
             continue;
         }
 
+#ifdef WALTZKIN_COMPARE_SPHERES
+        spherePath.exit = wi;
+#endif
         const float side = transmit ? -offset : offset;
         const waltzkin::Vec3 origin{position.x + side*normal.x, position.y + side*normal.y,
                                     position.z + side*normal.z};
         waltzkin::Vec3 radiance{};
         waltzkin::Vec3 nextNormal{}, nextPosition{};
-        const auto* hit = allowBounces ? intersectScene(spheres, origin, wi, nextNormal, nextPosition) : nullptr;
+        const auto* hit = allowBounces ? intersectScene(spheres, origin, wi, nextNormal, nextPosition)
+            : sphere.mesh ? intersectScene(spheres, origin, wi, nextNormal, nextPosition, &sphere) : nullptr;
         if (hit) {
             radiance = traceSurface(lighting, spheres, nextPosition, nextNormal, {-wi.x, -wi.y, -wi.z},
                                     *hit, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows, smith).sum(allLightingComponents);
@@ -1608,7 +1949,8 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
 
     waltzkin::Vec3 nextNormal{}, nextPosition{};
     // In comparison mode, sample the environment without tracing object reflections.
-    const Sphere* hit = allowBounces ? intersectScene(spheres, origin, wi, nextNormal, nextPosition) : nullptr;
+    const Sphere* hit = allowBounces ? intersectScene(spheres, origin, wi, nextNormal, nextPosition)
+            : sphere.mesh ? intersectScene(spheres, origin, wi, nextNormal, nextPosition, &sphere) : nullptr;
     if (hit && sampleEnvironment) return color;
     float pdf = (1.0f - environmentProbability) * brdfPdf;
     // Only sky hits can be generated by both techniques. Object paths continue via the BRDF.
@@ -1659,6 +2001,10 @@ Lighting sampleSurface(const EnvironmentLighting& lighting, const std::vector<Sp
 constexpr UINT frameReady = WM_APP + 1;
 constexpr UINT changeEnvironment = WM_APP + 2;
 constexpr UINT changeAssets = WM_APP + 4;
+constexpr UINT changeMaterial = WM_APP + 5;
+constexpr UINT changePreset = WM_APP + 6;
+constexpr UINT chooseMaterial = WM_APP + 7;
+POINT materialMenuAnchor{};
 
 struct RenderJob {
     const EnvironmentLighting* lighting = nullptr;
@@ -1969,6 +2315,31 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         imageDialogOpen = false;
         InvalidateRect(window, nullptr, FALSE);
         return 0;
+    case changePreset:
+        if (lParam == static_cast<LPARAM>(activeAssets) && wParam < assetSets[activeAssets].presets.size())
+            switchPreset(window, assetSets[activeAssets].presets[wParam].id);
+        return 0;
+    case chooseMaterial: {
+        const auto model = activeAssets;
+        const auto preset = assetSets[model].selected;
+        const auto menu = createMaterialMenu(static_cast<int>(wParam));
+        if (!menu) return 0;
+        materialMenuOpen = true;
+        InvalidateRect(window,nullptr,FALSE);
+        const auto choice = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN,
+            materialMenuAnchor.x, materialMenuAnchor.y, controlWindow, nullptr);
+        materialMenuOpen = false;
+        DestroyMenu(menu);
+        if (choice && model == activeAssets && preset == assetSets[model].selected &&
+            editMaterial(assetSets[model],static_cast<int>(lParam),choice-1))
+            redrawView(window);
+        InvalidateRect(window,nullptr,FALSE);
+        return 0;
+    }
+    case changeMaterial:
+        if (editMaterial(assetSets[activeAssets], static_cast<int>(lParam), static_cast<int>(wParam)))
+            redrawView(window);
+        return 0;
     case changeAssets:
         if (wParam < assetSets.size()) switchAssets(window, assetSets[wParam].id);
         return 0;
@@ -2073,6 +2444,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             controlsClient.right > 0 && controlsClient.bottom > 0) {
             ImGui_ImplDX11_NewFrame();
             ImGui_ImplWin32_NewFrame();
+            // The Win32 backend polls the cursor even while TrackPopupMenuEx owns it.
+            if (materialMenuOpen) ImGui::GetIO().AddMousePosEvent(-FLT_MAX,-FLT_MAX);
             ImGui::NewFrame();
             ImGui::SetNextWindowPos(ImVec2(0, 0));
             ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
@@ -2106,8 +2479,6 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     }
                     ImGui::EndCombo();
                 }
-                for (const auto& path : invalidAssetFiles)
-                    ImGui::TextWrapped("Could not read %s", winrt::to_string(path.wstring()).c_str());
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextUnformatted("Lighting");
                 ImGui::SameLine(presetOffset);
@@ -2127,11 +2498,13 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 }
                 ImGui::EndDisabled();
                 if (environmentLoadFailed) ImGui::TextUnformatted("Could not load the selected lighting preset.");
+                ImGui::BeginDisabled(meshActive());
                 bool rasterPreview = raster;
                 if (ImGui::Checkbox("Raster preview", &rasterPreview)) {
                     renderMode = rasterPreview ? RenderMode::Rasterization : RenderMode::PathTracing;
                     InvalidateRect(window, nullptr, FALSE);
                 }
+                ImGui::EndDisabled();
                 bool shadows = shadowsEnabled;
                 if (ImGui::Checkbox("Shadows", &shadows)) setShadows(window, shadows);
                 ImGui::SameLine();
@@ -2144,6 +2517,74 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     imageDialogOpen = PostMessageW(window, chooseImageFile, 0, 0) != FALSE;
                 }
                 ImGui::EndDisabled();
+                ImGui::TreePop();
+            }
+            if (section(Section::materials, "Materials")) {
+                {
+                    ImGui::BeginDisabled(assets.presets.size() <= 1);
+                    const auto& current = assets.preset();
+                    const bool modified = std::any_of(current.slots.begin(), current.slots.end(),
+                        [](const Assignment& slot){ return slot.initial != slot.current; });
+                    const auto previewName = current.name + (modified ? " *" : "");
+                    const float offset = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x * 0.25f;
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted("Preset");
+                    ImGui::SameLine(offset);
+                    ImGui::SetNextItemWidth(-FLT_MIN);
+                    if (ImGui::BeginCombo("##MaterialPreset", previewName.c_str())) {
+                        for (size_t i = 0; i < assets.presets.size(); ++i) {
+                            const auto& item = assets.presets[i];
+                            ImGui::PushID(item.id.c_str());
+                            if (ImGui::Selectable(item.name.c_str(), i == assets.selected) && i != assets.selected)
+                                PostMessageW(window, changePreset, i, static_cast<LPARAM>(activeAssets));
+                            if (i == assets.selected) ImGui::SetItemDefaultFocus();
+                            ImGui::PopID();
+                        }
+                        ImGui::EndCombo();
+                    }
+                    ImGui::EndDisabled();
+                }
+                const auto postEdit = [&](int slot, int value) {
+                    PostMessageW(window, changeMaterial, static_cast<WPARAM>(value), static_cast<LPARAM>(slot));
+                };
+                const auto combo = [&](int slot, int value) {
+                    ImGui::PushID(slot);
+                    if (materialButton(value)) {
+                        materialMenuAnchor = {static_cast<LONG>(ImGui::GetItemRectMin().x),
+                                              static_cast<LONG>(ImGui::GetItemRectMax().y)};
+                        ClientToScreen(controlWindow,&materialMenuAnchor);
+                        // Enter the native menu loop only after the ImGui frame has finished.
+                        PostMessageW(window,chooseMaterial,static_cast<WPARAM>(value),static_cast<LPARAM>(slot));
+                    }
+                    ImGui::PopID();
+                };
+                bool enabled = assets.preset().overrideAll;
+                if (ImGui::Checkbox("Override All", &enabled))
+                    postEdit(overrideSlot, enabled ? assets.preset().overrideIndex : -1);
+                ImGui::SameLine();
+                ImGui::BeginDisabled(!enabled);
+                combo(overrideSlot,assets.preset().overrideIndex);
+                ImGui::EndDisabled();
+                if (lookdevTreeNode(Section::assignments, "Assignments")) {
+                    ImGui::BeginDisabled(enabled);
+                    if (ImGui::BeginTable("##slots",2,ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_Resizable)) {
+                        ImGui::TableSetupColumn("Slot",ImGuiTableColumnFlags_WidthStretch,0.38f);
+                        ImGui::TableSetupColumn("Material",ImGuiTableColumnFlags_WidthStretch,0.62f);
+                        for (int i = 0; i < static_cast<int>(assets.preset().slots.size()); ++i) {
+                            const auto& a = assets.preset().slots[i];
+                            ImGui::TableNextColumn();
+                            ImGui::AlignTextToFramePadding();
+                            ImGui::TextUnformatted(a.label.c_str());
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s",a.label.c_str());
+                            ImGui::TableNextColumn();
+                            combo(i,a.current);
+                        }
+                        ImGui::EndTable();
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::TreePop();
+                }
+                if (ImGui::Button("Reset##Materials")) postEdit(resetSlots,-1);
                 ImGui::TreePop();
             }
             const float checkboxRowIndent = ImGui::GetTreeNodeToLabelSpacing();
@@ -2574,7 +3015,13 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                       (automationImagePath.empty() || imageSaved) ? "ok" : "error")
                   << " mode=" << (raster ? "raster" : "path")
                   << " environment=" << preset.id
-                  << " assets=" << assets.id << " spheres=" << spheres.size()
+                  << " assets=" << assets.id << " preset=" << assets.preset().id << " materials=" << (assets.preset().overrideAll ? materialLibrary[assets.preset().overrideIndex].id : "off")
+                  << " slots=" << assets.preset().slots.size() << " assignments=";
+            for (size_t i = 0; i < assets.preset().slots.size(); ++i) {
+                const auto index = assets.preset().slots[i].current;
+                reply << (i ? "," : "") << materialLibrary[index].id;
+            }
+            reply << " spheres=" << (meshActive() ? 0 : spheres.size())
                   << " resolution=" << renderSize.width << 'x' << renderSize.height << " fov=" << verticalFov
                   << " camera=" << camera.eye().x << ',' << camera.eye().y << ',' << camera.eye().z
                   << " rotation=" << pitch * (180.0f / pi) << ',' << yaw * (180.0f / pi)
@@ -2684,7 +3131,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     assetsDirectory = buildDirectory.parent_path() / L"assets";
     renderCacheDirectory = buildDirectory / L"render-cache";
     if (!loadAssetSets()) {
-        MessageBoxW(nullptr, L"Could not load assets/builtin/models/standard.json. See README.md.",
+        MessageBoxW(nullptr, L"Could not load the built-in models or materials. See README.md.",
                     L"Waltzkin", MB_OK | MB_ICONERROR);
         return 1;
     }
