@@ -1428,14 +1428,13 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
             inside = !inside;
         }
         const auto wi = scatter->direction;
-        const float side = transmit ? -offset : offset;
-        const waltzkin::Vec3 origin{position.x + side*normal.x, position.y + side*normal.y,
-                                    position.z + side*normal.z};
-
         if (inside) {
-            // The entrance and exit are part of the same sphere even when
-            // inter-object bounces are disabled.
-            const float t = intersectSphere(sphere, origin, wi);
+            // From the surface the nonzero intersection is a chord. Work in
+            // unit-sphere coordinates so ray bias never changes its length.
+            const float sign = transmit ? -1.f : 1.f;
+            const waltzkin::Vec3 inward{sign*normal.x, sign*normal.y, sign*normal.z};
+            const float chord = 2.f * dot(inward, wi);
+            const float t = sphere.radius * chord;
             if (t <= 0.0f) return;
             // Attenuate each interior segment before sampling light at the next interface.
             if (sigma.x != 0 || sigma.y != 0 || sigma.z != 0) {
@@ -1443,15 +1442,17 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
                 attenuation.y *= std::exp(-sigma.y * t);
                 attenuation.z *= std::exp(-sigma.z * t);
             }
-            position = {origin.x + t*wi.x, origin.y + t*wi.y, origin.z + t*wi.z};
-            const waltzkin::Vec3 inward{sphere.center.x - position.x, sphere.center.y - position.y,
-                                        sphere.center.z - position.z};
-            const float inverseRadius = 1.0f / std::sqrt(dot(inward, inward));
-            normal = {inward.x * inverseRadius, inward.y * inverseRadius, inward.z * inverseRadius};
+            normal = unitVector({inward.x - chord*wi.x, inward.y - chord*wi.y, inward.z - chord*wi.z});
+            position = {sphere.center.x - sphere.radius*normal.x,
+                        sphere.center.y - sphere.radius*normal.y,
+                        sphere.center.z - sphere.radius*normal.z};
             wo = {-wi.x, -wi.y, -wi.z};
             continue;
         }
 
+        const float side = transmit ? -offset : offset;
+        const waltzkin::Vec3 origin{position.x + side*normal.x, position.y + side*normal.y,
+                                    position.z + side*normal.z};
         waltzkin::Vec3 radiance{};
         waltzkin::Vec3 nextNormal{}, nextPosition{};
         const auto* hit = allowBounces ? intersectScene(spheres, origin, wi, nextNormal, nextPosition) : nullptr;
