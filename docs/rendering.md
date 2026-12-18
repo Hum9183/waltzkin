@@ -47,7 +47,7 @@ CPU パストレーサーを、ラスタライズの近似精度を測るため�
 
 ## D3D12 の描画と同期
 
-[1080p の比較計測](guide.md#1080p-の比較計測)では [gpu_benchmark.h](../src/gpu_benchmark.h) が同一シーンの2方式を交互に描き、[集計スクリプト](../tests/gpu_benchmark.py)で時間差を求めます。[測定結果](research/ps5-performance.md#d3d12-の1080p計測)には描画面積別の負荷と同一方式でのばらつきを記載しています。
+[1080p の比較計測](guide.md#1080p-の比較計測)では [gpu_benchmark.h](../src/gpu_benchmark.h) が同一シーンの2方式を交互に描き、[集計スクリプト](../tests/gpu_benchmark.py)で時間差を求めます。[描画面積別の負荷](research/ps5-performance.md#d3d12-の1080p計測)に加え、[Depth Only と単色 PS](research/ps5-performance.md#depth-only-と単色ps)でシェーディングを省いたときの時間と VS・PS の実行回数を確認できます。
 
 ビューポートと Settings はそれぞれ2バッファのスワップチェーンを持ち、1本の Direct キューを共有します。各バッファのフェンス完了後にコマンドアロケーターを再利用します。描画用の定数・SRV・パストレ画像の転送領域もフレームごとに分けます。非同期で読み込む環境の転送には独立したコマンドリストとフェンスを使います。
 

@@ -10,7 +10,7 @@ Waltzkin は、CPU パストレーシングを基準に、Direct3D 12 のラス�
 | 金属 | 複素 IOR による導体フレネル（厳密式／簡略式）。多重散乱は Kulla–Conty（既定）／Smith Random Walk／[Arnold 比較用の近似](docs/research/dragon.md#金属補償項の一般化) | [Schlick（既定）／Belcour 4基底の GPU 比較](docs/research/metal-fresnel.md) |
 | ガラス | 粗面屈折、内部反射、全反射、光路長に応じた Beer–Lambert 吸収 | 透過・屈折は未対応 |
 | 環境光 | HDRI と BRDF の重点サンプリングを組み合わせて積分 | 鏡面反射は Split-Sum、Filtered、Precomputed から選択。[自己反射は CPU 検証段階](docs/research/dragon.md#少数レイでの自己反射)（[GPU 負荷の評価基準](docs/research/ps5-performance.md)） |
-| 表示 | 逐次集積、任意の OIDN デノイズ | 視点の変更に合わせて再描画、[GPU Profiler](docs/guide.md#gpu-profiler)・[1080p 計測](docs/research/ps5-performance.md#d3d12-の1080p計測) |
+| 表示 | 逐次集積、任意の OIDN デノイズ | 視点の変更に合わせて再描画、[GPU Profiler](docs/guide.md#gpu-profiler)・[1080p の負荷分析](docs/research/ps5-performance.md#depth-only-と単色ps) |
 
 CPU 版では光源の直接サンプリング（NEE）と、HDRI・BRDF の多重重点サンプリング（MIS）を使います。[描画技術と検証](docs/rendering.md)に、GGX VNDF、Sobol 列、ガラスの光路、検証中の手法をまとめています。
 

@@ -101,7 +101,14 @@ Start-Sleep -Seconds 4
 
 ### 1080p の比較計測
 
-不透明モデルで Live を停止し、ラスタの描画設定を選びます。比較対象 A は常に Schlick ＋ Split-Sum、B は現在の設定です。ウィンドウの大きさや 1:1 にかかわらず、各回とも1920×1080全体を描きます。実行中は描画と操作が一時的に止まります。終了時の解像度や描画設定はそのままです。
+不透明モデルで Live を停止し、ラスタの描画設定を選びます。ウィンドウの大きさや 1:1 にかかわらず、各回とも1920×1080全体を描きます。実行中は描画と操作が一時的に止まります。終了時の解像度や描画設定はそのままです。以下の例の `profiler benchmark` を目的に合わせて変更します。
+
+| コマンド | A | B |
+|---|---|---|
+| `profiler benchmark` | Schlick ＋ Split-Sum | 現在の設定 |
+| `profiler depth` | Schlick ＋ Split-Sum | Depth Only |
+| `profiler solid` | Schlick ＋ Split-Sum | 単色 PS |
+| `profiler depth-solid` | Depth Only | 単色 PS |
 
 ```powershell
 .\control.ps1 profiler off
@@ -117,7 +124,7 @@ $files = foreach ($i in 1..5) {
 python tests/gpu_benchmark.py $files.FullName
 ```
 
-1回ごとに `build/gpu-benchmark.csv` を上書きします。同じシーン・設定のファイルだけをまとめて集計してください。A と B の時間は背景と不透明描画の合計、delta は各組の B − A です。[測定範囲と結果](research/ps5-performance.md#d3d12-の1080p計測)を参照してください。
+1回ごとに `build/gpu-benchmark.csv` を上書きします。同じシーン・設定・コマンドのファイルだけをまとめて集計してください。A と B は背景と不透明描画の合計、delta は各組の B − A です。背景を除いた比較には `A_opaque`、`B_opaque`、`opaque_delta` を使います。`probe_*` 列は計時前に各方式を1回ずつ描画したときの入力頂点数と VS・PS 実行回数です。各行に同じ値を記録するため合算しません。[測定範囲と結果](research/ps5-performance.md#d3d12-の1080p計測)を参照してください。
 
 ## 開発用の操作窓口
 
