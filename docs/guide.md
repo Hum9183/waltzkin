@@ -80,9 +80,28 @@ HDRIの変換結果、ラスタ用の事前積分済み環境光、BRDF LUTは `
 パッケージの `include/` と `bin/` を `build/oidn/` に配置してからビルドしてください。
 OIDN が使えない環境では、集積した画像をそのまま表示します。
 
+## GPU Profiler
+
+Settings の **GPU Profiler → Live** をオンにすると静止時も再描画します。オフにすると計測を停止して結果を保持します。再開時は新しく集計します。**Reset** で履歴を消去できます。Live は起動時オフです。
+
+直近120フレームで各処理を実行した回数 N、中央値 P50、95パーセンタイル P95 を表示します。単位は ms です。未実行の行は -- です。Viewport は各フレームの全区間から求めるため、各行の中央値を足した値とは異なります。寸法は描画時のビューポートで、1:1 でウィンドウからはみ出すと Clipped to に可視範囲も表示します。
+
+描画方式、ビューポート寸法、照明、材質、ラスタの環境反射方式などの変更で計測中の履歴はリセットされます。カメラ移動中は履歴を保持します。比較の際は、設定の変更とウォームアップを済ませてから Reset してください。[各行の範囲と検証結果](research/d3d12.md#gpu-profiler)も参照してください。
+
+```powershell
+.\control.ps1 profiler on
+.\control.ps1 profiler reset
+Start-Sleep -Seconds 4
+.\control.ps1 profiler status
+.\control.ps1 profiler off
+.\control.ps1 profiler csv
+```
+
+停止後の csv は保持中のサンプルを古い順に `build/gpu-profile.csv` へ上書きします。未実行パスは空欄です。120件集まったかは gpuFrames で確認します。
+
 ## 開発用の操作窓口
 
-waltzkinのウィンドウを開いた状態で、リポジトリのルートから `control.ps1` を実行できます。
+Waltzkinのウィンドウを開いた状態で、リポジトリのルートから `control.ps1` を実行できます。
 
 ```powershell
 .\control.ps1 status

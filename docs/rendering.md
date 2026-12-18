@@ -36,6 +36,7 @@ CPU パストレーサーを、ラスタライズの近似精度を測るため�
 - `src/indirect_lighting.h`：ラスタ用の環境光と BRDF の事前積分。
 - `src/environment.cpp`：Radiance HDRの読み込みと環境光の参照。
 - [src/gpu.cpp](../src/gpu.cpp) は D3D12 のデバイス、キュー、コマンドリスト、フェンス、リソース転送を管理します。
+- [src/gpu_profiler.cpp](../src/gpu_profiler.cpp) は Direct キューのタイムスタンプを集計します。[操作方法](guide.md#gpu-profiler)と[計測区間](research/d3d12.md#gpu-profiler)を参照してください。
 - [src/viewport.cpp](../src/viewport.cpp) は描画パイプライン、Shadow Map、CPU 集積画像の合成、Settings と進捗表示、画像保存を担当します。
 - `src/viewport.hlsl`：Skybox、球と静的メッシュのラスタライズ、指向性ライトの Shadow Map、共通のSDR表示変換。
 - `third_party/imgui/`：Dear ImGui v1.92.5のコアとWin32・D3D12バックエンド。ライセンスは同ディレクトリの `LICENSE.txt` を参照してください。
