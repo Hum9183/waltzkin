@@ -32,13 +32,25 @@ CPU パストレーサーを、ラスタライズの近似精度を測るため�
 - `src/main.cpp`：シーン、CPU側の光輸送、集積、カメラ操作。
 - `src/brdf.hlsli`：共通BRDFの式。CPU側は `src/brdf.cpp` から読み込みます。
 - `src/mesh.cpp`：静的メッシュの読み込み、BVH の構築、レイとの交差判定。
+- [src/belcour.h](../src/belcour.h) はラスタ用金属フレネルの基底生成と係数計算を担当します。
 - `src/indirect_lighting.h`：ラスタ用の環境光と BRDF の事前積分。
 - `src/environment.cpp`：Radiance HDRの読み込みと環境光の参照。
-- `src/viewport.cpp`：D3D11のSkybox、球との合成、SDRの表示変換。
-- `src/viewport.hlsl`：Skybox、球のラスタライズ用シェーダー、共通のSDR表示変換。
-- `third_party/imgui/`：Dear ImGui v1.92.5のコアとWin32・D3D11バックエンド。ライセンスは同ディレクトリの `LICENSE.txt` を参照してください。
+- [src/gpu.cpp](../src/gpu.cpp) は D3D12 のデバイス、キュー、コマンドリスト、フェンス、リソース転送を管理します。
+- [src/viewport.cpp](../src/viewport.cpp) は描画パイプライン、Shadow Map、CPU 集積画像の合成、Settings と進捗表示、画像保存を担当します。
+- `src/viewport.hlsl`：Skybox、球と静的メッシュのラスタライズ、指向性ライトの Shadow Map、共通のSDR表示変換。
+- `third_party/imgui/`：Dear ImGui v1.92.5のコアとWin32・D3D12バックエンド。ライセンスは同ディレクトリの `LICENSE.txt` を参照してください。
 
-パストレでは金属の正面反射率とエッジの色から [Gulbrandsen の式](https://jcgt.org/published/0003/04/03/) で複素 IOR を導出し、導体のフレネル式で反射率を評価します。ラスタでは `edgeTint` を使わず、正面反射率を使って Schlick 近似を行います。
+パストレでは金属の正面反射率とエッジの色から [Gulbrandsen の式](https://jcgt.org/published/0003/04/03/) で複素 IOR を導出し、導体のフレネル式で反射率を評価します。既定は Exact です。[比較用の簡略式](research/dragon.md#導体フレネルの切り分け)を選ぶと、直接・間接反射、Debug の F0 / F90 分解、Kulla–Conty の平均反射率、Smith の各反射に同じ式を使います。[Arnold の粗い金属の追試](research/dragon.md#arnold-の金属反射の推定)では、ライト方向にほぼ依存しない補償項を測定しました。Multiple scattering の既定は Kulla–Conty です。比較用の Approximate は実測表を使わず、正面反射率と視線方向の GGX エネルギーから[5係数の近似](research/dragon.md#金属補償項の一般化)で補償項を求めます。フレネルの設定から独立しており、相反性は満たしません。ラスタの既定は正面反射率だけを使う Schlick です。オプションの [Belcour 4基底](research/metal-fresnel.md#通常版への組み込み) は複素 IOR から係数を求め、直接光、環境光、多重散乱の平均反射率に反映します。
+
+[Smith の角度検証](research/dragon.md#smith-の角度分布と相反性)は、リポジトリ直下で `./tests/smith_angles.cmd` を実行します。外部アセットは不要です。[テスト](../tests/smith_angles.cpp)は本体の BRDF を方向別に積分し、別実装で追跡した微小面からの脱出方向と比較します。光源と視線を交換したときの相反性も確認します。
+
+## D3D12 の描画と同期
+
+ビューポートと Settings はそれぞれ2バッファのスワップチェーンを持ち、1本の Direct キューを共有します。各バッファのフェンス完了後にコマンドアロケーターを再利用します。描画用の定数・SRV・パストレ画像の転送領域もフレームごとに分けます。非同期で読み込む環境の転送には独立したコマンドリストとフェンスを使います。
+
+CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています。Save Image は指定解像度のオフスクリーン描画を、Capture は進捗表示を重ねる前の表示領域を読み戻します。Windows の Graphics Tools がある環境では、起動前に PowerShell で `$env:WALTZKIN_D3D12_DEBUG = '1'` を設定すると、終了時に `build/d3d12.log` にデバッグレイヤーのメッセージを出力します。通常計測ではこの環境変数を解除します。
+
+[移行前後の画像比較](research/d3d12.md)を参照してください。旧 D3D11 版の GPU 時間は過去の計測として残しています。
 
 ## ガラスの検証
 
@@ -55,7 +67,7 @@ CPU パストレーサーを、ラスタライズの近似精度を測るため�
 
 ## 調査記録
 
-- [Stanford Dragon の透過検証](research/dragon.md) — 形状検査、白色炉、解析球との比較、Cycles・Mitsuba との Glass、Green Glass、Rough Glass の比較。モデルは同梱していません。旧 Arnold 保存画像は[Dragon の向き](research/dragon.md#maya-の形状の向き)が異なるため材質比較から除外しました。[Kick での比較](research/dragon.md#kick-での比較)では現行の向きで Gray と Chromium を測定しました。
+- [Stanford Dragon の検証](research/dragon.md) — 形状検査、白色炉、解析球との比較、Cycles・Mitsuba との Glass、Green Glass、Rough Glass の比較。モデルは同梱していません。旧 Arnold 保存画像は[Dragon の向き](research/dragon.md#maya-の形状の向き)が異なるため材質比較から除外しました。[Kick での比較](research/dragon.md#kick-での比較)では、Chromium の輝度差を光路別に測り、導体フレネル式の影響を調べました。
 
 - [ガラスの反射・透過と Arnold Standard Surface の比較](research/arnold-transmission.md) — 内部反射と Shadow Density、Maya の球間バウンス設定による球内反射の消失、円盤光源と OIDN の検証。解析球で TTT と TRT の球内反射、粗い面の全反射条件、長い光路での微小面衝突回数と入射角別・深度別の寄与、均一白環境での減衰と入口固定時の透過応答、半球平均の測定と Autodesk が公表した相反性の制約、Cycles の GGX 補償との違い、屈折率・粗さ・光路別の深度制限を調べ、Skydome の影を切り分け、実用角の円盤による増分を 12 組の乱数シードで測定。12 球では透過サンプル数と周囲の球が輝点に及ぼす影響を 24 シードで検証。
 
@@ -64,5 +76,11 @@ CPU パストレーサーを、ラスタライズの近似精度を測るため�
 ## TODO
 
 - [ ] Arnold と Waltzkin の背景およびクローム反射の鮮明さの差を切り分ける。BNS Cafe を同じ HDRI・カメラ・900×900 で比較し、Arnold のピクセルフィルター（Gaussian / Box）と HDRI の mip bias を一つずつ変更する。背景とクロームの Indirect Specular を同じ条件で再測定する。予備計測では Arnold の背景の輝度勾配が3領域で14〜25%小さく、単体 Arnold では Box のほうが Gaussian より細部がシャープだった。
-- [ ] 金属のフレネル反射を平面テストで角度ごとに評価し、ラスタの Schlick 近似と比較する。
+- [x] [Stochastic SSR と Hit Lighting](research/dragon.md#stochastic-ssr-と-hit-lighting) の CPU 検証（2026-12-18）。金の Dragon で交点の直接光を再評価して画面色参照と比較した。
+- [x] [少数レイの静止画比較](research/dragon.md#少数レイでの自己反射)（2026-12-18）。2本×8フレーム相当の蓄積と空間フィルターを評価した。
+- [x] [自己反射の GPU 予算と開発機の基準値](research/ps5-performance.md)を設定（2026-12-18）。通常版 PS5、内部1080p・60 fps を想定し、追加時間の P95 を1.00 ms 以内とする設計目標。
+- [ ] 960×540・対象画素あたり1本の自己反射を GPU で検証する。履歴再投影・合成まで含め、対象率25%で RTX 4060 Ti の追加時間が P50 0.50 ms 以下かつ P95 0.75 ms 以下か、接写時の負荷と移動時の残像も確認する。
+- [ ] PS5 実機で他の描画処理と共存させ、上記予算とフレーム全体の安定性を確認する。
+- [x] [静的メッシュのラスタ表示と自己影](research/dragon.md#ラスタの自己影)（2026-12-18）。[不透明面の頂点法線](research/dragon.md#頂点法線)、幾何法線、材質スロットをパストレと共有。ラスタの環境反射には[同一メッシュ内の再反射](research/dragon.md#金の自己反射)が含まれない。
+- [x] [金属フレネルの角度比較とラスタの検証](research/metal-fresnel.md)（2026-12-18）。組み込みの金は約74°で青の反射率に最大0.199の差が残る。[軽量近似の候補](research/metal-fresnel.md#軽量近似の調査)も数値比較済み。[本体シェーダーの GPU 比較](research/metal-fresnel.md#本体シェーダーの計測)では Split-Sum、Precomputed 4、Filtered 16・64 を計測。[Dragon の試験](research/metal-fresnel.md#dragon-の試験)は専用の計測コードを使用。既定は Schlick を維持。
 - [ ] Rough Glass の直接光サンプリングを改善する。Dragon の[固定2分岐の比較](research/dragon.md#固定2分岐の照明と構図による違い)では Eitai の900×900で等時間換算の前景ノイズが約7%減った。ほかの照明で優位を確認できず、初回集積も遅くなるため既定は1本を維持する。[256 spp と OIDN 後の検証](research/dragon.md#固定2分岐の長時間集積とデノイズ)でも、所要時間の中央値が近い条件での表示ノイズ差は約0.5%だった。[EARS](research/dragon.md#最初の内面に限定した-ears)・[適応サンプリング](research/dragon.md#画素単位の適応サンプリング)・[微小面法線の誘導](research/dragon.md#面列を固定した微小面法線の誘導)の検証結果も参照。

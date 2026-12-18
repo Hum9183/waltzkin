@@ -1,22 +1,22 @@
 # Waltzkin
 
-Waltzkin は、CPU パストレーシングを基準に、Direct3D 11 のラスタライズで材質や照明をどこまで再現できるかを調べる Windows 向けレンダラーです。カメラと照明を固定して描画方式を切り替え、拡散反射と鏡面反射を直接光・間接光に分けて比較できます。
+Waltzkin は、CPU パストレーシングを基準に、Direct3D 12 のラスタライズで材質や照明をどこまで再現できるかを調べる Windows 向けレンダラーです。カメラと照明を固定して描画方式を切り替え、拡散反射と鏡面反射を直接光・間接光に分けて比較できます。
 
 ## 描画機能
 
-| 対象 | CPU パストレーシング | D3D11 ラスタライズ |
+| 対象 | CPU パストレーシング | D3D12 ラスタライズ |
 |---|---|---|
-| 形状 | 解析球、BVH で交差判定する静的三角形メッシュ | 解析球 |
-| 金属 | 複素 IOR による導体フレネル。多重散乱は Kulla–Conty または Smith Random Walk | 正面反射率を使う Schlick 近似 |
+| 形状（静的メッシュは両方式で頂点法線に対応） | 解析球、BVH で交差判定する静的三角形メッシュ | 三角形化した球、静的メッシュ（指向性ライトの Shadow Map 対応） |
+| 金属 | 複素 IOR による導体フレネル（厳密式／簡略式）。多重散乱は Kulla–Conty（既定）／Smith Random Walk／[Arnold 比較用の近似](docs/research/dragon.md#金属補償項の一般化) | [Schlick（既定）／Belcour 4基底の GPU 比較（旧 D3D11 版）](docs/research/metal-fresnel.md) |
 | ガラス | 粗面屈折、内部反射、全反射、光路長に応じた Beer–Lambert 吸収 | 透過・屈折は未対応 |
-| 環境光 | HDRI と BRDF の重点サンプリングを組み合わせて積分 | 鏡面反射は Split-Sum、Filtered、Precomputed から選択 |
+| 環境光 | HDRI と BRDF の重点サンプリングを組み合わせて積分 | 鏡面反射は Split-Sum、Filtered、Precomputed から選択。[自己反射は CPU 検証段階](docs/research/dragon.md#少数レイでの自己反射)（[GPU 負荷の評価基準](docs/research/ps5-performance.md)） |
 | 表示 | 逐次集積、任意の OIDN デノイズ | 視点の変更に合わせて再描画 |
 
 CPU 版では光源の直接サンプリング（NEE）と、HDRI・BRDF の多重重点サンプリング（MIS）を使います。[描画技術と検証](docs/rendering.md)に、GGX VNDF、Sobol 列、ガラスの光路、検証中の手法をまとめています。
 
 ## 起動
 
-Visual Studio 2022 Community の C++ デスクトップ開発環境と C++ CMake ツールが必要です。HDRI は同梱していません。
+Direct3D 12 対応 GPU（Feature Level 11_0 以上）、Visual Studio 2022 Community の C++ デスクトップ開発環境と C++ CMake ツールが必要です。HDRI は同梱していません。
 
 1. リポジトリ直下の PowerShell で初回のみ `.\setup-mesh.ps1` を実行し、Assimp をビルドします。
 2. `assets/user/` を作成し、2:1 の緯度経度 HDRI（Radiance RGBE、線形 sRGB）を `studio.hdr` として置きます。
@@ -38,6 +38,6 @@ Visual Studio 2022 Community の C++ デスクトップ開発環境と C++ CMake
 
 - [セットアップと操作](docs/guide.md) · [照明の設定](docs/guide.md#2-照明を用意する) · [開発用コマンド](docs/guide.md#開発用の操作窓口)
 - [モデルと材質](docs/assets.md) · [描画技術と検証](docs/rendering.md) · [TODO](docs/rendering.md#todo)
-- [Arnold との透過比較](docs/research/arnold-transmission.md) · [Dragon でのレンダラー比較](docs/research/dragon.md)
+- [Arnold との透過比較](docs/research/arnold-transmission.md) · [Dragon の材質比較](docs/research/dragon.md#kick-での比較) · [Arnold の金属反射と近似式](docs/research/dragon.md#arnold-の金属反射の推定) · [Smith の角度検証](docs/research/dragon.md#smith-の角度分布と相反性)
 
 [MIT License](LICENSE)

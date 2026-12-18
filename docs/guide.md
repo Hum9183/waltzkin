@@ -14,7 +14,7 @@ Visual Studio 2022 Community の「C++ によるデスクトップ開発」と C
 .\setup-mesh.ps1
 ```
 
-[Assimp 6.0.4](https://github.com/assimp/assimp/tree/v6.0.4) を取得し、SHA-256 を照合して build 内に静的ライブラリを作成します。バイナリ配布時は [Assimp のライセンス](https://github.com/assimp/assimp/blob/v6.0.4/LICENSE) と同梱依存物の条件を確認してください。通常ビルド後、`.\tests\mesh.cmd` で5形式の読み込みと交差判定を検証できます。
+[Assimp 6.0.4](https://github.com/assimp/assimp/tree/v6.0.4) を取得し、SHA-256 を照合して build 内に静的ライブラリを作成します。バイナリ配布時は [Assimp のライセンス](https://github.com/assimp/assimp/blob/v6.0.4/LICENSE) と同梱依存物の条件を確認してください。通常ビルド後、`.\tests\mesh.cmd` で5形式の読み込み、交差判定、ラスタ用の頂点と材質スロット、頂点法線の生成と補間を検証できます。
 
 ### 2. 照明を用意する
 
@@ -54,11 +54,12 @@ HDRIの変換結果、ラスタ用の事前積分済み環境光、BRDF LUTは `
 
 **Renderer → Models** で Spheres またはユーザーモデルを選ぶと初期材質が自動適用されます。Spheres は **Materials → Preset** で Standard、Metal、Glass、Colored Glass を切り替えられます。候補が1つのモデルでも Preset 欄は残り、選択中の名前をグレーアウトして表示します。照明は **Lighting** で選びます。起動中はモデルごとに選択中のプリセットを記憶します。材質変更で集積をリセットし、メッシュと BVH は再利用します。12球の既定の **Standard** は白・灰・黒・クローム、**Metal** は金・銀・銅・クロムです。この2種類の粗さは上から 0.1、0.5、0.9 です。Metal の色は実測データから算出しています。
 
-**Renderer** の **Shadows** で、指向性ライトによる球同士の影をラスタとパストレで切り替えます。既定はオンです。
+**Renderer** の **Shadows** で、指向性ライトの影を切り替えます。既定はオンです。ラスタでは球同士の遮蔽を解析的に判定し、静的メッシュでは自己影とメッシュ間の影に Shadow Map を使います。間接光には影響しません。メッシュでも材質の割り当てを維持したまま描画方式を切り替えられます。ラスタでガラスを選ぶと透過を省いた不透明表示になります。
 
 - **Alt＋左ドラッグ**で回転、**Alt＋中ドラッグ**で平行移動、**Alt＋右ドラッグ**でドリー。
 - 起動時はパストレで表示します。**Renderer** の **Raster preview** をオンにするとラスタに切り替わります。視点とパストレの設定が同じなら、切り替えても集積を再利用します。
 - **Renderer → Lighting** で、JSON に登録した照明プリセットを切り替えます。HDRI（背景表示と環境光）、指向性ライト、基準露出が切り替わり、パストレは集積をやり直します。
+- **Rasterization → Metal → Fresnel** は **Schlick**（既定）と **Belcour** を切り替えます。Belcour は金属の `baseColor` と `edgeTint` を使う4基底近似です。パストレの Fresnel 設定とは独立です。
 - ラスタ表示中は **Rasterization** の **Specular IBL** で **Split-Sum**、**Filtered**、**Precomputed** を選べます。既定は **Split-Sum** です。Filtered の **Samples** は4・8・16・32・64から選べ、**Mip Bias** の初期値は −1.0 です。Precomputed の **Lobes** では、起動時に求めた1・2・4・8ローブの近似を切り替えられます。Precomputed 選択時の初期値は4ローブです。
 - **Path Tracing** の **Sample limits** で **Camera AA** を4・16・64本から選べます。既定は4本です。ピクセルを格子状に分け、集積パスごとに各区画内のカメラレイの位置を変えます。総 spp の既定値は Direct Diffuse が16、Direct Specular が32、Indirect Diffuse・Indirect Specular・Transmission が各256です。16〜4096 sppを2倍刻みで選べます。総 spp をカメラレイに分配するため、64本を選ぶと各成分の下限は64 sppになります。**Inter-object bounces** は既定でオフです。
 - パストレ中に視点を動かすと、新しい視点の低解像度プレビューが表示されます。Skybox は操作中も GPU で表示領域の解像度で描画します。操作を止めると、球を外れたカメラレイの方向から Skybox の色を読み、球と同じカメラ AA で集積します。Skybox の表示切り替えには既存の集積を使います。
@@ -66,7 +67,8 @@ HDRIの変換結果、ラスタ用の事前積分済み環境光、BRDF LUTは `
 - **Post Process** の **Exposure** と **Soft Clip** は、見出しのチェックボックスで適用を切り替えます。Soft Clip は既定でオン、Knee は 0.8 です。**Camera EV**、**Stops**、**Multiplier** は同じ露出を連動して編集する欄です。**Reset** で現在の環境の基準露出と Soft Clip の既定値に戻します。
 - **Debug** では Diffuse と Specular の適用をそれぞれ切り替え、展開すると Direct と Indirect を個別に選べます。親をオフにすると子の設定を保持したままグレーアウトします。パストレでは Transmission も個別に表示できます。Direct Specular では D（微小面法線分布）、F（フレネル）、V（可視性）も確認できます。Post Process と Debug の変更では既存の集積を使います。
 
-- **Path Tracing → Metal scattering** は不透明な金属の Direct / Indirect Specular に適用されます。既定は **Kulla-Conty** です。**Smith random walk** は GGX の単一散乱を解析的に評価し、微小面での2回目以降の反射を確率的に積分します。低 spp では輝点が残る場合があります。球同士の反射設定とは独立です。ラスタとガラスの散乱モデルは変わりません。
+- **Path Tracing → Metal → Fresnel** は不透明な金属の角度ごとの反射率を切り替えます。既定の **Exact** は複素屈折角を考慮します。**Approximate (Arnold-like)** は [Kick で測ったクロームの反射率](research/dragon.md#導体フレネルの切り分け)に近い簡略式です。どちらも同じ材質の複素 IOR を使います。標準設定と簡略式を比較するときは次の多重散乱設定を固定してください。
+- **Path Tracing → Metal → Multiple scattering** は不透明な金属の Direct / Indirect Specular に適用されます。既定は **Kulla-Conty** です。**Smith random walk** は GGX の単一散乱を解析的に評価し、微小面での2回目以降の反射を確率的に積分します。低 spp では輝点が残る場合があります。**Approximate (Arnold-like)** は白い edgeTint で測定した[比較用の経験式](research/dragon.md#金属補償項の一般化)です。相反性を満たしません。Fresnel は独立に選べます。検証時の簡略式と補償項を組み合わせるには両方を Approximate にします。球同士の反射設定とは独立です。ラスタとガラスの散乱モデルは変わりません。
 
 ## デノイズ
 
@@ -90,11 +92,16 @@ waltzkinのウィンドウを開いた状態で、リポジトリのルートか
 .\control.ps1 materials dielectric.gray-50
 .\control.ps1 materials off
 .\control.ps1 materials reset
+.\control.ps1 metalfresnel approx
+.\control.ps1 metalfresnel exact
+.\control.ps1 metalms approx
 .\control.ps1 metalms smith
 .\control.ps1 metalms kulla
 .\control.ps1 section rasterization
 .\control.ps1 section 'rasterization closed'
 .\control.ps1 raster
+.\control.ps1 rasterfresnel belcour
+.\control.ps1 rasterfresnel schlick
 .\control.ps1 environment studio
 .\control.ps1 mask 5
 .\control.ps1 exposure -4.5
