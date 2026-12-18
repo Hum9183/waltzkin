@@ -99,6 +99,26 @@ Start-Sleep -Seconds 4
 
 停止後の csv は保持中のサンプルを古い順に `build/gpu-profile.csv` へ上書きします。未実行パスは空欄です。120件集まったかは gpuFrames で確認します。
 
+### 1080p の比較計測
+
+不透明モデルで Live を停止し、ラスタの描画設定を選びます。比較対象 A は常に Schlick ＋ Split-Sum、B は現在の設定です。ウィンドウの大きさや 1:1 にかかわらず、各回とも1920×1080全体を描きます。実行中は描画と操作が一時的に止まります。終了時の解像度や描画設定はそのままです。
+
+```powershell
+.\control.ps1 profiler off
+.\control.ps1 raster
+.\control.ps1 resolution '1920 1080'
+.\control.ps1 rasterfresnel schlick
+.\control.ps1 specularibl multilobe
+.\control.ps1 specularlobes 4
+$files = foreach ($i in 1..5) {
+    .\control.ps1 profiler benchmark | Out-Host
+    Copy-Item build/gpu-benchmark.csv "build/run-$i.csv" -PassThru
+}
+python tests/gpu_benchmark.py $files.FullName
+```
+
+1回ごとに `build/gpu-benchmark.csv` を上書きします。同じシーン・設定のファイルだけをまとめて集計してください。A と B の時間は背景と不透明描画の合計、delta は各組の B − A です。[測定範囲と結果](research/ps5-performance.md#d3d12-の1080p計測)を参照してください。
+
 ## 開発用の操作窓口
 
 Waltzkinのウィンドウを開いた状態で、リポジトリのルートから `control.ps1` を実行できます。
