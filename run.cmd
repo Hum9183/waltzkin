@@ -15,11 +15,11 @@ if not exist "importer\lib\Release\assimp-vc143-mt.lib" (
 )
 set "WALTZKIN_IMGUI=..\third_party\imgui"
 cl /nologo /I"assimp-6.0.4\include" /I"importer\include" /I"%WALTZKIN_IMGUI%" /I"%WALTZKIN_IMGUI%\backends" /I"%WindowsSdkDir%Include\%WindowsSDKVersion%cppwinrt" /I"oidn\include" /std:c++17 /O2 /EHsc /W4 /utf-8 ^
-    ..\src\main.cpp ..\src\mesh.cpp ..\src\brdf.cpp ..\src\environment.cpp ..\src\viewport.cpp ..\src\denoise.cpp ^
+    ..\src\main.cpp ..\src\mesh.cpp ..\src\brdf.cpp ..\src\environment.cpp ..\src\viewport.cpp ..\src\gpu.cpp ..\src\denoise.cpp ^
     "%WALTZKIN_IMGUI%\imgui.cpp" "%WALTZKIN_IMGUI%\imgui_draw.cpp" ^
     "%WALTZKIN_IMGUI%\imgui_tables.cpp" "%WALTZKIN_IMGUI%\imgui_widgets.cpp" ^
-    "%WALTZKIN_IMGUI%\backends\imgui_impl_win32.cpp" "%WALTZKIN_IMGUI%\backends\imgui_impl_dx11.cpp" ^
-    /Fe:waltzkin.exe importer\lib\Release\assimp-vc143-mt.lib importer\contrib\zlib\Release\zlibstatic.lib user32.lib gdi32.lib advapi32.lib d3d11.lib dxgi.lib d3dcompiler.lib windowsapp.lib ole32.lib shell32.lib windowscodecs.lib /link /SUBSYSTEM:WINDOWS
+    "%WALTZKIN_IMGUI%\backends\imgui_impl_win32.cpp" "%WALTZKIN_IMGUI%\backends\imgui_impl_dx12.cpp" ^
+    /Fe:waltzkin.exe importer\lib\Release\assimp-vc143-mt.lib importer\contrib\zlib\Release\zlibstatic.lib user32.lib gdi32.lib advapi32.lib d3d12.lib dxgi.lib d3dcompiler.lib windowsapp.lib ole32.lib shell32.lib windowscodecs.lib /link /SUBSYSTEM:WINDOWS
 if errorlevel 1 exit /b 1
 copy /y "..\src\viewport.hlsl" "viewport.hlsl" >nul
 if errorlevel 1 exit /b 1

@@ -12,7 +12,7 @@
 #include "viewport.h"
 #include "denoise.h"
 #include "imgui.h"
-#include "imgui_impl_dx11.h"
+#include "imgui_impl_dx12.h"
 #include "imgui_impl_win32.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
@@ -54,7 +54,7 @@ struct SettingsSection {
 };
 
 enum class Section { renderer, postProcess, pathTracing, rasterization, debug, camera,
-                     exposure, softClip, sampleLimits, diffuse, specular, directSpecular, fresnel, visibility, materials, assignments };
+                     exposure, softClip, sampleLimits, diffuse, specular, directSpecular, fresnel, visibility, materials, assignments, metal, rasterMetal };
 SettingsSection settingsSections[]{
     {"renderer", L"renderer", true}, {"post-process", L"post-process", true},
     {"path-tracing", L"path-tracing", true}, {"rasterization", L"rasterization", true},
@@ -62,9 +62,11 @@ SettingsSection settingsSections[]{
     {"exposure", L"exposure", false}, {"soft-clip", L"soft-clip", false},
     {"sample-limits", L"sample-limits", false}, {"diffuse", L"diffuse", true},
     {"specular", L"specular", true}, {"direct-specular", L"direct-specular", false},
-    {"materials", L"materials", true}, {"assignments", L"assignments", false},
     {"fresnel", L"fresnel", false}, {"visibility", L"visibility", false},
+    {"materials", L"materials", true}, {"assignments", L"assignments", false},
+    {"metal", L"metal", true}, {"raster-metal", L"raster-metal", true},
 };
+static_assert(std::size(settingsSections) == static_cast<unsigned>(Section::rasterMetal) + 1);
 
 void loadSection(SettingsSection& section, const wchar_t* key)
 {
@@ -231,6 +233,7 @@ enum class SpecularIblMode {
 };
 constexpr SpecularIblMode filteredSpecularModes[]{SpecularIblMode::Filtered4, SpecularIblMode::Filtered8,
     SpecularIblMode::Filtered16, SpecularIblMode::Filtered32, SpecularIblMode::Filtered64};
+bool rasterBelcour = false;
 SpecularIblMode specularIblMode = SpecularIblMode::SplitSum;
 int specularLobeCount = 4;
 float specularMipBias = -1.0f;
@@ -275,7 +278,10 @@ bool directMasking = true;
 bool directVisibilityDenominator = true;
 bool directF0 = true;
 bool directF90 = true;
-bool smithMetals = false;
+using waltzkin::MetalScattering;
+MetalScattering metalScattering = MetalScattering::KullaConty;
+constexpr const char* metalScatteringIds[]{"kulla", "smith", "approx"};
+waltzkin::MetalFresnel metalFresnel = waltzkin::MetalFresnel::Exact;
 bool interObjectBounces = false;
 bool shadowsEnabled = true;
 bool skyboxVisible = true;
@@ -435,9 +441,10 @@ bool setCameraAa(HWND window, int samples)
 void selectSphere(HWND window, int x, int y);
 bool switchEnvironment(HWND window, std::size_t index);
 bool environmentPending();
-bool meshActive();
+bool rasterSupported();
 bool switchAssets(HWND window, const std::string& id);
 bool switchMaterial(HWND window, const std::string& id, int slot = -1);
+void switchMetalFresnel(HWND window, waltzkin::MetalFresnel mode);
 bool switchPreset(HWND window, const std::string& id);
 
 void pollAutomation(HWND window)
@@ -479,7 +486,7 @@ void pollAutomation(HWND window)
         }
         return;
     } else if (action == "raster" || action == "path") {
-        if (action == "raster" && meshActive()) valid = false;
+        if (action == "raster" && !rasterSupported()) valid = false;
         else renderMode = action == "raster" ? RenderMode::Rasterization : RenderMode::PathTracing;
     } else if (action == "environment") {
         std::string id;
@@ -620,12 +627,24 @@ void pollAutomation(HWND window)
         if ((args >> value) && (value == 0 || value == 1)) {
             setShadows(window, value != 0);
         } else valid = false;
+    } else if (action == "rasterfresnel") {
+        std::string mode;
+        if ((args >> mode) && (mode == "schlick" || mode == "belcour")) rasterBelcour = mode == "belcour";
+        else valid = false;
+    } else if (action == "metalfresnel") {
+        std::string mode;
+        if ((args >> mode) && (mode == "exact" || mode == "approx")) {
+            switchMetalFresnel(window, mode == "exact" ? waltzkin::MetalFresnel::Exact
+                                                       : waltzkin::MetalFresnel::Approximate);
+        } else valid = false;
     } else if (action == "metalms") {
         std::string mode;
-        if ((args >> mode) && (mode == "smith" || mode == "kulla")) {
-            const bool enabled = mode == "smith";
-            if (smithMetals != enabled) redrawView(window);
-            smithMetals = enabled;
+        args >> mode;
+        const auto found = std::find(std::begin(metalScatteringIds), std::end(metalScatteringIds), mode);
+        if (found != std::end(metalScatteringIds)) {
+            const auto next = static_cast<MetalScattering>(found - metalScatteringIds);
+            if (metalScattering != next) redrawView(window);
+            metalScattering = next;
         } else valid = false;
     } else if (action == "bounces") {
         int value;
@@ -677,6 +696,39 @@ struct Sphere {
     std::shared_ptr<const waltzkin::Mesh> mesh{};
     unsigned meshSlot = 0;
 };
+
+// Material edits publish a new snapshot. The raster fit never reads the
+// path tracer's choice of Fresnel equation or its cached mean.
+const Viewport::MetalFit* rasterMetalFits(const std::shared_ptr<const std::vector<Sphere>>& scene)
+{
+    static std::weak_ptr<const std::vector<Sphere>> previous;
+    static std::array<Viewport::MetalFit, Viewport::maxSpheres> fits{};
+    static bool hasMetal = false;
+    if (previous.lock() != scene) {
+        hasMetal = false;
+        for (size_t i = 0; i < scene->size(); ++i) {
+            const auto& material = (*scene)[i].material;
+            fits[i] = {};
+            if (!material.conductor) continue;
+            hasMetal = true;
+            const auto& ior = *material.conductor;
+            const auto mean = belcour::average();
+            const auto setChannel = [&](int c, float base, float n, float k) {
+                const auto w = belcour::coefficients(base, n, k);
+                auto& row = fits[i].channel[c];
+                row[0] = w.x;
+                row[1] = w.y;
+                row[2] = w.z;
+                row[3] = std::clamp(base + w.x*mean.x + w.y*mean.y + w.z*mean.z, 0.f, 1.f);
+            };
+            setChannel(0, material.baseColor.x, ior.n.x, ior.k.x);
+            setChannel(1, material.baseColor.y, ior.n.y, ior.k.y);
+            setChannel(2, material.baseColor.z, ior.n.z, ior.k.z);
+        }
+        previous = scene;
+    }
+    return hasMetal ? fits.data() : nullptr;
+}
 
 struct MaterialEntry {
     std::string id, name;
@@ -763,6 +815,7 @@ struct MaterialPreset {
 
 struct AssetSet {
     std::string id, name;
+    Viewport::MeshList meshes{};
     std::vector<MaterialPreset> presets{};
     size_t selected = 0;
     const MaterialPreset& preset() const { return presets[selected]; }
@@ -771,8 +824,28 @@ struct AssetSet {
 
 std::vector<AssetSet> assetSets;
 std::size_t activeAssets = 0;
-bool meshActive() { return assetSets[activeAssets].spheres->front().mesh != nullptr; }
+bool rasterSupported() { return assetSets[activeAssets].spheres->size() <= Viewport::maxSpheres; }
 std::vector<std::filesystem::path> invalidAssetFiles;
+
+void switchMetalFresnel(HWND window, waltzkin::MetalFresnel mode)
+{
+    if (metalFresnel == mode) return;
+    metalFresnel = mode;
+    for (auto& entry : materialLibrary) {
+        if (auto& ior = entry.value.conductor) waltzkin::setMetalFresnel(*ior, mode);
+    }
+    // Keep in-flight jobs immutable and preserve all preset and slot bindings.
+    for (auto& model : assetSets) {
+        if (std::none_of(model.spheres->begin(), model.spheres->end(),
+                         [](const Sphere& s) { return s.material.conductor.has_value(); })) continue;
+        auto objects = std::make_shared<std::vector<Sphere>>(*model.spheres);
+        for (auto& object : *objects) {
+            if (auto& ior = object.material.conductor) waltzkin::setMetalFresnel(*ior, mode);
+        }
+        model.spheres = std::move(objects);
+        if (&model == &assetSets[activeAssets]) redrawView(window);
+    }
+}
 
 constexpr int overrideSlot = -1, resetSlots = -2;
 bool editMaterial(AssetSet& model, int slot, int value)
@@ -845,7 +918,7 @@ bool switchAssets(HWND window, const std::string& id)
     panY = dot(eye, camera.rotate(0, 1, 0));
     distanceToSphere = -dot(eye, camera.rotate(0, 0, 1));
     activeAssets = index;
-    if (meshActive()) renderMode = RenderMode::PathTracing;
+    if (!rasterSupported()) renderMode = RenderMode::PathTracing;
     redrawView(window);
     return true;
 }
@@ -863,7 +936,8 @@ float intersectSphere(const Sphere& sphere, waltzkin::Vec3 origin, waltzkin::Vec
 }
 
 const Sphere* intersectScene(const std::vector<Sphere>& spheres, waltzkin::Vec3 origin, waltzkin::Vec3 ray,
-                             waltzkin::Vec3& normal, waltzkin::Vec3& position, const Sphere* only = nullptr)
+                             waltzkin::Vec3& normal, waltzkin::Vec3& position, const Sphere* only = nullptr,
+                             waltzkin::Vec3* shading = nullptr)
 {
     const Sphere* closest = nullptr;
     float closestDistance = std::numeric_limits<float>::infinity();
@@ -873,7 +947,7 @@ const Sphere* intersectScene(const std::vector<Sphere>& spheres, waltzkin::Vec3 
         if (only && only != &sphere && (!sphere.mesh || only->mesh != sphere.mesh)) continue;
         if (sphere.mesh) {
             unsigned slot = 0;
-            if (sphere.mesh->intersect(origin, ray, closestDistance, normal, &slot)) {
+            if (sphere.mesh->intersect(origin, ray, closestDistance, normal, &slot, shading)) {
                 closest = &sphere;
                 if (slot && static_cast<size_t>(spheres.data()+spheres.size()-closest) > slot &&
                     closest[slot].mesh == sphere.mesh) closest += slot;
@@ -892,6 +966,7 @@ const Sphere* intersectScene(const std::vector<Sphere>& spheres, waltzkin::Vec3 
                   (position.z - sphere.center.z) / sphere.radius};
         if (dot(normal, ray) > 0.0f) normal = {-normal.x, -normal.y, -normal.z};
     }
+    if (closest && !closest->mesh && shading) *shading = normal;
     return closest;
 }
 
@@ -905,13 +980,14 @@ waltzkin::Vec3 primaryRay(int x, int y, ImageSize imageSize, const Camera& camer
 }
 
 const Sphere* primaryHit(const std::vector<Sphere>& spheres, int x, int y, ImageSize imageSize,
-                         const Camera& camera, waltzkin::Vec3& normal, waltzkin::Vec3& wo, waltzkin::Vec3& position)
+                         const Camera& camera, waltzkin::Vec3& normal, waltzkin::Vec3& wo, waltzkin::Vec3& position,
+                         waltzkin::Vec3* shading = nullptr)
 {
     const auto ray = primaryRay(x, y, imageSize, camera, 0.5f, 0.5f);
     wo = {-ray.x, -ray.y, -ray.z};
     const auto origin = camera.eye();
 
-    return intersectScene(spheres, origin, ray, normal, position);
+    return intersectScene(spheres, origin, ray, normal, position, nullptr, shading);
 }
 
 void selectSphere(HWND window, int x, int y)
@@ -1185,6 +1261,7 @@ std::optional<AssetSet> readAssetSet(const std::filesystem::path& path)
                 const auto file = path.parent_path() / std::filesystem::path(std::wstring_view(entry.GetNamedString(L"file")));
                 shape.mesh = waltzkin::Mesh::load(file,center,shape.radius);
                 if (!shape.mesh) return std::nullopt;
+                set.meshes.push_back(shape.mesh);
             }
             const auto fallback = entry.GetNamedString(L"material", L"dielectric.gray-50");
             const auto mapping = entry.HasKey(L"materials") ? entry.GetNamedObject(L"materials") : jsonApi::JsonObject{};
@@ -1438,12 +1515,12 @@ void finishEnvironmentSwitch(HWND window)
 
 waltzkin::Vec3 selectBrdf(const waltzkin::Material& material, waltzkin::Vec3 n,
                           waltzkin::Vec3 wi, waltzkin::Vec3 wo, unsigned lobes,
-                          bool smith, std::uint32_t& rng)
+                          MetalScattering scattering, std::uint32_t& rng)
 {
     if (lobes == 1) return waltzkin::evaluateDiffuseBrdf(material, dot(n, wi), dot(n, wo));
-    std::optional<std::uint32_t> seed;
-    if (smith && material.conductor && material.transmission == 0) seed = randomBits(rng);
-    return waltzkin::evaluateSpecularBrdf(material, n, wi, wo, seed);
+    const auto seed = scattering == MetalScattering::Smith && material.conductor && material.transmission == 0
+        ? randomBits(rng) : 0u;
+    return waltzkin::evaluateSpecularBrdf(material, n, wi, wo, scattering, seed);
 }
 
 unsigned directSpecularDebugMask()
@@ -1508,9 +1585,9 @@ struct Lighting {
 };
 
 Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
-                      waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
+                      waltzkin::Vec3 position, waltzkin::Vec3 geometric, waltzkin::Vec3 shading, waltzkin::Vec3 wo,
                       const Sphere& sphere, bool specular, int depth, std::uint32_t& rng,
-                      bool allowBounces, bool castShadows, bool smith, bool cacheDirect = false, unsigned active = allLightingComponents,
+                      bool allowBounces, bool castShadows, MetalScattering scattering, bool cacheDirect = false, unsigned active = allLightingComponents,
                       const IndirectSample* indirectSample = nullptr);
 
 struct DielectricScatter {
@@ -1670,7 +1747,7 @@ int comparisonRouletteStart = 8;
 void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
                                      waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
                                      const Sphere& sphere, int depth, std::uint32_t& rng,
-                                     bool allowBounces, bool castShadows, bool smith, unsigned active, Lighting& color)
+                                     bool allowBounces, bool castShadows, MetalScattering scattering, unsigned active, Lighting& color)
 {
     constexpr float offset = 0.0001f;
 #ifdef WALTZKIN_MESH_FURNACE
@@ -1794,12 +1871,12 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
         const waltzkin::Vec3 origin{position.x + side*normal.x, position.y + side*normal.y,
                                     position.z + side*normal.z};
         waltzkin::Vec3 radiance{};
-        waltzkin::Vec3 nextNormal{}, nextPosition{};
-        const auto* hit = allowBounces ? intersectScene(spheres, origin, wi, nextNormal, nextPosition)
-            : sphere.mesh ? intersectScene(spheres, origin, wi, nextNormal, nextPosition, &sphere) : nullptr;
+        waltzkin::Vec3 nextNormal{}, nextPosition{}, nextShading{};
+        const auto* hit = allowBounces ? intersectScene(spheres, origin, wi, nextNormal, nextPosition, nullptr, &nextShading)
+            : sphere.mesh ? intersectScene(spheres, origin, wi, nextNormal, nextPosition, &sphere, &nextShading) : nullptr;
         if (hit) {
-            radiance = traceSurface(lighting, spheres, nextPosition, nextNormal, {-wi.x, -wi.y, -wi.z},
-                                    *hit, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows, smith).sum(allLightingComponents);
+            radiance = traceSurface(lighting, spheres, nextPosition, nextNormal, nextShading, {-wi.x, -wi.y, -wi.z},
+                                    *hit, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows, scattering).sum(allLightingComponents);
         } else {
             radiance = lighting.sky.sample(lighting.rotation.toEnvironment(wi));
             // The other matching strategies own these disk hits.
@@ -1822,14 +1899,16 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
 }
 
 Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
-                      waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
+                      waltzkin::Vec3 position, waltzkin::Vec3 geometric, waltzkin::Vec3 shading, waltzkin::Vec3 wo,
                       const Sphere& sphere, bool specular, int depth, std::uint32_t& rng,
-                      bool allowBounces, bool castShadows, bool smith, bool cacheDirect, unsigned active,
+                      bool allowBounces, bool castShadows, MetalScattering scattering, bool cacheDirect, unsigned active,
                       const IndirectSample* indirectSample)
 {
     const auto& material = sphere.material;
     const bool dielectricPath = material.transmission > 0.0f &&
         (material.transmission == 1.0f || random01(rng) < material.transmission);
+    // Keep both sides of dielectric boundaries on the actual triangle.
+    const auto normal = dielectricPath ? geometric : shading;
     if (dielectricPath) {
         active &= ~5u;
         if (material.roughness <= 0.01f || material.ior == 1.0f) active &= ~2u;
@@ -1849,12 +1928,12 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
     const auto directDirection = directLight.sample(directU, directV, axialCosine);
     // Offset toward the outgoing hemisphere to avoid hitting the origin surface.
     constexpr float offset = 0.0001f;
-    const waltzkin::Vec3 origin{position.x + offset * normal.x,
-                                position.y + offset * normal.y,
-                                position.z + offset * normal.z};
+    const waltzkin::Vec3 origin{position.x + offset * geometric.x,
+                                position.y + offset * geometric.y,
+                                position.z + offset * geometric.z};
     waltzkin::Vec3 blockerNormal{}, blockerPosition{};
     const float directCosine = dot(normal, directDirection);
-    if ((active & 3u) && directLight.enabled() && directCosine > 0.0f &&
+    if ((active & 3u) && directLight.enabled() && directCosine > 0.0f && dot(geometric, directDirection) > 0 &&
         (!castShadows || !intersectScene(spheres, origin, directDirection, blockerNormal, blockerPosition))) {
 
         // L1000 HDRI stores 1000 cd/m^2 as 1. Apply the same scale to lux.
@@ -1885,7 +1964,7 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
         }
         for (unsigned i = 0; i < 2; ++i) {
             if ((active & (1u << i)) == 0) continue;
-            const auto brdf = selectBrdf(material, normal, directDirection, wo, 1u << i, smith, rng);
+            const auto brdf = selectBrdf(material, normal, directDirection, wo, 1u << i, scattering, rng);
             const auto lux = directLight.illuminanceLux;
             color.terms[i] = {brdf.x * lux.x * weight, brdf.y * lux.y * weight,
                               brdf.z * lux.z * weight};
@@ -1895,7 +1974,7 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
     if (dielectricPath) {
         if (active & (8u | transmissionComponent))
             traceDielectric(lighting, spheres, position, normal, wo, sphere, depth,
-                            rng, allowBounces, castShadows, smith, active, color);
+                            rng, allowBounces, castShadows, scattering, active, color);
         return color;
     }
     if ((active & 12u) == 0) return color;
@@ -1934,7 +2013,7 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
         }
     }
     const float cosine = dot(normal, wi);
-    if (cosine <= 0.0f) return color;
+    if (cosine <= 0.0f || dot(geometric, wi) <= 0) return color;
 
     const waltzkin::Vec3 sum{wi.x+wo.x, wi.y+wo.y, wi.z+wo.z};
     const float length = std::sqrt(dot(sum, sum));
@@ -1947,10 +2026,10 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
     const float brdfPdf = (active & 12u) == 4u ? cosine/pi
                         : (active & 12u) == 8u ? ggxPdf : 0.5f * (cosine/pi + ggxPdf);
 
-    waltzkin::Vec3 nextNormal{}, nextPosition{};
+    waltzkin::Vec3 nextNormal{}, nextPosition{}, nextShading{};
     // In comparison mode, sample the environment without tracing object reflections.
-    const Sphere* hit = allowBounces ? intersectScene(spheres, origin, wi, nextNormal, nextPosition)
-            : sphere.mesh ? intersectScene(spheres, origin, wi, nextNormal, nextPosition, &sphere) : nullptr;
+    const Sphere* hit = allowBounces ? intersectScene(spheres, origin, wi, nextNormal, nextPosition, nullptr, &nextShading)
+            : sphere.mesh ? intersectScene(spheres, origin, wi, nextNormal, nextPosition, &sphere, &nextShading) : nullptr;
     if (hit && sampleEnvironment) return color;
     float pdf = (1.0f - environmentProbability) * brdfPdf;
     // Only sky hits can be generated by both techniques. Object paths continue via the BRDF.
@@ -1960,13 +2039,13 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
     }
     if (pdf <= 0.0f) return color;
     const auto radiance = hit
-        ? traceSurface(lighting, spheres, nextPosition, nextNormal, {-wi.x, -wi.y, -wi.z},
-                       *hit, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows, smith).sum(allLightingComponents)
+        ? traceSurface(lighting, spheres, nextPosition, nextNormal, nextShading, {-wi.x, -wi.y, -wi.z},
+                       *hit, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows, scattering).sum(allLightingComponents)
         : lighting.sky.sample(lighting.rotation.toEnvironment(wi));
     const float weight = cosine / pdf;
     for (unsigned i = 0; i < 2; ++i) {
         if ((active & (4u << i)) == 0) continue;
-        const auto brdf = selectBrdf(material, normal, wi, wo, 1u << i, smith, rng);
+        const auto brdf = selectBrdf(material, normal, wi, wo, 1u << i, scattering, rng);
         color.terms[2+i] = {brdf.x * radiance.x * weight, brdf.y * radiance.y * weight,
                             brdf.z * radiance.z * weight};
     }
@@ -1974,10 +2053,10 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
 }
 
 Lighting sampleSurface(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
-                            waltzkin::Vec3 position, waltzkin::Vec3 normal,
+                            waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 shading,
                             waltzkin::Vec3 wo, const Sphere& sphere,
                             int firstSample, int sampleCount, std::uint32_t pixelSeed, std::uint32_t& rng,
-                            bool allowBounces, bool castShadows, bool smith, unsigned active = allLightingComponents,
+                            bool allowBounces, bool castShadows, MetalScattering scattering, unsigned active = allLightingComponents,
                             unsigned cameraSample = 0, unsigned cameraSampleCount = 1)
 {
     constexpr int maxBounces = 8;
@@ -1990,8 +2069,8 @@ Lighting sampleSurface(const EnvironmentLighting& lighting, const std::vector<Sp
         const bool specular = sampleCount == 1 ? random01(rng) < 0.5f : (brdfIndex & 1u) == 0;
         const auto direction = indirectSobolSample(index, pixelSeed, active, hasEnvironment,
                                                    cameraSample, cameraSampleCount);
-        const auto color = traceSurface(lighting, spheres, position, normal, wo, sphere,
-                                        specular, maxBounces, rng, allowBounces, castShadows, smith, true, active,
+        const auto color = traceSurface(lighting, spheres, position, normal, shading, wo, sphere,
+                                        specular, maxBounces, rng, allowBounces, castShadows, scattering, true, active,
                                         progressiveSobol ? &direction : nullptr);
         sum.add(color);
     }
@@ -2019,7 +2098,7 @@ struct RenderJob {
     unsigned revision = 0;
     unsigned shadowGeneration = 0;
     bool traceSkybox = false;
-    bool smith = false;
+    MetalScattering scattering = MetalScattering::KullaConty;
 
     bool current() const
     {
@@ -2186,8 +2265,8 @@ void renderWorker(HWND window)
                         const float offsetY = cameraSampleCount == 1 ? 0.5f : random01(cameraRng);
                         const auto ray = primaryRay(x, y, job.size, job.camera,
                             (sample % grid + offsetX) / grid, (sample / grid + offsetY) / grid);
-                        waltzkin::Vec3 normal{}, position{};
-                        const auto* sphere = mayHitSphere[index] ? intersectScene(spheres, eye, ray, normal, position) : nullptr;
+                        waltzkin::Vec3 normal{}, position{}, shading{};
+                        const auto* sphere = mayHitSphere[index] ? intersectScene(spheres, eye, ray, normal, position, nullptr, &shading) : nullptr;
                         if (!sphere) {
                             if (job.traceSkybox) {
                                 const auto radiance = job.lighting->sky.sampleSkybox(
@@ -2202,9 +2281,9 @@ void renderWorker(HWND window)
                         const waltzkin::Vec3 wo{-ray.x, -ray.y, -ray.z};
                         pixel.coverage += pathsPerCameraRay;
                         auto rng = seed ^ (0x9e3779b9u * (done + sample + 1u));
-                        pixel.add(sampleSurface(*job.lighting, spheres, position, normal, wo,
+                        pixel.add(sampleSurface(*job.lighting, spheres, position, normal, shading, wo,
                             *sphere, done / cameraSampleCount, pathsPerCameraRay,
-                            seed, rng, job.allowBounces, job.castShadows, job.smith, active, sample, cameraSampleCount));
+                            seed, rng, job.allowBounces, job.castShadows, job.scattering, active, sample, cameraSampleCount));
                     }
                 }
                 return true;
@@ -2373,8 +2452,17 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         const auto& lighting = *environments[activeEnvironment];
         const auto& preset = environmentPresets[activeEnvironment];
         const auto& assets = assetSets[activeAssets];
-        const auto& spheres = *assets.spheres;
+        const auto sceneSnapshot = assets.spheres;
+        const auto& spheres = *sceneSnapshot;
         const Camera camera = currentCamera();
+        const bool imported = !assets.meshes.empty();
+        static const AssetSet* uploadFailure = nullptr;
+        if (uploadFailure != &assets) uploadFailure = nullptr;
+        const bool requestedRaster = renderMode == RenderMode::Rasterization;
+        if (requestedRaster) {
+            uploadFailure = viewport.setMeshes(assets.meshes) ? nullptr : &assets;
+            if (uploadFailure) renderMode = RenderMode::PathTracing;
+        }
         const bool raster = renderMode == RenderMode::Rasterization;
         bool upload = false;
         if (!raster) {
@@ -2395,7 +2483,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (!cached || cached->samples < samples) {
                     nextJob = {&lighting, assets.spheres, preview ? SampleLimits{2,2,2,2,2} : sampleLimits, interObjectBounces,
                                shadowsEnabled, camera, resolution, samples, preview ? 1 : cameraAaSamples,
-                               revision, shadow, !preview, smithMetals};
+                               revision, shadow, !preview, metalScattering};
                     pendingJob = true;
                     renderRequested.notify_one();
                 }
@@ -2424,11 +2512,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 for (int y = 0; y < size.height; ++y) {
                     for (int x = 0; x < size.width; ++x) {
                         auto index = static_cast<std::uint32_t>(y * size.width + x);
-                        waltzkin::Vec3 normal{}, wo{}, position{};
-                        if (const Sphere* sphere = primaryHit(spheres, x, y, size, camera, normal, wo, position)) {
+                        waltzkin::Vec3 normal{}, wo{}, position{}, shading{};
+                        if (const Sphere* sphere = primaryHit(spheres, x, y, size, camera, normal, wo, position, &shading)) {
                             auto rng = index;
-                            auto sum = sampleSurface(lighting, spheres, position, normal, wo, *sphere,
-                                0, samples, index, rng, interObjectBounces, shadowsEnabled, smithMetals);
+                            auto sum = sampleSurface(lighting, spheres, position, normal, shading, wo, *sphere,
+                                0, samples, index, rng, interObjectBounces, shadowsEnabled, metalScattering);
                             sum.coverage = samples;
                             immediate.pixels[index] = sum;
                         }
@@ -2442,7 +2530,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (IsWindowVisible(controlWindow) && !IsIconic(controlWindow) &&
             GetClientRect(controlWindow, &controlsClient) &&
             controlsClient.right > 0 && controlsClient.bottom > 0) {
-            ImGui_ImplDX11_NewFrame();
+            ImGui_ImplDX12_NewFrame();
             ImGui_ImplWin32_NewFrame();
             // The Win32 backend polls the cursor even while TrackPopupMenuEx owns it.
             if (materialMenuOpen) ImGui::GetIO().AddMousePosEvent(-FLT_MAX,-FLT_MAX);
@@ -2498,13 +2586,18 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 }
                 ImGui::EndDisabled();
                 if (environmentLoadFailed) ImGui::TextUnformatted("Could not load the selected lighting preset.");
-                ImGui::BeginDisabled(meshActive());
+                ImGui::BeginDisabled(!rasterSupported());
                 bool rasterPreview = raster;
                 if (ImGui::Checkbox("Raster preview", &rasterPreview)) {
                     renderMode = rasterPreview ? RenderMode::Rasterization : RenderMode::PathTracing;
                     InvalidateRect(window, nullptr, FALSE);
                 }
                 ImGui::EndDisabled();
+                if (!rasterSupported()) ImGui::TextWrapped("Raster preview supports up to 64 material slots.");
+                if (uploadFailure) ImGui::TextWrapped("Mesh upload failed. Using path tracing.");
+                if (raster && std::any_of(spheres.begin(), spheres.end(),
+                        [](const Sphere& s) { return s.material.transmission > 0; }))
+                    ImGui::TextWrapped("Transmission is unavailable in raster preview.");
                 bool shadows = shadowsEnabled;
                 if (ImGui::Checkbox("Shadows", &shadows)) setShadows(window, shadows);
                 ImGui::SameLine();
@@ -2660,10 +2753,19 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (ImGui::Checkbox("Inter-object bounces", &interObjectBounces)) {
                     redrawView(window);
                 }
-                int metalMode = smithMetals ? 1 : 0;
-                if (ImGui::Combo("Metal scattering", &metalMode, "Kulla-Conty\0Smith random walk\0")) {
-                    smithMetals = metalMode == 1;
-                    redrawView(window);
+                if (lookdevTreeNode(Section::metal, "Metal")) {
+                    int fresnel = static_cast<int>(metalFresnel);
+                    if (ImGui::Combo("Fresnel", &fresnel, "Exact\0Approximate (Arnold-like)\0")) {
+                        switchMetalFresnel(window, static_cast<waltzkin::MetalFresnel>(fresnel));
+                    }
+                    int metalMode = static_cast<int>(metalScattering);
+                    if (ImGui::Combo("Multiple scattering", &metalMode, "Kulla-Conty\0Smith random walk\0Approximate (Arnold-like)\0")) {
+                        metalScattering = static_cast<MetalScattering>(metalMode);
+                        redrawView(window);
+                    }
+                    if (metalScattering == MetalScattering::Approximate && ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Comparison only. Non-reciprocal fit for white edge tint.");
+                    ImGui::TreePop();
                 }
                 const int limits[]{16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
                 const char* labels[]{"16","32","64","128","256","512","1024","2048","4096"};
@@ -2723,6 +2825,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             }
             if (section(Section::rasterization, "Rasterization", !raster)) {
                 ImGui::BeginDisabled(!raster);
+                    if (lookdevTreeNode(Section::rasterMetal, "Metal")) {
+                        int fresnel = rasterBelcour ? 1 : 0;
+                        if (ImGui::Combo("Fresnel", &fresnel, "Schlick\0Belcour\0")) rasterBelcour = fresnel == 1;
+                        ImGui::TreePop();
+                    }
                     static SpecularIblMode lastFilteredMode = SpecularIblMode::Filtered16;
                     if (filteredSpecularSampleCount() != 0) lastFilteredMode = specularIblMode;
                     constexpr const char* modes[]{"Split-Sum", "Filtered", "Precomputed"};
@@ -2889,6 +2996,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             rotation.sy, rotation.cy, rotation.sp, rotation.cp, skyboxVisible && !tracedSkybox ? 1.0f : 0.0f,
             camera.scaleX, camera.scaleY};
         float scene[Viewport::sceneConstantCount][4]{};
+        const auto* fits = raster && rasterBelcour ? rasterMetalFits(sceneSnapshot) : nullptr;
         if (raster || selectedSphere >= 0) {
             const auto& directLight = lighting.direct;
             const auto eye = camera.eye();
@@ -2903,8 +3011,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             scene[2][0] = directLight.illuminanceLux.x / static_cast<float>(sceneUnitLuminance);
             scene[2][1] = directLight.illuminanceLux.y / static_cast<float>(sceneUnitLuminance);
             scene[2][2] = directLight.illuminanceLux.z / static_cast<float>(sceneUnitLuminance);
-            const unsigned componentMask = directLight.enabled() ? visibleComponents : visibleComponents & 12u;
-            scene[2][3] = static_cast<float>(componentMask | (shadowsEnabled ? 16u : 0u));
+            const unsigned componentMask = visibleComponents & (directLight.enabled() ? 15u : 12u);
+            const unsigned shadowMode = shadowsEnabled && (componentMask & 3u) ? (imported ? 32u : 16u) : 0u;
+            scene[2][3] = static_cast<float>(componentMask | shadowMode);
             scene[Viewport::sceneConstantCount - 2][0] = static_cast<float>(spheres.size());
             scene[Viewport::sceneConstantCount - 1][0] = static_cast<float>(specularIblMode);
             scene[Viewport::sceneConstantCount - 1][1] = static_cast<float>(filteredSpecularSampleCount());
@@ -3008,10 +3117,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             renderSize, actualSize, raster ? nullptr : image.data(), frame->size, upload,
             accumulatedSamples, accumulating ? targetSamples : 0,
             automationReady && automationCapture ? &capture : nullptr, captured,
-            imagePath.empty() ? nullptr : &imagePath, imageSaved);
+            imagePath.empty() ? nullptr : &imagePath, imageSaved, fits);
         if (automationReady && (automationImagePath.empty() || pendingImagePath.empty())) {
             std::ofstream reply(directory / L"control.reply");
-            reply << (presented && (!automationCapture || captured) &&
+            reply << (presented && !(requestedRaster && uploadFailure) && (!automationCapture || captured) &&
                       (automationImagePath.empty() || imageSaved) ? "ok" : "error")
                   << " mode=" << (raster ? "raster" : "path")
                   << " environment=" << preset.id
@@ -3021,7 +3130,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 const auto index = assets.preset().slots[i].current;
                 reply << (i ? "," : "") << materialLibrary[index].id;
             }
-            reply << " spheres=" << (meshActive() ? 0 : spheres.size())
+            reply << " spheres=" << (imported ? 0 : spheres.size())
                   << " resolution=" << renderSize.width << 'x' << renderSize.height << " fov=" << verticalFov
                   << " camera=" << camera.eye().x << ',' << camera.eye().y << ',' << camera.eye().z
                   << " rotation=" << pitch * (180.0f / pi) << ',' << yaw * (180.0f / pi)
@@ -3029,7 +3138,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                   << " mask=" << std::hex << visibleComponents << std::dec
                   << " exposure=" << exposureEV << " exposureenabled=" << exposureEnabled << " knee=" << knee
                   << " softclip=" << softClip << " selected=" << selectedSphere << " bounces=" << interObjectBounces
-                  << " metalms=" << (smithMetals ? "smith" : "kulla")
+                  << " rasterfresnel=" << (rasterBelcour ? "belcour" : "schlick")
+                  << " metalms=" << metalScatteringIds[static_cast<int>(metalScattering)]
+                  << " metalfresnel=" << (metalFresnel == waltzkin::MetalFresnel::Exact ? "exact" : "approx")
                   << " shadows=" << shadowsEnabled << " skybox=" << skyboxVisible
                   << " actualsize=" << actualSize
                   << " denoise=" << denoiseEnabled << " denoised=" << showDenoised
@@ -3194,7 +3305,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         MessageBoxW(window, L"Could not load any lighting preset. Check lightingFile in assets/settings.json.",
                     L"Waltzkin", MB_OK | MB_ICONERROR);
         DestroyWindow(window);
-        ImGui_ImplDX11_Shutdown();
+        viewport.shutdownUI();
         ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext();
         return 1;
@@ -3220,7 +3331,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     worker.join();
     if (denoiseJob.valid()) denoiseJob.wait();
     if (environmentPending()) pendingEnvironment.wait();
-    ImGui_ImplDX11_Shutdown();
+    viewport.shutdownUI();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
     return status == -1 ? 1 : static_cast<int>(message.wParam);

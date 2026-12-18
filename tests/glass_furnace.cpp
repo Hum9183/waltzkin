@@ -63,7 +63,7 @@ bool checkAbsorption(const EnvironmentLighting& env)
                 Lighting result{};
                 traceDielectric(env, {}, {0,0,sphere.radius}, {0,0,1},
                                 {std::sqrt(1-c*c),0,c}, sphere, 1, state,
-                                false,false,false,allLightingComponents,result);
+                                false,false,waltzkin::MetalScattering::KullaConty,allLightingComponents,result);
                 return result.terms[transmissionTerm];
             };
             const auto white = evaluate(clear);
@@ -201,7 +201,7 @@ int main()
                 const waltzkin::Vec3 view{std::sqrt(1-c*c),0,c};
                 Lighting color{};
                 traceDielectric(env,{}, {0,0,s.radius},{0,0,1},view,s,1,rng,
-                                false,false,false,allLightingComponents,color);
+                                false,false,waltzkin::MetalScattering::KullaConty,allLightingComponents,color);
                 const double energy = color.terms[3].x + color.terms[transmissionTerm].x;
                 sum += energy;
                 energySquares += energy*energy;

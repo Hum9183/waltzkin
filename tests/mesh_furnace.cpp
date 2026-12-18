@@ -45,8 +45,8 @@ int wmain(int argc, wchar_t** argv)
             if (!hit) continue;
             ++m.hits;
             meshVisits=meshMiss=meshRoulette=0;
-            const auto c=traceSurface(env,scene,pos,n,{-ray.x,-ray.y,-ray.z},*hit,true,32,
-                                      seed,false,true,false).sum(allLightingComponents);
+            const auto c=traceSurface(env,scene,pos,n,n,{-ray.x,-ray.y,-ray.z},*hit,true,32,
+                                      seed,false,true,waltzkin::MetalScattering::KullaConty).sum(allLightingComponents);
             if (!std::isfinite(c.x) || c.x<0 || c.x!=c.y || c.x!=c.z) ++m.invalid;
             m.misses+=meshMiss;
             m.roulette+=meshRoulette;

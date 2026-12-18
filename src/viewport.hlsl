@@ -120,6 +120,32 @@ float4 outlinePS(Vertex input) : SV_TARGET {
     return float4(1, 0.55, 0.10, 1);
 }
 
+Texture2D<float> shadowMap : register(t10);
+SamplerComparisonState shadowSampler : register(s3);
+cbuffer Shadow : register(b3) {
+    float4 shadowCenterScale;
+    float4 shadowRight;
+    float4 shadowUp;
+    float4 shadowLight;
+};
+
+float3 lightPosition(float3 world) {
+    float3 p = (world - shadowCenterScale.xyz) * shadowCenterScale.w;
+    return float3(dot(p, shadowRight.xyz), dot(p, shadowUp.xyz), 0.5 - 0.5 * dot(p, shadowLight.xyz));
+}
+
+float4 shadowVS(float3 position : POSITION) : SV_POSITION {
+    return float4(lightPosition(position), 1);
+}
+
+float meshVisibility(float3 world, float3 n, float cosine) {
+    // Cover the bilinear comparison footprint on sloped faces in world units.
+    float slope = sqrt(saturate(1 - cosine * cosine));
+    float3 p = lightPosition(world + n * (1.45 * slope * shadowLight.w));
+    float2 uv = p.xy * float2(0.5, -0.5) + 0.5;
+    return shadowMap.SampleCmpLevelZero(shadowSampler, uv, p.z - 0.03 * shadowLight.w * shadowCenterScale.w);
+}
+
 struct MeshVertex {
     float4 position : SV_POSITION;
     float3 world : TEXCOORD0;
@@ -127,12 +153,14 @@ struct MeshVertex {
     nointerpolation uint id : TEXCOORD2;
     nointerpolation float4 material : TEXCOORD3;
     nointerpolation float2 surface : TEXCOORD4;
+    nointerpolation float3 geometric : TEXCOORD5;
 };
 
-MeshVertex sphereVS(float3 normal : POSITION, uint id : SV_InstanceID) {
+MeshVertex projectVertex(float3 world, float3 normal, uint id) {
     MeshVertex output;
-    output.world = sphereGeometry[id].xyz + sphereGeometry[id].w * normal;
+    output.world = world;
     output.normal = normal;
+    output.geometric = 0;
     output.id = id;
     output.material = sphereMaterial[id];
     output.surface = sphereRoughness[id].xy;
@@ -145,8 +173,44 @@ MeshVertex sphereVS(float3 normal : POSITION, uint id : SV_InstanceID) {
     return output;
 }
 
+MeshVertex sphereVS(float3 normal : POSITION, uint id : SV_InstanceID) {
+    return projectVertex(sphereGeometry[id].xyz + sphereGeometry[id].w * normal, normal, id);
+}
+
+MeshVertex importedVS(float3 position : POSITION, float3 normal : NORMAL, float3 geometric : NORMAL1,
+                      uint slot : BLENDINDICES) {
+    MeshVertex output = projectVertex(position, normal, slot);
+    output.geometric = geometric;
+    return output;
+}
+
+#ifdef BELCOUR
+struct MetalFit { float4 red, green, blue; };
+cbuffer MetalConstants : register(b2) { MetalFit fits[64]; };
+Texture2D metalBasis : register(t8);
+Texture2DArray metalIntegral : register(t9);
+
+float3 weightedBasis(uint id, float3 basis) {
+    return float3(dot(fits[id].red.xyz, basis), dot(fits[id].green.xyz, basis), dot(fits[id].blue.xyz, basis));
+}
+
+float3 metalReflectance(float3 base, float vh, uint id) {
+    float3 basis = metalBasis.SampleLevel(lutSampler, float2((vh*999+0.5)/1000, 0.5), 0).xyz;
+    return saturate(base + weightedBasis(id, basis));
+}
+
+// Replace just the metallic Schlick grazing term. The dielectric part is unchanged.
+float3 integratedCorrection(uint id, float4 material, float3 uvLayer, float2 energy) {
+    float3 basis = metalIntegral.SampleLevel(lutSampler, uvLayer, 0).xyz;
+    float3 baseline = (1-material.rgb)*energy.y;
+    float3 correction = clamp(weightedBasis(id, basis), -material.rgb*(energy.x+energy.y),
+                              (1-material.rgb)*(energy.x+energy.y));
+    return material.w * (correction - baseline);
+}
+#endif
+
 float3 filteredSpecularIBL(float3 n, float3 wo, float nv, float roughness,
-                           float4 material, float ior, uint sampleCount) {
+                           float4 material, float ior, uint id, uint sampleCount) {
     if (nv <= 0.0) return 0.0;
 
     const float clampedRoughness = clamp(roughness, 0.045, 1.0);
@@ -186,11 +250,15 @@ float3 filteredSpecularIBL(float3 n, float3 wo, float nv, float roughness,
         const float3 environmentDirection = toEnvironment(direction);
         const float latitudeScale = max(0.02, sqrt(saturate(1.0 - environmentDirection.y * environmentDirection.y)));
         const float texelAngle = equatorTexelAngle * latitudeScale;
-        // Křivánek and Colbert 2008: use a wider footprint for lower-probability samples.
+        // Kﾅ冓vﾃ｡nek and Colbert 2008: use a wider footprint for lower-probability samples.
         const float lod = max(0.0, 0.5 * log2(4.0 / (sampleCount * pdf * texelAngle)) + rasterSettings.z);
         const float3 light = environmentMips.SampleLevel(environmentMipSampler, skyUV(environmentDirection), lod).rgb;
-        const float3 fresnel = lerp(dielectricFresnel(vh, ior),
-                                   lerp(material.rgb, 1.0, schlickGrazing(vh)), material.w);
+#ifdef BELCOUR
+        const float3 metal = metalReflectance(material.rgb, vh, id);
+#else
+        const float3 metal = lerp(material.rgb, 1.0, schlickGrazing(vh));
+#endif
+        const float3 fresnel = lerp(dielectricFresnel(vh, ior), metal, material.w);
         // The GGX distribution cancels in BRDF * NdotL / PDF.
         const float weight = 2.0 * smithVisibility(nl, nv, alphaSquared) * nl * (nv + smithView);
         radiance += light * fresnel * weight;
@@ -198,10 +266,16 @@ float3 filteredSpecularIBL(float3 n, float3 wo, float nv, float roughness,
     return radiance / sampleCount;
 }
 
-float3 multiscatterTint(float3 base, float averageEnergy) {
+float3 multiscatterTint(float3 base, float averageEnergy, uint id) {
+#ifdef BELCOUR
+    return float3(multiscatterFromAverageFresnel(fits[id].red.w, averageEnergy),
+                  multiscatterFromAverageFresnel(fits[id].green.w, averageEnergy),
+                  multiscatterFromAverageFresnel(fits[id].blue.w, averageEnergy));
+#else
     return float3(multiscatterFresnel(base.r, averageEnergy),
                   multiscatterFresnel(base.g, averageEnergy),
                   multiscatterFresnel(base.b, averageEnergy));
+#endif
 }
 
 float3 sampleSpecularPrefilter(float3 direction, float level) {
@@ -213,7 +287,7 @@ float3 sampleSpecularPrefilter(float3 direction, float level) {
     return lerp(sharp, blurred, frac(level));
 }
 
-float3 multilobeSpecularIBL(float3 n, float3 wo, float nv, float roughness, float3 f0) {
+float3 multilobeSpecularIBL(float3 n, float3 wo, float nv, float roughness, float3 f0, float4 material, uint id) {
     const float3 viewPlane = wo - nv * n;
     const float sinView = length(viewPlane);
     const float3 tangent = sinView > 1e-5 ? viewPlane / sinView
@@ -228,7 +302,11 @@ float3 multilobeSpecularIBL(float3 n, float3 wo, float nv, float roughness, floa
         const float4 lobe = specularLobeLut.SampleLevel(lutSampler, float3(nv, roughness, layer), 0);
         const float2 energy = specularLobeLut.SampleLevel(lutSampler, float3(nv, roughness, layer+1), 0).xy;
         const float3 direction = normalize(lobe.x*tangent + lobe.y*bitangent + lobe.z*n);
-        result += sampleSpecularPrefilter(direction, lobe.w) * (f0*energy.x + energy.y);
+        float3 weight = f0*energy.x + energy.y;
+#ifdef BELCOUR
+        weight += integratedCorrection(id, material, float3(nv, roughness, lobeCount+i), energy);
+#endif
+        result += sampleSpecularPrefilter(direction, lobe.w) * weight;
     }
     return result;
 }
@@ -246,6 +324,12 @@ float2 sampleDielectricAlbedo(float cosine, float roughness, float ior) {
 float4 spherePS(MeshVertex input) : SV_TARGET {
     float3 n = normalize(input.normal);
     float3 wo = normalize(cameraPosition.xyz - input.world);
+    float3 ng = n;
+    if (any(input.geometric != 0)) {
+        float side = dot(input.geometric,wo) < 0 ? -1 : 1;
+        ng = side * input.geometric;
+        n = dot(n,wo) * side > 0 ? side * n : ng;
+    }
     float4 material = input.material;
     float roughness = input.surface.x;
     float ior = input.surface.y;
@@ -255,7 +339,7 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
     float cosine = saturate(dot(n,wi));
     float nv = saturate(dot(n,wo));
     const float2 outgoingAlbedo = material.w < 1.0 ? sampleDielectricAlbedo(nv, roughness, ior) : 0.0;
-    if ((mask & 3u) != 0 && cosine > 0 && nv > 0) {
+    if ((mask & 3u) != 0 && cosine > 0 && nv > 0 && dot(ng,wi) > 0) {
         bool blocked = false;
         [branch] if ((mask & 16u) != 0) {
             [loop] for (uint i = 0; i < (uint)sceneInfo.x; ++i) {
@@ -269,7 +353,12 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
         if (!blocked) {
             float3 h = normalize(wi + wo);
             float vh = saturate(dot(wi, h));
+#ifdef BELCOUR
+            float3 conductor = metalReflectance(material.rgb, vh, input.id);
+            float3 conductorGrazing = (conductor-material.rgb) / max(1-material.rgb, 1e-7);
+#else
             float conductorGrazing = schlickGrazing(vh);
+#endif
             float dielectric = dielectricFresnel(vh, ior);
             float3 brdf = 0;
             if ((mask & 1u) != 0 && material.w < 1.0) {
@@ -300,11 +389,14 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
                 uint fresnelMask = debugMask & 7u;
                 const float dielectricFresnel0 = dielectricF0(ior);
                 const float dielectricWeight = dielectricGrazing(dielectric, dielectricFresnel0);
-                const float grazing = lerp(dielectricWeight, conductorGrazing, material.w);
+                const float3 grazing = lerp(dielectricWeight, conductorGrazing, material.w);
                 const float3 normalFresnel = lerp((1.0 - dielectricWeight) * dielectricFresnel0,
                                                 (1.0 - conductorGrazing) * material.rgb, material.w);
                 float3 f = ((fresnelMask & 1u) != 0 ? normalFresnel : 0)
                          + ((fresnelMask & 2u) != 0 ? grazing : 0);
+#ifdef BELCOUR
+                if ((fresnelMask & 3u) == 3u) f = lerp(dielectric, conductor, material.w);
+#endif
                 if (fresnelMask == 0) f = 1.0;
                 brdf += scale * f;
                 if (debugMask == 7u && material.w > 0.0) {
@@ -313,10 +405,11 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
                     float4 outgoing = brdfLut.SampleLevel(lutSampler, float2(nv, r), 0);
                     float compensation = multiscatterBrdf(saturate(incident.x + incident.y),
                                                            saturate(outgoing.x + outgoing.y), outgoing.w);
-                    brdf += material.w * compensation * multiscatterTint(material.rgb, outgoing.w);
+                    brdf += material.w * compensation * multiscatterTint(material.rgb, outgoing.w, input.id);
                 }
             }
             direct = brdf * directIlluminance.rgb * cosine;
+            [branch] if ((mask & 32u) != 0) direct *= meshVisibility(input.world, ng, saturate(dot(ng,wi)));
         }
     }
     if ((mask & 12u) == 0) return display(direct);
@@ -334,11 +427,14 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
     // its cosine-weighted average when using prefiltered environment lighting.
     if (material.w > 0.0 && 1.0 - lut.w > 0.0001) {
         direct += irradianceOverPi * material.w * (1.0 - saturate(lut.x + lut.y)) *
-                  multiscatterTint(material.rgb, lut.w);
+                  multiscatterTint(material.rgb, lut.w, input.id);
     }
     [branch] if (rasterSettings.y > 0.0) {
-        return display(direct + filteredSpecularIBL(n, wo, nv, roughness, material, ior, (uint)rasterSettings.y));
+        return display(direct + filteredSpecularIBL(n, wo, nv, roughness, material, ior, input.id, (uint)rasterSettings.y));
     }
+#ifdef BELCOUR
+    if (material.w > 0) response += integratedCorrection(input.id, material, float3(nv,roughness,0), lut.xy);
+#endif
     // Frostbite's dominant direction approximation uses GGX alpha.
     const float alpha = roughness * roughness;
     const float smoothness = 1.0 - alpha;
@@ -349,11 +445,11 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
         // the rotationally symmetric prefilter there and for near-mirror materials.
         const float lobeWeight = smoothstep(0.15, 0.45, roughness) * (1.0 - smoothstep(0.75, 0.98, nv));
         [branch] if (lobeWeight >= 1.0) {
-            return display(direct + multilobeSpecularIBL(n, wo, nv, roughness, f0));
+            return display(direct + multilobeSpecularIBL(n, wo, nv, roughness, f0, material, input.id));
         }
         const float3 splitSum = sampleSpecularPrefilter(reflectionDirection, roughness * 8) * response;
         [branch] if (lobeWeight > 0.0) {
-            return display(direct + lerp(splitSum, multilobeSpecularIBL(n, wo, nv, roughness, f0), lobeWeight));
+            return display(direct + lerp(splitSum, multilobeSpecularIBL(n, wo, nv, roughness, f0, material, input.id), lobeWeight));
         }
         return display(direct + splitSum);
     }

@@ -4,193 +4,321 @@
 
 #include <algorithm>
 #include <iterator>
+#include <type_traits>
 #include <cstdint>
 #include <cmath>
 #include <vector>
 #include <fstream>
 #include <cstdio>
 #include <d3dcompiler.h>
+#include <DirectXMath.h>
 #include <wincodec.h>
 #include "imgui.h"
-#include "imgui_impl_dx11.h"
+#include "imgui_impl_dx12.h"
 #include "imgui_impl_win32.h"
 
+using namespace gpu;
+namespace
+{
+constexpr UINT textureCount = 11;
+constexpr UINT outputSlot = 2 * frameCount;
+constexpr UINT imguiStart = frameCount * textureCount;
+constexpr UINT srvCount = imguiStart + 64;
+constexpr UINT alignConstant(UINT n)
+{
+    return (n + 255) & ~255u;
+}
+constexpr UINT sceneOffset = alignConstant(Viewport::viewConstantCount * sizeof(float));
+constexpr UINT metalOffset = sceneOffset + alignConstant(Viewport::sceneConstantCount * 16);
+constexpr UINT shadowOffset = metalOffset + alignConstant(Viewport::maxSpheres * sizeof(Viewport::MetalFit));
+constexpr UINT constantBytes = shadowOffset + 256;
+
+void area(List *list, D3D12_VIEWPORT viewport, ImageSize bounds)
+{
+    const D3D12_RECT rect{0, 0, bounds.width, bounds.height};
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &rect);
+}
+void geometry(List *list, ID3D12Resource *buffer, UINT stride)
+{
+    D3D12_VERTEX_BUFFER_VIEW vb{buffer->GetGPUVirtualAddress(), static_cast<UINT>(buffer->GetDesc().Width), stride};
+    list->IASetVertexBuffers(0, 1, &vb);
+}
+} // namespace
+
+bool Viewport::waitIdle() const
+{
+    for (auto *window : {&display, &settings})
+        for (const auto &f : window->frames)
+            if (!f.commands.wait()) return false;
+    return true;
+}
 Viewport::~Viewport()
 {
-    if (overlayContext) {
-        const auto previous = ImGui::GetCurrentContext();
-        ImGui::SetCurrentContext(overlayContext);
-        ImGui_ImplDX11_Shutdown();
-        ImGui::DestroyContext(overlayContext);
-        ImGui::SetCurrentContext(previous == overlayContext ? nullptr : previous);
+    waitIdle();
+    if (!debugLog.empty()) {
+        Ptr<ID3D12InfoQueue> messages;
+        if (FAILED(gpuDevice.device.As(&messages))) return;
+        std::ofstream log(debugLog);
+        const auto count = messages->GetNumStoredMessages();
+        log << "D3D12 messages: " << count << "\n";
+        for (UINT64 i = 0; i < count; ++i) {
+            SIZE_T size = 0;
+            if (FAILED(messages->GetMessage(i, nullptr, &size))) continue;
+            std::vector<BYTE> storage(size);
+            auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+            if (SUCCEEDED(messages->GetMessage(i, message, &size)))
+                log << message->Severity << " " << message->pDescription << "\n";
+        }
     }
 }
-
-bool Viewport::initialize(HWND window, HWND controls, const std::filesystem::path& shader)
+void Viewport::shutdownUI()
 {
-    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
-                                D3D11_SDK_VERSION, &device, nullptr, &context))) return false;
-    Ptr<IDXGIDevice> dxgi;
-    Ptr<IDXGIAdapter> adapter;
-    Ptr<IDXGIFactory2> factory;
-    if (FAILED(device.As(&dxgi)) || FAILED(dxgi->GetAdapter(&adapter)) ||
-        FAILED(adapter->GetParent(IID_PPV_ARGS(&factory)))) return false;
-    DXGI_SWAP_CHAIN_DESC1 swap{};
-    swap.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    swap.SampleDesc.Count = 1;
-    swap.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    swap.BufferCount = 2;
-    swap.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    if (FAILED(factory->CreateSwapChainForHwnd(device.Get(), window, &swap,
-                                              nullptr, nullptr, &swapchain))) return false;
-    factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
-    if (FAILED(factory->CreateSwapChainForHwnd(device.Get(), controls, &swap,
-                                              nullptr, nullptr, &controlsSwapchain))) return false;
-    factory->MakeWindowAssociation(controls, DXGI_MWA_NO_ALT_ENTER);
+    waitIdle();
+    auto *previous = ImGui::GetCurrentContext();
+    if (overlayContext) {
+        ImGui::SetCurrentContext(overlayContext);
+        ImGui_ImplDX12_Shutdown();
+        ImGui::DestroyContext(overlayContext);
+        overlayContext = nullptr;
+        ImGui::SetCurrentContext(previous);
+    }
+    ImGui_ImplDX12_Shutdown();
+}
+bool Viewport::initRenderer()
+{
+    ImGui_ImplDX12_InitInfo init;
+    init.Device = gpuDevice.device.Get();
+    init.CommandQueue = gpuDevice.queue.Get();
+    init.NumFramesInFlight = frameCount;
+    init.RTVFormat = colorFormat;
+    init.SrvDescriptorHeap = srv.heap.Get();
+    init.UserData = this;
+    init.SrvDescriptorAllocFn = [](ImGui_ImplDX12_InitInfo *info, D3D12_CPU_DESCRIPTOR_HANDLE *cpu,
+                                   D3D12_GPU_DESCRIPTOR_HANDLE *gpuHandle) {
+        auto &self = *static_cast<Viewport *>(info->UserData);
+        IM_ASSERT(!self.freeDescriptors.empty());
+        const auto index = self.freeDescriptors.back();
+        self.freeDescriptors.pop_back();
+        *cpu = self.srv.cpu(index);
+        *gpuHandle = self.srv.gpu(index);
+    };
+    init.SrvDescriptorFreeFn = [](ImGui_ImplDX12_InitInfo *info, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
+                                  D3D12_GPU_DESCRIPTOR_HANDLE) {
+        auto &self = *static_cast<Viewport *>(info->UserData);
+        self.freeDescriptors.push_back(static_cast<UINT>((cpu.ptr - self.srv.cpu(0).ptr) / self.srv.step));
+    };
+    return ImGui_ImplDX12_Init(&init);
+}
 
-    Ptr<ID3DBlob> vs, ps;
-    if (FAILED(D3DCompileFromFile(shader.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-                          "vs", "vs_5_0", 0, 0, &vs, nullptr)) ||
-        FAILED(D3DCompileFromFile(shader.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-                          "ps", "ps_5_0", 0, 0, &ps, nullptr)) ||
-        FAILED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex)) ||
-        FAILED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pixel))) return false;
-    D3D11_BUFFER_DESC buffer{};
-    buffer.ByteWidth = viewConstantCount * sizeof(float);
-    buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    if (FAILED(device->CreateBuffer(&buffer, nullptr, &constants))) return false;
-    buffer.ByteWidth = sceneConstantCount * 16;
-    if (FAILED(device->CreateBuffer(&buffer, nullptr, &sceneConstants))) return false;
-    Ptr<ID3DBlob> meshVS, meshPS;
-    if (FAILED(D3DCompileFromFile(shader.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-                                  "sphereVS", "vs_5_0", 0, 0, &meshVS, nullptr)) ||
-        FAILED(D3DCompileFromFile(shader.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-                                  "spherePS", "ps_5_0", 0, 0, &meshPS, nullptr)) ||
-        FAILED(device->CreateVertexShader(meshVS->GetBufferPointer(), meshVS->GetBufferSize(), nullptr, &meshVertex)) ||
-        FAILED(device->CreatePixelShader(meshPS->GetBufferPointer(), meshPS->GetBufferSize(), nullptr, &meshPixel))) return false;
-    const D3D11_INPUT_ELEMENT_DESC position{"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,
-                                            0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
-    if (FAILED(device->CreateInputLayout(&position, 1, meshVS->GetBufferPointer(),
-                                        meshVS->GetBufferSize(), &meshLayout))) return false;
-    Ptr<ID3DBlob> outline;
-    if (FAILED(D3DCompileFromFile(shader.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-                                  "outlinePS", "ps_5_0", 0, 0, &outline, nullptr)) ||
-        FAILED(device->CreatePixelShader(outline->GetBufferPointer(), outline->GetBufferSize(),
-                                         nullptr, &outlinePixel))) return false;
+bool Viewport::initPipelines(const std::filesystem::path &shader)
+{
+    auto *device = gpuDevice.device.Get();
+    D3D12_STATIC_SAMPLER_DESC samplers[4]{};
+    for (UINT i = 0; i < 4; ++i) {
+        auto &s = samplers[i];
+        s.ShaderRegister = i;
+        s.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        s.Filter = i == 2   ? D3D12_FILTER_MIN_MAG_MIP_LINEAR
+                   : i == 3 ? D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT
+                            : D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+        s.AddressU = i == 0 || i == 2 ? D3D12_TEXTURE_ADDRESS_MODE_WRAP : D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        s.AddressV = s.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        s.MaxAnisotropy = 1;
+        s.ComparisonFunc = i == 3 ? D3D12_COMPARISON_FUNC_LESS_EQUAL : D3D12_COMPARISON_FUNC_NEVER;
+        s.MaxLOD = D3D12_FLOAT32_MAX;
+    }
+    D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, textureCount, 0, 0, 0};
+    D3D12_ROOT_PARAMETER params[5]{};
+    for (UINT i = 0; i < 4; i++) {
+        params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[i].Descriptor.ShaderRegister = i;
+    }
+    params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[4].DescriptorTable = {1, &range};
+    params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC signature{5, params, 4, samplers,
+                                        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+    Ptr<ID3DBlob> blob;
+    if (FAILED(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)) ||
+        FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root))))
+        return false;
+    using Vertex = waltzkin::Mesh::RasterVertex;
+    const D3D12_INPUT_ELEMENT_DESC attributes[]{
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, position)},
+        {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, normal)},
+        {"NORMAL", 1, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, geometric)},
+        {"BLENDINDICES", 0, DXGI_FORMAT_R32_UINT, 0, offsetof(Vertex, slot)}};
+    const D3D_SHADER_MACRO defines[]{{"BELCOUR", "1"}, {nullptr, nullptr}};
+    auto compile = [&](const char *name, const char *target, Ptr<ID3DBlob> &output, bool metal = false) {
+        Ptr<ID3DBlob> errors;
+        HRESULT hr = D3DCompileFromFile(shader.c_str(), metal ? defines : nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                                        name, target, 0, 0, &output, &errors);
+        if (errors) OutputDebugStringA(static_cast<const char *>(errors->GetBufferPointer()));
+        return SUCCEEDED(hr);
+    };
+    Ptr<ID3DBlob> vs, ps, sphereVS, importedVS, lit, metal, shadowVS, outlinePS;
+    if (!compile("vs", "vs_5_0", vs) || !compile("ps", "ps_5_0", ps) || !compile("sphereVS", "vs_5_0", sphereVS) ||
+        !compile("importedVS", "vs_5_0", importedVS) || !compile("spherePS", "ps_5_0", lit) ||
+        !compile("spherePS", "ps_5_0", metal, true) || !compile("shadowVS", "vs_5_0", shadowVS) ||
+        !compile("outlinePS", "ps_5_0", outlinePS))
+        return false;
+    auto make = [&](Pipeline &result, const Ptr<ID3DBlob> &vertex, const Ptr<ID3DBlob> &pixel, UINT inputs) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = root.Get();
+        desc.VS = {vertex->GetBufferPointer(), vertex->GetBufferSize()};
+        if (pixel) {
+            desc.PS = {pixel->GetBufferPointer(), pixel->GetBufferSize()};
+            desc.NumRenderTargets = 1;
+            desc.RTVFormats[0] = colorFormat;
+        }
+        desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        desc.SampleMask = UINT_MAX;
+        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        desc.RasterizerState.DepthClipEnable = TRUE;
+        if (inputs) {
+            desc.InputLayout = {attributes, inputs};
+            desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+            desc.DepthStencilState.DepthEnable = TRUE;
+            desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+            desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        }
+        desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        desc.SampleDesc.Count = 1;
+        return SUCCEEDED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&result)));
+    };
+    return make(background, vs, ps, 0) && make(outline, vs, outlinePS, 0) && make(shadow, shadowVS, {}, 4) &&
+           make(balls[0], sphereVS, lit, 1) && make(balls[1], sphereVS, metal, 1) &&
+           make(models[0], importedVS, lit, 4) && make(models[1], importedVS, metal, 4);
+}
+
+bool Viewport::initialize(HWND window, HWND controls, const std::filesystem::path &shader)
+{
+    if (!gpuDevice.init()) return false;
+    if (GetEnvironmentVariableW(L"WALTZKIN_D3D12_DEBUG", nullptr, 0))
+        debugLog = shader.parent_path() / L"d3d12.log";
+    auto *device = gpuDevice.device.Get();
+    if (!rtv.init(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, outputSlot + 1) ||
+        !dsv.init(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 3) ||
+        !srv.init(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, srvCount) || !initPipelines(shader))
+        return false;
+    for (UINT i = imguiStart; i < srvCount; ++i)
+        freeDescriptors.push_back(i);
+    Ptr<IDXGIFactory4> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+    auto createWindow = [&](Window &target, HWND hwnd, UINT base) {
+        target.base = base;
+        DXGI_SWAP_CHAIN_DESC1 swap{};
+        swap.Format = colorFormat;
+        swap.SampleDesc.Count = 1;
+        swap.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        swap.BufferCount = frameCount;
+        swap.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        Ptr<IDXGISwapChain1> chain;
+        if (FAILED(factory->CreateSwapChainForHwnd(gpuDevice.queue.Get(), hwnd, &swap, nullptr, nullptr, &chain)) ||
+            FAILED(chain.As(&target.chain)))
+            return false;
+        factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+        return true;
+    };
+    if (!createWindow(display, window, 0) || !createWindow(settings, controls, frameCount)) return false;
+    for (auto &frame : display.frames)
+        if (!gpuDevice.buffer(frame.constants, constantBytes, D3D12_HEAP_TYPE_UPLOAD)) return false;
+
     std::vector<waltzkin::Vec3> vertices;
     static constexpr int latitudeSegments = 96, longitudeSegments = 192;
     const auto point = [](int row, int column) {
         constexpr float pi = 3.14159265358979323846f;
         const float theta = pi * row / latitudeSegments;
         const float phi = 2 * pi * column / longitudeSegments;
-        return waltzkin::Vec3{std::sin(theta)*std::cos(phi), std::cos(theta),
-                              std::sin(theta)*std::sin(phi)};
+        return waltzkin::Vec3{std::sin(theta) * std::cos(phi), std::cos(theta), std::sin(theta) * std::sin(phi)};
     };
     for (int row = 0; row < latitudeSegments; ++row) {
         for (int column = 0; column < longitudeSegments; ++column) {
-            const auto a = point(row,column), b = point(row+1,column);
-            const auto c = point(row,column+1), d = point(row+1,column+1);
-            vertices.insert(vertices.end(), {a,b,c,c,b,d});
+            const auto a = point(row, column), b = point(row + 1, column);
+            const auto c = point(row, column + 1), d = point(row + 1, column + 1);
+            vertices.insert(vertices.end(), {a, b, c, c, b, d});
         }
     }
     meshVertexCount = static_cast<UINT>(vertices.size());
-    D3D11_BUFFER_DESC geometry{};
-    geometry.ByteWidth = meshVertexCount * sizeof(waltzkin::Vec3);
-    geometry.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    geometry.Usage = D3D11_USAGE_IMMUTABLE;
-    const D3D11_SUBRESOURCE_DATA verticesData{vertices.data(), 0, 0};
-    if (FAILED(device->CreateBuffer(&geometry, &verticesData, &mesh))) return false;
-    D3D11_RASTERIZER_DESC rasterizer{};
-    rasterizer.FillMode = D3D11_FILL_SOLID;
-    rasterizer.CullMode = D3D11_CULL_NONE;
-    rasterizer.DepthClipEnable = TRUE;
-    if (FAILED(device->CreateRasterizerState(&rasterizer, &meshRasterizer))) return false;
-    D3D11_SAMPLER_DESC sampling{};
-    sampling.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-    sampling.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
-    sampling.AddressV = sampling.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sampling.ComparisonFunc = D3D11_COMPARISON_NEVER;
-    sampling.MaxLOD = D3D11_FLOAT32_MAX;
-    if (FAILED(device->CreateSamplerState(&sampling, &sampler))) return false;
-
-    auto mipSampling = sampling;
-    mipSampling.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    if (FAILED(device->CreateSamplerState(&mipSampling, &environmentMipSampler))) return false;
-
-    const auto makeIndirectTexture = [&](UINT w, UINT h, UINT layers, DXGI_FORMAT format,
-                                    const D3D11_SUBRESOURCE_DATA* data,
-                                    Ptr<ID3D11ShaderResourceView>& view) {
-        D3D11_TEXTURE2D_DESC desc{};
-        desc.MipLevels = desc.SampleDesc.Count = 1;
-        desc.Usage = D3D11_USAGE_IMMUTABLE;
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        desc.Width = w;
-        desc.Height = h;
-        desc.ArraySize = layers;
-        desc.Format = format;
-        Ptr<ID3D11Texture2D> map;
-        return SUCCEEDED(device->CreateTexture2D(&desc, data, &map)) &&
-               SUCCEEDED(device->CreateShaderResourceView(map.Get(), nullptr, &view));
-    };
+    if (!gpuDevice.vertices(mesh, vertices.data(), meshVertexCount * sizeof(waltzkin::Vec3))) return false;
     constexpr auto lobeLayerCount = [] {
         int count = 0;
-        for (int lobes : indirect::specularLobeCounts) count += 2 * lobes;
+        for (int lobes : indirect::specularLobeCounts)
+            count += 2 * lobes;
         return count;
     }();
     constexpr auto lutValues = indirect::lutSize * indirect::lutSize * 4;
     constexpr UINT lutPitch = indirect::lutSize * 4 * sizeof(float);
-    std::array<std::vector<float>, lobeLayerCount + 1> layers;
-    for (auto& layer : layers) layer.resize(lutValues);
+    // Extra array: one Split-Sum integral, then one per fitted lobe.
+    constexpr int metalStart = lobeLayerCount + 1;
+    constexpr int metalLayers = 1 + lobeLayerCount / 2;
+    std::array<std::vector<float>, metalStart + metalLayers> layers;
+    for (auto &layer : layers)
+        layer.resize(lutValues);
     // Bump the cache version when the integration or lobe fitting changes.
-    const auto cache = shader.parent_path() / L"render-cache" / L"brdf-v2.bin";
-    if (!renderCache::read(cache, [&](auto& file) {
-        for (auto& layer : layers) if (!renderCache::readValues(file, layer)) return false;
-        return true;
-    })) {
-        layers.front() = indirect::integrateBrdf();
+    const auto cache = shader.parent_path() / L"render-cache" / L"brdf-v3.bin";
+    if (!renderCache::read(cache, [&](auto &file) {
+            for (auto &layer : layers)
+                if (!renderCache::readValues(file, layer)) return false;
+            return true;
+        })) {
+        layers.front() = indirect::integrateBrdf(&layers[metalStart]);
         auto destination = std::next(layers.begin());
-        const auto append = [&](auto fitted) {
+        const auto append = [&](auto count) {
+            constexpr int lobes = decltype(count)::value;
+            // Array slice zero is Split-Sum. Counts 1, 2, 4, 8 start at their own index.
+            auto fitted = indirect::fitSpecularLobes<lobes>(&layers[metalStart + lobes]);
             destination = std::move(fitted.begin(), fitted.end(), destination);
         };
-        append(indirect::fitSpecularLobes<indirect::specularLobeCounts[0]>());
-        append(indirect::fitSpecularLobes<indirect::specularLobeCounts[1]>());
-        append(indirect::fitSpecularLobes<indirect::specularLobeCounts[2]>());
-        append(indirect::fitSpecularLobes<indirect::specularLobeCounts[3]>());
-        renderCache::write(cache, [&](auto& file) {
-            for (const auto& layer : layers) if (!renderCache::writeValues(file, layer)) return false;
+        append(std::integral_constant<int, indirect::specularLobeCounts[0]>{});
+        append(std::integral_constant<int, indirect::specularLobeCounts[1]>{});
+        append(std::integral_constant<int, indirect::specularLobeCounts[2]>{});
+        append(std::integral_constant<int, indirect::specularLobeCounts[3]>{});
+        renderCache::write(cache, [&](auto &file) {
+            for (const auto &layer : layers)
+                if (!renderCache::writeValues(file, layer)) return false;
             return true;
         });
     }
-    const D3D11_SUBRESOURCE_DATA lutData{layers.front().data(), lutPitch, 0};
+    const Pixels basisData{belcour::table().data(), belcour::resolution * sizeof(waltzkin::Vec3)};
+    std::array<Pixels, metalLayers> integrals{};
+    for (int i = 0; i < metalLayers; ++i)
+        integrals[i] = {layers[metalStart + i].data(), lutPitch};
+    if (!gpuDevice.staticTexture(belcour::resolution, 1, 1, DXGI_FORMAT_R32G32B32_FLOAT, &basisData, metalBasis) ||
+        !gpuDevice.staticTexture(indirect::lutSize, indirect::lutSize, metalLayers, DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                 integrals.data(), metalIntegral))
+        return false;
+    const Pixels lutData{layers.front().data(), lutPitch};
     waltzkin::setGgxEnergyTable(layers.front(), indirect::lutSize);
-    if (!makeIndirectTexture(indirect::lutSize, indirect::lutSize, 1,
-                        DXGI_FORMAT_R32G32B32A32_FLOAT, &lutData, brdfLut)) return false;
+    if (!gpuDevice.staticTexture(indirect::lutSize, indirect::lutSize, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, &lutData,
+                                 brdfLut))
+        return false;
     constexpr int dielectricSliceValues = 2 * indirect::lutSize * indirect::lutSize;
     constexpr UINT dielectricPitch = 2 * indirect::lutSize * sizeof(float);
     constexpr int dielectricSlices = waltzkin::dielectricAlbedoIorCount;
     const auto dielectricCache = cache.parent_path() / L"dielectric-albedo-v1.bin";
     std::vector<float> dielectric(dielectricSliceValues * dielectricSlices);
-    if (!renderCache::read(dielectricCache, [&](auto& file) { return renderCache::readValues(file, dielectric); })) {
+    if (!renderCache::read(dielectricCache, [&](auto &file) { return renderCache::readValues(file, dielectric); })) {
         dielectric = indirect::integrateDielectricAlbedo();
-        renderCache::write(dielectricCache, [&](auto& file) { return renderCache::writeValues(file, dielectric); });
+        renderCache::write(dielectricCache, [&](auto &file) { return renderCache::writeValues(file, dielectric); });
     }
     waltzkin::setDielectricAlbedoTable(dielectric, indirect::lutSize);
-    std::array<D3D11_SUBRESOURCE_DATA, dielectricSlices> dielectricData{};
+    std::array<Pixels, dielectricSlices> dielectricData{};
     for (int slice = 0; slice < dielectricSlices; ++slice) {
-        dielectricData[slice] = {dielectric.data() + slice * dielectricSliceValues, dielectricPitch, 0};
+        dielectricData[slice] = {dielectric.data() + slice * dielectricSliceValues, dielectricPitch};
     }
-    if (!makeIndirectTexture(indirect::lutSize, indirect::lutSize, dielectricSlices,
-                             DXGI_FORMAT_R32G32_FLOAT, dielectricData.data(), dielectricAlbedoLut)) return false;
-    std::array<D3D11_SUBRESOURCE_DATA, lobeLayerCount> lobeData{};
+    if (!gpuDevice.staticTexture(indirect::lutSize, indirect::lutSize, dielectricSlices, DXGI_FORMAT_R32G32_FLOAT,
+                                 dielectricData.data(), dielectricAlbedoLut))
+        return false;
+    std::array<Pixels, lobeLayerCount> lobeData{};
     for (std::size_t i = 0; i < lobeData.size(); ++i) {
-        lobeData[i] = {layers[i + 1].data(), lutPitch, 0};
+        lobeData[i] = {layers[i + 1].data(), lutPitch};
     }
-    if (!makeIndirectTexture(indirect::lutSize, indirect::lutSize, static_cast<UINT>(lobeData.size()),
-                        DXGI_FORMAT_R32G32B32A32_FLOAT, lobeData.data(), specularLobeLut)) return false;
-    sampling.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-    if (FAILED(device->CreateSamplerState(&sampling, &lutSampler))) return false;
-
+    if (!gpuDevice.staticTexture(indirect::lutSize, indirect::lutSize, static_cast<UINT>(lobeData.size()),
+                                 DXGI_FORMAT_R32G32B32A32_FLOAT, lobeData.data(), specularLobeLut))
+        return false;
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGui::GetIO().IniFilename = nullptr;
@@ -199,20 +327,20 @@ bool Viewport::initialize(HWND window, HWND controls, const std::filesystem::pat
         ImGui::DestroyContext();
         return false;
     }
-    if (!ImGui_ImplDX11_Init(device.Get(), context.Get())) {
+    if (!initRenderer()) {
         ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext();
         return false;
     }
-    auto* controlsContext = ImGui::GetCurrentContext();
+    auto *controlsContext = ImGui::GetCurrentContext();
     overlayContext = ImGui::CreateContext();
     ImGui::SetCurrentContext(overlayContext);
     ImGui::GetIO().IniFilename = nullptr;
-    if (!ImGui_ImplDX11_Init(device.Get(), context.Get())) {
+    if (!initRenderer()) {
         ImGui::DestroyContext(overlayContext);
         overlayContext = nullptr;
         ImGui::SetCurrentContext(controlsContext);
-        ImGui_ImplDX11_Shutdown();
+        ImGui_ImplDX12_Shutdown();
         ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext();
         return false;
@@ -221,282 +349,214 @@ bool Viewport::initialize(HWND window, HWND controls, const std::filesystem::pat
     return true;
 }
 
-bool Viewport::prepareEnvironment(const Environment& skybox, const std::filesystem::path& cache,
-                                  EnvironmentTextures& textures) const
+bool Viewport::prepareEnvironment(const Environment &skybox, const std::filesystem::path &cache,
+                                  EnvironmentTextures &textures) const
 {
-    // RGB32F is kept in scene-linear units until the pixel shader applies exposure.
-    static_assert(sizeof(waltzkin::Vec3) == 3 * sizeof(float));
-    D3D11_TEXTURE2D_DESC image{};
-    image.Width = Environment::width;
-    image.Height = Environment::height;
-    image.MipLevels = image.ArraySize = image.SampleDesc.Count = 1;
-    image.Format = DXGI_FORMAT_R32G32B32_FLOAT;
-    image.Usage = D3D11_USAGE_IMMUTABLE;
-    image.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    D3D11_SUBRESOURCE_DATA source{skybox.data(), Environment::width * sizeof(waltzkin::Vec3), 0};
-    EnvironmentTextures prepared;
-    Ptr<ID3D11Texture2D> texture;
-    if (FAILED(device->CreateTexture2D(&image, &source, &texture)) ||
-        FAILED(device->CreateShaderResourceView(texture.Get(), nullptr, &prepared.sky))) return false;
 
-    const auto makeIndirectTexture = [&](UINT w, UINT h, UINT layers, DXGI_FORMAT format,
-                                    const D3D11_SUBRESOURCE_DATA* data,
-                                    Ptr<ID3D11ShaderResourceView>& view) {
-        auto desc = image;
-        desc.Width = w;
-        desc.Height = h;
-        desc.ArraySize = layers;
-        desc.Format = format;
-        Ptr<ID3D11Texture2D> map;
-        return SUCCEEDED(device->CreateTexture2D(&desc, data, &map)) &&
-               SUCCEEDED(device->CreateShaderResourceView(map.Get(), nullptr, &view));
-    };
+    EnvironmentTextures prepared;
+    constexpr auto format = DXGI_FORMAT_R32G32B32_FLOAT;
+    Pixels sky{skybox.data(), Environment::width * sizeof(waltzkin::Vec3)};
+    if (!gpuDevice.staticTexture(Environment::width, Environment::height, 1, format, &sky, prepared.sky)) return false;
     const indirect::SourceMips indirectSource(skybox);
-    auto mipImage = image;
-    mipImage.Width = indirect::SourceMips::baseWidth;
-    mipImage.Height = mipImage.Width / 2;
-    const auto& mipLevels = indirectSource.mipLevels();
-    mipImage.MipLevels = static_cast<UINT>(mipLevels.size());
-    std::vector<D3D11_SUBRESOURCE_DATA> mipData;
-    for (UINT level = 0; level < mipImage.MipLevels; ++level) {
-        const UINT mipWidth = mipImage.Width >> level;
-        mipData.push_back({mipLevels[level].data(), mipWidth * static_cast<UINT>(sizeof(waltzkin::Vec3)), 0});
+    constexpr UINT mipWidth = indirect::SourceMips::baseWidth;
+    std::vector<Pixels> mipData;
+    for (const auto &level : indirectSource.mipLevels()) {
+        mipData.push_back({level.data(), static_cast<UINT>((mipWidth >> mipData.size()) * sizeof(waltzkin::Vec3))});
     }
-    Ptr<ID3D11Texture2D> mipTexture;
-    if (FAILED(device->CreateTexture2D(&mipImage, mipData.data(), &mipTexture)) ||
-        FAILED(device->CreateShaderResourceView(mipTexture.Get(), nullptr, &prepared.mips))) return false;
+    if (!gpuDevice.staticTexture(mipWidth, mipWidth / 2, 1, format, mipData.data(), prepared.mips,
+                                 static_cast<UINT>(mipData.size())))
+        return false;
     std::array<std::vector<waltzkin::Vec3>, indirect::levels> filtered;
-    for (auto& layer : filtered) layer.resize(indirect::width * indirect::height);
-    if (!renderCache::read(cache, [&](auto& file) {
-        for (auto& layer : filtered) if (!renderCache::readValues(file, layer)) return false;
-        return true;
-    })) {
+    for (auto &layer : filtered)
+        layer.resize(indirect::width * indirect::height);
+    if (!renderCache::read(cache, [&](auto &file) {
+            for (auto &layer : filtered)
+                if (!renderCache::readValues(file, layer)) return false;
+            return true;
+        })) {
         filtered.front() = indirect::convolveDiffuse(skybox);
         for (int level = 1; level < indirect::levels; ++level) {
-            filtered[level] = indirect::convolveSpecular(indirectSource, static_cast<float>(level) / (indirect::levels - 1));
+            filtered[level] =
+                indirect::convolveSpecular(indirectSource, static_cast<float>(level) / (indirect::levels - 1));
         }
-        renderCache::write(cache, [&](auto& file) {
-            for (const auto& layer : filtered) if (!renderCache::writeValues(file, layer)) return false;
+        renderCache::write(cache, [&](auto &file) {
+            for (const auto &layer : filtered)
+                if (!renderCache::writeValues(file, layer)) return false;
             return true;
         });
     }
     constexpr UINT pitch = indirect::width * sizeof(waltzkin::Vec3);
-    const D3D11_SUBRESOURCE_DATA diffuseData{filtered.front().data(), pitch, 0};
-    if (!makeIndirectTexture(indirect::width, indirect::height, 1, image.Format, &diffuseData, prepared.diffuse)) return false;
-    D3D11_SUBRESOURCE_DATA specularData[indirect::levels - 1]{};
+    const Pixels diffuseData{filtered.front().data(), pitch};
+    if (!gpuDevice.staticTexture(indirect::width, indirect::height, 1, format, &diffuseData, prepared.diffuse))
+        return false;
+    Pixels specularData[indirect::levels - 1]{};
     for (int level = 1; level < indirect::levels; ++level) {
-        specularData[level - 1] = {filtered[level].data(), pitch, 0};
+        specularData[level - 1] = {filtered[level].data(), pitch};
     }
-    if (!makeIndirectTexture(indirect::width, indirect::height, indirect::levels - 1,
-                        image.Format, specularData, prepared.specular)) return false;
+    if (!gpuDevice.staticTexture(indirect::width, indirect::height, indirect::levels - 1, format, specularData,
+                                 prepared.specular))
+        return false;
     textures = std::move(prepared);
     return true;
 }
 
-bool Viewport::createDepth(ImageSize size, Ptr<ID3D11DepthStencilView>& view)
+bool Viewport::setMeshes(const MeshList &sources)
 {
-    D3D11_TEXTURE2D_DESC image{};
-    image.Width = size.width;
-    image.Height = size.height;
-    image.MipLevels = image.ArraySize = image.SampleDesc.Count = 1;
-    image.Format = DXGI_FORMAT_D32_FLOAT;
-    image.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-    Ptr<ID3D11Texture2D> texture;
-    return SUCCEEDED(device->CreateTexture2D(&image, nullptr, &texture)) &&
-           SUCCEEDED(device->CreateDepthStencilView(texture.Get(), nullptr, view.ReleaseAndGetAddressOf()));
+    if (sources == cachedMeshes) return true;
+    Resource buffer;
+    size_t count = 0;
+    for (const auto &source : sources)
+        count += 3 * source->triangleCount();
+    if (count) {
+        using Vertex = waltzkin::Mesh::RasterVertex;
+        if (count > UINT_MAX / sizeof(Vertex)) return false;
+        std::vector<Vertex> vertices;
+        try {
+            vertices.reserve(count);
+        } catch (const std::bad_alloc &) {
+            return false;
+        }
+        unsigned firstSlot = 0;
+        for (const auto &source : sources) {
+            source->appendRasterVertices(vertices, firstSlot);
+            firstSlot += static_cast<unsigned>(source->slots().size());
+        }
+
+        if (!gpuDevice.vertices(buffer, vertices.data(), static_cast<UINT>(count * sizeof(Vertex)))) return false;
+    }
+    if (count && !shadowMap) {
+        if (!gpuDevice.texture(shadowMap, shadowSize, shadowSize, DXGI_FORMAT_R32_TYPELESS,
+                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+            return false;
+        D3D12_DEPTH_STENCIL_VIEW_DESC view{};
+        view.Format = DXGI_FORMAT_D32_FLOAT;
+        view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        gpuDevice.device->CreateDepthStencilView(shadowMap.Get(), &view, dsv.cpu(1));
+    }
+    if (!waitIdle()) return false;
+    shadowValid = false;
+    cachedMeshes = sources;
+    importedBuffer = std::move(buffer);
+    importedVertexCount = static_cast<UINT>(count);
+    return true;
 }
 
-bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const float (*scene)[4], bool raster,
-                    ImageSize renderSize, bool actualSize, const ViewportPixel* pixels, ImageSize imageSize, bool upload,
-                    int accumulatingSamples, int targetSamples,
-                    const std::filesystem::path* capture, bool& captured,
-                    const std::filesystem::path* imagePath, bool& imageSaved)
+bool Viewport::updateShadow(const float (*scene)[4])
 {
-    if (w != width || h != height || !target) {
-        context->OMSetRenderTargets(0, nullptr, nullptr);
-        target.Reset();
-        Ptr<ID3D11Texture2D> back;
-        if (FAILED(swapchain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0)) ||
-            FAILED(swapchain->GetBuffer(0, IID_PPV_ARGS(&back))) ||
-            FAILED(device->CreateRenderTargetView(back.Get(), nullptr, &target))) return false;
-        width = w;
-        height = h;
-        if (!createDepth({w, h}, depth)) return false;
+    using namespace DirectX;
+    const auto *d = scene[1];
+    if (shadowValid && d[0] == shadowDirection.x && d[1] == shadowDirection.y && d[2] == shadowDirection.z)
+        return false;
+    const auto light = XMVector3Normalize(XMVectorSet(d[0], d[1], d[2], 0));
+    const auto axis = std::abs(d[1]) < 0.99f ? XMVectorSet(0, 1, 0, 0) : XMVectorSet(1, 0, 0, 0);
+    const auto right = XMVector3Normalize(XMVector3Cross(axis, light));
+    const auto up = XMVector3Cross(light, right);
+    // Fit the orthographic volume to all model bounds, independent of the camera.
+    XMVECTOR low = g_XMFltMax, high = XMVectorNegate(low);
+    for (unsigned i = 0; i < static_cast<unsigned>(scene[sceneConstantCount - 2][0]); ++i) {
+        const auto *bound = scene[3 + i];
+        const auto center = XMVectorSet(bound[0], bound[1], bound[2], 0);
+        const auto radius = XMVectorReplicate(bound[3]);
+        low = XMVectorMin(low, center - radius);
+        high = XMVectorMax(high, center + radius);
     }
-    if (pixels && imageSize != sphereSize) {
-        sphere.Reset();
-        sphereTexture.Reset();
-        D3D11_TEXTURE2D_DESC image{};
-        image.Width = imageSize.width;
-        image.Height = imageSize.height;
-        image.MipLevels = image.ArraySize = image.SampleDesc.Count = 1;
-        image.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-        image.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(device->CreateTexture2D(&image, nullptr, &sphereTexture)) ||
-            FAILED(device->CreateShaderResourceView(sphereTexture.Get(), nullptr, &sphere))) return false;
-        sphereSize = imageSize;
-        upload = true;
+    const auto pivot = (low + high) * 0.5f;
+    float extent = 0;
+    for (unsigned i = 0; i < static_cast<unsigned>(scene[sceneConstantCount - 2][0]); ++i) {
+        const auto *bound = scene[3 + i];
+        const auto center = XMVectorSet(bound[0], bound[1], bound[2], 0);
+        extent = std::max(extent, XMVectorGetX(XMVector3Length(center - pivot)) + bound[3]);
     }
-    if (pixels && upload) {
-        context->UpdateSubresource(sphereTexture.Get(), 0, nullptr, pixels,
-                                   static_cast<UINT>(imageSize.width * sizeof(ViewportPixel)), 0);
-    }
-
-    const auto fitted = actualSize ? renderSize : fitImage(renderSize, {w, h});
-    const D3D11_VIEWPORT viewport{static_cast<float>((w-fitted.width)/2), static_cast<float>((h-fitted.height)/2),
-                                  static_cast<float>(fitted.width), static_cast<float>(fitted.height), 0, 1};
-    const auto drawScene = [&](ID3D11RenderTargetView* color, ID3D11DepthStencilView* sceneDepth,
-                               const D3D11_VIEWPORT& area, bool showOutline) {
-        const float black[4]{};
-        context->ClearRenderTargetView(color, black);
-        context->OMSetRenderTargets(1, &color, nullptr);
-        context->RSSetViewports(1, &area);
-        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        context->IASetInputLayout(nullptr);
-        context->RSSetState(nullptr);
-        context->OMSetDepthStencilState(nullptr, 0);
-        context->VSSetShader(vertex.Get(), nullptr, 0);
-        context->PSSetShader(pixel.Get(), nullptr, 0);
-        context->UpdateSubresource(constants.Get(), 0, nullptr, view, 0, 0);
-        context->PSSetConstantBuffers(0, 1, constants.GetAddressOf());
-        context->PSSetSamplers(0, 1, sampler.GetAddressOf());
-        ID3D11ShaderResourceView* textures[]{environmentTextures.sky.Get(), pixels ? sphere.Get() : nullptr};
-        context->PSSetShaderResources(0, 2, textures);
-        context->Draw(3, 0);
-        if (scene) {
-            context->UpdateSubresource(sceneConstants.Get(), 0, nullptr, scene, 0, 0);
-            context->PSSetConstantBuffers(1, 1, sceneConstants.GetAddressOf());
-        }
-        if (raster) {
-            ID3D11ShaderResourceView* indirectMaps[]{environmentTextures.diffuse.Get(), environmentTextures.specular.Get(),
-                brdfLut.Get(), environmentTextures.mips.Get(), specularLobeLut.Get(), dielectricAlbedoLut.Get()};
-            context->PSSetShaderResources(2, ARRAYSIZE(indirectMaps), indirectMaps);
-            ID3D11SamplerState* indirectSamplers[]{lutSampler.Get(), environmentMipSampler.Get()};
-            context->PSSetSamplers(1, 2, indirectSamplers);
-            context->ClearDepthStencilView(sceneDepth, D3D11_CLEAR_DEPTH, 1, 0);
-            context->OMSetRenderTargets(1, &color, sceneDepth);
-            context->RSSetState(meshRasterizer.Get());
-            context->IASetInputLayout(meshLayout.Get());
-            const UINT stride = sizeof(waltzkin::Vec3), offset = 0;
-            context->IASetVertexBuffers(0, 1, mesh.GetAddressOf(), &stride, &offset);
-            context->VSSetShader(meshVertex.Get(), nullptr, 0);
-            context->PSSetShader(meshPixel.Get(), nullptr, 0);
-            ID3D11Buffer* buffers[]{constants.Get(), sceneConstants.Get()};
-            context->VSSetConstantBuffers(0, 2, buffers);
-            context->PSSetConstantBuffers(0, 2, buffers);
-            context->DrawInstanced(meshVertexCount, static_cast<UINT>(scene[sceneConstantCount - 2][0]), 0, 0);
-        }
-        if (showOutline && scene && scene[0][3] >= 0) {
-            context->OMSetRenderTargets(1, &color, nullptr);
-            context->IASetInputLayout(nullptr);
-            context->RSSetState(nullptr);
-            context->VSSetShader(vertex.Get(), nullptr, 0);
-            context->PSSetShader(outlinePixel.Get(), nullptr, 0);
-            context->Draw(3, 0);
-        }
-    };
-    if (imagePath) {
-        D3D11_TEXTURE2D_DESC output{};
-        output.Width = renderSize.width;
-        output.Height = renderSize.height;
-        output.MipLevels = output.ArraySize = output.SampleDesc.Count = 1;
-        output.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        output.BindFlags = D3D11_BIND_RENDER_TARGET;
-        Ptr<ID3D11Texture2D> texture;
-        Ptr<ID3D11RenderTargetView> outputTarget;
-        Ptr<ID3D11DepthStencilView> outputDepth;
-        if (SUCCEEDED(device->CreateTexture2D(&output, nullptr, &texture)) &&
-            SUCCEEDED(device->CreateRenderTargetView(texture.Get(), nullptr, &outputTarget)) &&
-            (!raster || createDepth(renderSize, outputDepth))) {
-            const D3D11_VIEWPORT area{0, 0, static_cast<float>(renderSize.width),
-                                      static_cast<float>(renderSize.height), 0, 1};
-            drawScene(outputTarget.Get(), outputDepth.Get(), area, false);
-            imageSaved = saveTexture(texture.Get(), *imagePath);
-        }
-    }
-    drawScene(target.Get(), depth.Get(), viewport, true);
-    Ptr<ID3D11Texture2D> back;
-    captured = capture && SUCCEEDED(swapchain->GetBuffer(0, IID_PPV_ARGS(&back))) &&
-               saveTexture(back.Get(), *capture);
-    if (targetSamples > 0) {
-        auto* controlsContext = ImGui::GetCurrentContext();
-        ImGui::SetCurrentContext(overlayContext);
-        ImGui::GetIO().DisplaySize = ImVec2(static_cast<float>(w), static_cast<float>(h));
-        ImGui_ImplDX11_NewFrame();
-        ImGui::NewFrame();
-        char samples[40];
-        std::snprintf(samples, sizeof(samples), "%4d / %d spp", accumulatingSamples, targetSamples);
-        const float left = std::max(0.0f, viewport.TopLeftX);
-        const float right = std::min(static_cast<float>(w), viewport.TopLeftX + viewport.Width);
-        const float top = std::max(0.0f, viewport.TopLeftY);
-        const float badgeWidth = std::min(240.0f, std::max(1.0f, right - left - 20.0f));
-        const ImVec2 minimum(right - badgeWidth - 10.0f, top + 10.0f);
-        const auto& style = ImGui::GetStyle();
-        const float lineHeight = ImGui::GetTextLineHeight();
-        const float barHeight = ImGui::GetFrameHeight();
-        const ImVec2 maximum(minimum.x + badgeWidth, minimum.y + lineHeight + barHeight + 16.0f);
-        const float textX = minimum.x + 8.0f;
-        const float barY = minimum.y + lineHeight + 10.0f;
-        const float countX = maximum.x - 8.0f - ImGui::CalcTextSize(samples).x;
-        const float barWidth = std::max(0.0f, countX - style.ItemSpacing.x - textX);
-        const float progressWidth = barWidth * std::clamp(static_cast<float>(accumulatingSamples) / targetSamples,
-                                                        0.0f, 1.0f);
-        const auto progressColor = ImGui::GetColorU32(ImVec4(1.0f, 0.43f, 0.35f, 1.0f));
-        auto* overlay = ImGui::GetForegroundDrawList();
-        overlay->PushClipRect(minimum, maximum, true);
-        overlay->AddRectFilled(minimum, maximum, IM_COL32(12, 16, 23, 224), 4.0f);
-        overlay->AddCircleFilled(ImVec2(textX + 4.0f, minimum.y + 6.0f + lineHeight * 0.5f), 4.0f, progressColor);
-        overlay->AddText(ImVec2(textX + 8.0f + style.ItemSpacing.x, minimum.y + 6.0f),
-                         progressColor, "Accumulating");
-        overlay->AddRectFilled(ImVec2(textX, barY), ImVec2(textX + barWidth, barY + barHeight),
-                               ImGui::GetColorU32(ImGuiCol_FrameBg));
-        if (progressWidth > 0.0f) {
-            overlay->AddRectFilled(ImVec2(textX, barY), ImVec2(textX + progressWidth, barY + barHeight), progressColor);
-        }
-        overlay->AddText(ImVec2(countX, barY + style.FramePadding.y), ImGui::GetColorU32(ImGuiCol_Text), samples);
-        overlay->PopClipRect();
-        ImGui::Render();
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        ImGui::SetCurrentContext(controlsContext);
-    }
-    return SUCCEEDED(swapchain->Present(1, 0));
+    extent *= 1.01f;
+    XMFLOAT4 matrix[4];
+    XMStoreFloat4(&matrix[0], XMVectorSetW(pivot, 1.f / extent));
+    XMStoreFloat4(&matrix[1], right);
+    XMStoreFloat4(&matrix[2], up);
+    XMStoreFloat4(&matrix[3], XMVectorSetW(light, 2.f * extent / shadowSize));
+    memcpy(projection, matrix, sizeof(matrix));
+    shadowDirection = {d[0], d[1], d[2]};
+    shadowValid = true;
+    return true;
 }
-
+bool Viewport::begin(Window &win, ImageSize size)
+{
+    if (win.size != size) {
+        if (!waitIdle()) return false;
+        for (auto &b : win.back)
+            b.Reset();
+        if (FAILED(win.chain->ResizeBuffers(0, size.width, size.height, DXGI_FORMAT_UNKNOWN, 0))) return false;
+        for (UINT i = 0; i < frameCount; i++) {
+            if (FAILED(win.chain->GetBuffer(i, IID_PPV_ARGS(&win.back[i])))) return false;
+            gpuDevice.device->CreateRenderTargetView(win.back[i].Get(), nullptr, rtv.cpu(win.base + i));
+        }
+        if (&win == &display) {
+            if (!gpuDevice.texture(depth, size.width, size.height, DXGI_FORMAT_D32_FLOAT,
+                                   D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+                return false;
+            gpuDevice.device->CreateDepthStencilView(depth.Get(), nullptr, dsv.cpu(0));
+        }
+        win.size = size;
+    }
+    win.index = win.chain->GetCurrentBackBufferIndex();
+    auto &cmd = win.frames[win.index].commands;
+    if (!cmd.begin(gpuDevice.device.Get())) return false;
+    transition(cmd.list.Get(), win.back[win.index].Get(), D3D12_RESOURCE_STATE_PRESENT,
+               D3D12_RESOURCE_STATE_RENDER_TARGET);
+    cmd.list->SetDescriptorHeaps(1, srv.heap.GetAddressOf());
+    return true;
+}
+bool Viewport::present(Window &win, UINT interval)
+{
+    auto &cmd = win.frames[win.index].commands;
+    transition(cmd.list.Get(), win.back[win.index].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+               D3D12_RESOURCE_STATE_PRESENT);
+    return cmd.submit(gpuDevice.queue.Get()) && SUCCEEDED(win.chain->Present(interval, 0));
+}
 bool Viewport::drawControls(int w, int h)
 {
-    const ImageSize size{w, h};
-    if (size != controlsSize || !controlsTarget) {
-        context->OMSetRenderTargets(0, nullptr, nullptr);
-        controlsTarget.Reset();
-        Ptr<ID3D11Texture2D> back;
-        if (FAILED(controlsSwapchain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0)) ||
-            FAILED(controlsSwapchain->GetBuffer(0, IID_PPV_ARGS(&back))) ||
-            FAILED(device->CreateRenderTargetView(back.Get(), nullptr, &controlsTarget))) return false;
-        controlsSize = size;
-    }
-    const float background[]{0.08f, 0.08f, 0.08f, 1.0f};
-    context->ClearRenderTargetView(controlsTarget.Get(), background);
-    context->OMSetRenderTargets(1, controlsTarget.GetAddressOf(), nullptr);
-    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-    return SUCCEEDED(controlsSwapchain->Present(0, 0));
+    if (w <= 0 || h <= 0) return true;
+    if (!begin(settings, {w, h})) return false;
+    auto *list = settings.frames[settings.index].commands.list.Get();
+    const auto color = rtv.cpu(settings.base + settings.index);
+    const float clear[]{.08f, .08f, .08f, 1};
+    list->ClearRenderTargetView(color, clear, 0, nullptr);
+    list->OMSetRenderTargets(1, &color, FALSE, nullptr);
+    ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), list);
+    return present(settings, 0);
 }
 
-bool Viewport::saveTexture(ID3D11Texture2D* texture, const std::filesystem::path& path)
+void Viewport::bindTextures(Frame &frame)
 {
-    Ptr<ID3D11Texture2D> staging;
-    D3D11_TEXTURE2D_DESC desc{};
-    texture->GetDesc(&desc);
-    desc.BindFlags = 0;
-    desc.MiscFlags = 0;
-    desc.Usage = D3D11_USAGE_STAGING;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    if (FAILED(device->CreateTexture2D(&desc, nullptr, &staging))) return false;
-    context->CopyResource(staging.Get(), texture);
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+    // Hold streamed resources until this slot's fence completes.
+    frame.environment = environmentTextures;
+    const auto &e = frame.environment;
+    ID3D12Resource *maps[]{e.sky.Get(),      frame.pathImage.Get(), e.diffuse.Get(),       e.specular.Get(),
+                           brdfLut.Get(),    e.mips.Get(),          specularLobeLut.Get(), dielectricAlbedoLut.Get(),
+                           metalBasis.Get(), metalIntegral.Get(),   shadowMap.Get()};
+    static_assert(std::size(maps) == textureCount);
+    for (UINT i = 0; i < textureCount; i++) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC fallback{};
+        fallback.Format = i == 10 ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R32G32B32A32_FLOAT;
+        fallback.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        fallback.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        fallback.Texture2D.MipLevels = 1;
+        gpuDevice.device->CreateShaderResourceView(maps[i], (!maps[i] || i == 10) ? &fallback : nullptr,
+                                                   srv.cpu(display.index * textureCount + i));
+    }
+}
+struct Readback {
+    Resource buffer;
+    UINT pitch{};
+    bool save(ImageSize desc, const std::filesystem::path &path) const;
+};
+bool Readback::save(ImageSize desc, const std::filesystem::path &path) const
+{
+    void *data;
+    if (!buffer || FAILED(buffer->Map(0, nullptr, &data))) return false;
+
     if (path.extension() != L".bmp") {
-        const auto& container = _wcsicmp(path.extension().c_str(), L".png") == 0
-            ? GUID_ContainerFormatPng : GUID_ContainerFormatJpeg;
+        const auto &container =
+            _wcsicmp(path.extension().c_str(), L".png") == 0 ? GUID_ContainerFormatPng : GUID_ContainerFormatJpeg;
         const auto encode = [&]() {
             Ptr<IWICImagingFactory> factory;
             Ptr<IWICStream> stream;
@@ -510,37 +570,184 @@ bool Viewport::saveTexture(ID3D11Texture2D* texture, const std::filesystem::path
                    SUCCEEDED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
                    SUCCEEDED(factory->CreateEncoder(container, nullptr, &encoder)) &&
                    SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
-                   SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) &&
-                   SUCCEEDED(frame->Initialize(nullptr)) &&
-                   SUCCEEDED(frame->SetSize(desc.Width, desc.Height)) &&
-                   SUCCEEDED(frame->SetPixelFormat(&format)) &&
-                   SUCCEEDED(factory->CreateBitmapFromMemory(desc.Width, desc.Height, GUID_WICPixelFormat32bppBGR,
-                       mapped.RowPitch, mapped.RowPitch * desc.Height, static_cast<BYTE*>(mapped.pData), &bitmap)) &&
-                   SUCCEEDED(frame->WriteSource(bitmap.Get(), nullptr)) &&
-                   SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
+                   SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) && SUCCEEDED(frame->Initialize(nullptr)) &&
+                   SUCCEEDED(frame->SetSize(desc.width, desc.height)) && SUCCEEDED(frame->SetPixelFormat(&format)) &&
+                   SUCCEEDED(factory->CreateBitmapFromMemory(desc.width, desc.height, GUID_WICPixelFormat32bppBGR,
+                                                             pitch, pitch * desc.height, static_cast<BYTE *>(data),
+                                                             &bitmap)) &&
+                   SUCCEEDED(frame->WriteSource(bitmap.Get(), nullptr)) && SUCCEEDED(frame->Commit()) &&
+                   SUCCEEDED(encoder->Commit());
         };
         const bool saved = encode();
-        context->Unmap(staging.Get(), 0);
+        buffer->Unmap(0, nullptr);
         return saved;
     }
-    const DWORD rowBytes = desc.Width * 4;
+    const DWORD rowBytes = desc.width * 4;
     BITMAPFILEHEADER header{};
     BITMAPINFOHEADER info{};
     header.bfType = 0x4d42;
     header.bfOffBits = sizeof(header) + sizeof(info);
-    header.bfSize = header.bfOffBits + rowBytes * desc.Height;
+    header.bfSize = header.bfOffBits + rowBytes * desc.height;
     info.biSize = sizeof(info);
-    info.biWidth = static_cast<LONG>(desc.Width);
-    info.biHeight = -static_cast<LONG>(desc.Height);
+    info.biWidth = static_cast<LONG>(desc.width);
+    info.biHeight = -static_cast<LONG>(desc.height);
     info.biPlanes = 1;
     info.biBitCount = 32;
     std::ofstream out(path, std::ios::binary);
-    out.write(reinterpret_cast<const char*>(&header), sizeof(header));
-    out.write(reinterpret_cast<const char*>(&info), sizeof(info));
-    for (UINT y = 0; y < desc.Height && out; ++y) {
-        out.write(static_cast<const char*>(mapped.pData) + std::size_t(y)*mapped.RowPitch, rowBytes);
+    out.write(reinterpret_cast<const char *>(&header), sizeof(header));
+    out.write(reinterpret_cast<const char *>(&info), sizeof(info));
+    for (int y = 0; y < desc.height && out; ++y) {
+        out.write(static_cast<const char *>(data) + std::size_t(y) * pitch, rowBytes);
     }
-    context->Unmap(staging.Get(), 0);
+    buffer->Unmap(0, nullptr);
     out.close();
     return static_cast<bool>(out);
+}
+bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const float (*scene)[4], bool raster,
+                    ImageSize renderSize, bool actualSize, const ViewportPixel *pixels, ImageSize imageSize,
+                    bool upload, int accumulatingSamples, int targetSamples, const std::filesystem::path *capture,
+                    bool &captured, const std::filesystem::path *imagePath, bool &imageSaved, const MetalFit *fits)
+{
+    if (w <= 0 || h <= 0) return true;
+    if (!begin(display, {w, h})) return false;
+    auto &frame = display.frames[display.index];
+    auto *list = frame.commands.list.Get();
+    if (pixels) {
+        if (imageSize != sphereSize) {
+            if (!gpuDevice.texture(sphere, imageSize.width, imageSize.height, DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                   D3D12_RESOURCE_STATE_COPY_DEST))
+                return false;
+            sphereSize = imageSize;
+            upload = true;
+        } else if (upload)
+            transition(list, sphere.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (upload) {
+            Pixels source{pixels, static_cast<UINT>(imageSize.width * sizeof(ViewportPixel))};
+            if (!gpuDevice.upload(list, sphere.Get(), &source, frame.staging)) return false;
+        }
+    }
+    frame.pathImage = pixels ? sphere : Resource{};
+    const bool renderShadow =
+        raster && importedVertexCount && (static_cast<unsigned>(scene[2][3]) & 32u) && updateShadow(scene);
+    void *mapped;
+    const D3D12_RANGE empty{};
+    if (FAILED(frame.constants->Map(0, &empty, &mapped))) return false;
+    auto *bytes = static_cast<BYTE *>(mapped);
+    memcpy(bytes, view, sizeof(view));
+    if (scene) memcpy(bytes + sceneOffset, scene, sceneConstantCount * 16);
+    if (fits) memcpy(bytes + metalOffset, fits, maxSpheres * sizeof(MetalFit));
+    memcpy(bytes + shadowOffset, projection, sizeof(projection));
+    frame.constants->Unmap(0, nullptr);
+    list->SetGraphicsRootSignature(root.Get());
+    auto address = frame.constants->GetGPUVirtualAddress();
+    list->SetGraphicsRootConstantBufferView(0, address);
+    list->SetGraphicsRootConstantBufferView(1, address + sceneOffset);
+    list->SetGraphicsRootConstantBufferView(2, address + metalOffset);
+    list->SetGraphicsRootConstantBufferView(3, address + shadowOffset);
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    if (renderShadow) {
+        auto handle = dsv.cpu(1);
+        transition(list, shadowMap.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        list->OMSetRenderTargets(0, nullptr, FALSE, &handle);
+        list->ClearDepthStencilView(handle, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
+        area(list, {0, 0, shadowSize, shadowSize, 0, 1}, {shadowSize, shadowSize});
+        list->SetPipelineState(shadow.Get());
+        geometry(list, importedBuffer.Get(), sizeof(waltzkin::Mesh::RasterVertex));
+        list->DrawInstanced(importedVertexCount, 1, 0, 0);
+        transition(list, shadowMap.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
+    bindTextures(frame);
+    list->SetGraphicsRootDescriptorTable(4, srv.gpu(display.index * textureCount));
+    const auto fitted = actualSize ? renderSize : fitImage(renderSize, {w, h});
+    const D3D12_VIEWPORT viewport{
+        float((w - fitted.width) / 2), float((h - fitted.height) / 2), float(fitted.width), float(fitted.height), 0, 1};
+    auto drawScene = [&](UINT slot, UINT depthSlot, D3D12_VIEWPORT vp, ImageSize size, bool showOutline) {
+        auto color = rtv.cpu(slot);
+        const float black[4]{};
+        list->ClearRenderTargetView(color, black, 0, nullptr);
+        list->OMSetRenderTargets(1, &color, FALSE, nullptr);
+        area(list, vp, size);
+        list->SetPipelineState(background.Get());
+        list->DrawInstanced(3, 1, 0, 0);
+        if (raster) {
+            auto z = dsv.cpu(depthSlot);
+            list->ClearDepthStencilView(z, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
+            list->OMSetRenderTargets(1, &color, FALSE, &z);
+            bool imported = importedVertexCount != 0;
+            list->SetPipelineState((imported ? models : balls)[fits != nullptr].Get());
+            if (imported) {
+                geometry(list, importedBuffer.Get(), sizeof(waltzkin::Mesh::RasterVertex));
+                list->DrawInstanced(importedVertexCount, 1, 0, 0);
+            } else {
+                geometry(list, mesh.Get(), sizeof(waltzkin::Vec3));
+                list->DrawInstanced(meshVertexCount, static_cast<UINT>(scene[sceneConstantCount - 2][0]), 0, 0);
+            }
+            list->OMSetRenderTargets(1, &color, FALSE, nullptr);
+        }
+        if (showOutline && scene && scene[0][3] >= 0) {
+            list->SetPipelineState(outline.Get());
+            list->DrawInstanced(3, 1, 0, 0);
+        }
+    };
+    Resource output, outputDepth;
+    Readback image, snapshot;
+    if (imagePath &&
+        gpuDevice.texture(output, renderSize.width, renderSize.height, colorFormat, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                          D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
+        (!raster || gpuDevice.texture(outputDepth, renderSize.width, renderSize.height, DXGI_FORMAT_D32_FLOAT,
+                                      D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))) {
+        gpuDevice.device->CreateRenderTargetView(output.Get(), nullptr, rtv.cpu(outputSlot));
+        if (raster) gpuDevice.device->CreateDepthStencilView(outputDepth.Get(), nullptr, dsv.cpu(2));
+        drawScene(outputSlot, 2, {0, 0, float(renderSize.width), float(renderSize.height), 0, 1}, renderSize, false);
+        gpuDevice.readback(list, output.Get(), image.buffer, image.pitch);
+    }
+    drawScene(display.index, 0, viewport, {w, h}, true);
+    if (capture) gpuDevice.readback(list, display.back[display.index].Get(), snapshot.buffer, snapshot.pitch);
+
+    if (targetSamples > 0) {
+        auto *controlsContext = ImGui::GetCurrentContext();
+        ImGui::SetCurrentContext(overlayContext);
+        ImGui::GetIO().DisplaySize = ImVec2(static_cast<float>(w), static_cast<float>(h));
+        ImGui_ImplDX12_NewFrame();
+        ImGui::NewFrame();
+        char samples[40];
+        std::snprintf(samples, sizeof(samples), "%4d / %d spp", accumulatingSamples, targetSamples);
+        const float left = std::max(0.0f, viewport.TopLeftX);
+        const float right = std::min(static_cast<float>(w), viewport.TopLeftX + viewport.Width);
+        const float top = std::max(0.0f, viewport.TopLeftY);
+        const float badgeWidth = std::min(240.0f, std::max(1.0f, right - left - 20.0f));
+        const ImVec2 minimum(right - badgeWidth - 10.0f, top + 10.0f);
+        const auto &style = ImGui::GetStyle();
+        const float lineHeight = ImGui::GetTextLineHeight();
+        const float barHeight = ImGui::GetFrameHeight();
+        const ImVec2 maximum(minimum.x + badgeWidth, minimum.y + lineHeight + barHeight + 16.0f);
+        const float textX = minimum.x + 8.0f;
+        const float barY = minimum.y + lineHeight + 10.0f;
+        const float countX = maximum.x - 8.0f - ImGui::CalcTextSize(samples).x;
+        const float barWidth = std::max(0.0f, countX - style.ItemSpacing.x - textX);
+        const float progressWidth =
+            barWidth * std::clamp(static_cast<float>(accumulatingSamples) / targetSamples, 0.0f, 1.0f);
+        const auto progressColor = ImGui::GetColorU32(ImVec4(1.0f, 0.43f, 0.35f, 1.0f));
+        auto *overlay = ImGui::GetForegroundDrawList();
+        overlay->PushClipRect(minimum, maximum, true);
+        overlay->AddRectFilled(minimum, maximum, IM_COL32(12, 16, 23, 224), 4.0f);
+        overlay->AddCircleFilled(ImVec2(textX + 4.0f, minimum.y + 6.0f + lineHeight * 0.5f), 4.0f, progressColor);
+        overlay->AddText(ImVec2(textX + 8.0f + style.ItemSpacing.x, minimum.y + 6.0f), progressColor, "Accumulating");
+        overlay->AddRectFilled(ImVec2(textX, barY), ImVec2(textX + barWidth, barY + barHeight),
+                               ImGui::GetColorU32(ImGuiCol_FrameBg));
+        if (progressWidth > 0.0f) {
+            overlay->AddRectFilled(ImVec2(textX, barY), ImVec2(textX + progressWidth, barY + barHeight), progressColor);
+        }
+        overlay->AddText(ImVec2(countX, barY + style.FramePadding.y), ImGui::GetColorU32(ImGuiCol_Text), samples);
+        overlay->PopClipRect();
+        ImGui::Render();
+        ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), list);
+        ImGui::SetCurrentContext(controlsContext);
+    }
+
+    if (!present(display, 1)) return false;
+    if ((capture || imagePath) && !frame.commands.wait()) return false;
+    captured = capture && snapshot.save({w, h}, *capture);
+    imageSaved = imagePath && image.save(renderSize, *imagePath);
+    return true;
 }

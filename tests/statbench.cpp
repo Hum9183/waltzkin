@@ -124,11 +124,11 @@ struct RegularPixel {
                 const float dx = random01(cameraRng), dy = random01(cameraRng);
                 const auto ray = primaryRay(i%renderSize.width, i/renderSize.width, renderSize,
                                             camera, (a%2+dx)/2, (a/2+dy)/2);
-                waltzkin::Vec3 normal{}, position{};
+                waltzkin::Vec3 normal{}, shading{}, position{};
                 // Split the two diagonals of the AA grid, reversing each pass.
                 auto& half = halves[(a ^ (a/2) ^ (done/16)) & 1];
                 Lighting block{};
-                if (auto hit = intersectScene(objects,camera.eye(),ray,normal,position)) {
+                if (auto hit = intersectScene(objects,camera.eye(),ray,normal,position,nullptr,&shading)) {
                     half.features[0] += 1;
                     half.features[1] += normal.x;
                     half.features[2] += normal.y;
@@ -140,8 +140,8 @@ struct RegularPixel {
                     p.normal.y += normal.y;
                     p.normal.z += normal.z;
                     auto rng = seed ^ (0x9e3779b9u * (done + a + 1u));
-                    block = sampleSurface(env,objects,position,normal,{-ray.x,-ray.y,-ray.z},
-                                          *hit,done/4,4,seed,rng,false,true,false,active,a,4);
+                    block = sampleSurface(env,objects,position,normal,shading,{-ray.x,-ray.y,-ray.z},
+                                          *hit,done/4,4,seed,rng,false,true,waltzkin::MetalScattering::KullaConty,active,a,4);
                 }
                 const int k = done/4+a;
                 waltzkin::Vec3 rgb{};
@@ -229,14 +229,14 @@ int wmain(int argc, wchar_t** argv) {
                         auto rng = randomBits(seed);
                         float dx = random01(rng), dy = random01(rng);
                         auto ray = primaryRay(int(i)%size,int(i)/size,renderSize,camera,dx,dy);
-                        waltzkin::Vec3 normal{}, position{}, rgb{};
-                        if (auto hit = intersectScene(objects,eye,ray,normal,position)) {
+                        waltzkin::Vec3 normal{}, shading{}, position{}, rgb{};
+                        if (auto hit = intersectScene(objects,eye,ray,normal,position,nullptr,&shading)) {
                             ++p.hits;
                             p.normal.x += normal.x;
                             p.normal.y += normal.y;
                             p.normal.z += normal.z;
-                            rgb = sampleSurface(env,objects,position,normal,{-ray.x,-ray.y,-ray.z},
-                                *hit,k,1,seed,rng,false,true,false).sum(allLightingComponents);
+                            rgb = sampleSurface(env,objects,position,normal,shading,{-ray.x,-ray.y,-ray.z},
+                                *hit,k,1,seed,rng,false,true,waltzkin::MetalScattering::KullaConty).sum(allLightingComponents);
                         }
                         p.rgb[0].add(rgb.x,k+1);
                         p.rgb[1].add(rgb.y,k+1);

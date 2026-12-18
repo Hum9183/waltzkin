@@ -9,10 +9,15 @@ struct Vec3 {
     float x, y, z;
 };
 
+enum class MetalScattering { KullaConty, Smith, Approximate };
+enum class MetalFresnel { Exact, Approximate };
+
 struct ConductorIor {
     Vec3 n, k;
     Vec3 averageFresnel;
+    MetalFresnel fresnel = MetalFresnel::Exact;
 };
+void setMetalFresnel(ConductorIor& ior, MetalFresnel mode);
 
 struct Material {
     Vec3 baseColor{0.8f, 0.8f, 0.8f}; // Linear RGB, each channel in [0, 1].
@@ -26,14 +31,15 @@ struct Material {
 
 // For metals, edgeTint corresponds to Specular Color in Arnold Standard Surface.
 ConductorIor conductorIorFromColors(Vec3 baseColor, Vec3 edgeTint = {1, 1, 1});
+float exactConductorFresnel(float cosine, float n, float k);
 float ggxDistributionValue(float nDotH, float alphaSquared);
 float smithVisibilityValue(float nDotI, float nDotO, float alphaSquared);
 float dielectricFresnelValue(float cosine, float ior);
 Vec3 sampleVisibleGgx(Vec3 view, float alpha, float u, float phi);
 Vec3 evaluateDiffuseBrdf(const Material& material, float nDotI, float nDotO);
-// A seed selects Smith random walk for opaque conductors. Otherwise use Kulla-Conty.
+// Only Smith consumes a random seed. Alternative modes apply to opaque conductors.
 Vec3 evaluateSpecularBrdf(const Material& material, Vec3 normal, Vec3 wi, Vec3 wo,
-                          std::optional<std::uint32_t> smithSeed = std::nullopt);
+                          MetalScattering scattering = MetalScattering::KullaConty, std::uint32_t seed = 0);
 // IOR slices cover 1.0 through 3.0 at intervals of 0.125.
 constexpr int dielectricAlbedoIorCount = 17;
 void setDielectricAlbedoTable(const std::vector<float>& lut, int size);

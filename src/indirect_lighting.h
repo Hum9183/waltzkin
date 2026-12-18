@@ -1,5 +1,6 @@
 #pragma once
 #include "environment.h"
+#include "belcour.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -226,10 +227,11 @@ inline std::vector<float> integrateDielectricAlbedo()
     return lut;
 }
 
-inline std::vector<float> integrateBrdf()
+inline std::vector<float> integrateBrdf(std::vector<float>* metal = nullptr)
 {
     constexpr unsigned count = 256;
     std::vector<float> lut(lutSize*lutSize*4);
+    if (metal) metal->assign(lut.size(), 0);
     // Cosine-weighted mean of the Schlick term used by the diffuse BRDF.
     float diffuseGrazing[lutSize]{};
     for (int x = 0; x < lutSize; ++x) {
@@ -266,6 +268,13 @@ inline std::vector<float> integrateBrdf()
                 const float f = m*m*m*m*m;
                 result[0] += (1-f)*weight;
                 result[1] += f*weight;
+                if (metal) {
+                    const auto basis = belcour::sample(vh);
+                    auto* dst = &(*metal)[4*(y*lutSize+x)];
+                    dst[0] += weight*basis.x;
+                    dst[1] += weight*basis.y;
+                    dst[2] += weight*basis.z;
+                }
             }
         }
         float averageEnergy = 0.0f;
@@ -282,7 +291,7 @@ inline std::vector<float> integrateBrdf()
 // Fit a small set of round lobes to the cosine-weighted GGX response for each view angle.
 // Inspired by Kautz and McCool (GI 2000); use the existing GGX-filtered maps as the lobe basis.
 template<int lobeCount>
-inline std::array<std::vector<float>, lobeCount * 2> fitSpecularLobes()
+inline std::array<std::vector<float>, lobeCount * 2> fitSpecularLobes(std::vector<float>* metal)
 {
     constexpr unsigned sampleCount = 512;
     const auto dot = [](Vec3 a, Vec3 b) { return a.x*b.x + a.y*b.y + a.z*b.z; };
@@ -290,11 +299,12 @@ inline std::array<std::vector<float>, lobeCount * 2> fitSpecularLobes()
         const float length = std::sqrt(dot(v, v));
         return length > 0 ? Vec3{v.x/length, v.y/length, v.z/length} : Vec3{0, 0, 1};
     };
-    struct WeightedDirection { Vec3 direction; float base, grazing; };
-    struct Cluster { Vec3 sum{}; float base = 0, grazing = 0; };
+    struct WeightedDirection { Vec3 direction; float base, grazing; Vec3 basis; };
+    struct Cluster { Vec3 sum{}; float base = 0, grazing = 0; Vec3 basis{}; };
     std::array<std::vector<float>, lobeCount * 2> layers;
     for (auto& layer : layers) layer.resize(lutSize * lutSize * 4);
 
+    for (int i = 0; i < lobeCount; ++i) metal[i].resize(lutSize * lutSize * 4);
     // Match the mean cosine of each fitted lobe to that of the radial GGX filter.
     std::array<float, levels> filterSpread{};
     for (int level = 1; level < levels; ++level) {
@@ -337,7 +347,7 @@ inline std::array<std::vector<float>, lobeCount * 2> fitSpecularLobes()
                 const float weight = 2*light.z*vh/(h.z*(nv*gl+light.z*gv)*sampleCount);
                 const float m = 1-vh;
                 const float f = m*m*m*m*m;
-                samples.push_back({light, weight*(1-f), weight*f});
+                samples.push_back({light, weight*(1-f), weight*f, belcour::sample(vh)});
             }
 
             // Start from stable, labelled offsets so adjacent LUT cells can be interpolated.
@@ -359,13 +369,18 @@ inline std::array<std::vector<float>, lobeCount * 2> fitSpecularLobes()
             for (int iteration = 0; iteration < fitIterations; ++iteration) {
                 clusters = {};
                 for (const auto& sample : samples) {
-                    const auto accumulate = [&sample](Cluster& cluster, float share) {
+                    const auto accumulate = [&sample, finalPass = iteration+1 == fitIterations](Cluster& cluster, float share) {
                         const float weight = share * (sample.base + sample.grazing);
                         cluster.sum.x += sample.direction.x * weight;
                         cluster.sum.y += sample.direction.y * weight;
                         cluster.sum.z += sample.direction.z * weight;
                         cluster.base += sample.base * share;
                         cluster.grazing += sample.grazing * share;
+                        if (finalPass) {
+                            cluster.basis.x += weight*sample.basis.x;
+                            cluster.basis.y += weight*sample.basis.y;
+                            cluster.basis.z += weight*sample.basis.z;
+                        }
                     };
                     if constexpr (lobeCount >= 8) {
                         std::array<float, lobeCount> scores;
@@ -409,6 +424,10 @@ inline std::array<std::vector<float>, lobeCount * 2> fitSpecularLobes()
                 shape[3] = level;
                 energy[0] = cluster.base;
                 energy[1] = cluster.grazing;
+                auto* dst = &metal[i][index];
+                dst[0] = cluster.basis.x;
+                dst[1] = cluster.basis.y;
+                dst[2] = cluster.basis.z;
             }
         }
     }

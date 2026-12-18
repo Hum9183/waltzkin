@@ -62,7 +62,7 @@ Sample evaluate(const EnvironmentLighting& env, const std::vector<Sphere>& scene
     if (!hit) return {};
     spherePath={};
     meshMiss=meshVisits=meshRoulette=0;
-    auto value=traceSurface(env,scene,p,n,{-ray.x,-ray.y,-ray.z},*hit,true,8,seed,false,true,false)
+    auto value=traceSurface(env,scene,p,n,n,{-ray.x,-ray.y,-ray.z},*hit,true,8,seed,false,true,waltzkin::MetalScattering::KullaConty)
         .sum(allLightingComponents);
     return {true,meshMiss,meshRoulette,spherePath,value};
 }
