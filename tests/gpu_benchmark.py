@@ -30,10 +30,10 @@ def read_run(path):
             if "probe_vs" in row:
                 for counter in ("vertices", "vs", "ps"):
                     times[variant + "_" + counter] = int(row["probe_" + counter])
-                depth_only = mode == "index-depth" or (mode, variant) in (("depth", "B"), ("depth-solid", "A"))
+                depth_only = mode in ("index-depth", "cluster-depth") or (mode, variant) in (("depth", "B"), ("depth-solid", "A"))
                 if depth_only and times[variant + "_ps"]:
                     raise ValueError(f"{path}: unexpected depth-only pixel shader invocations")
-            if mode.startswith("index"):
+            if mode.startswith(("index", "cluster")):
                 unique = int(row["unique_vertices"])
                 if not 0 < unique <= times[variant + "_vertices"] or unique != int(rows[0]["unique_vertices"]):
                     raise ValueError(f"{path}: invalid unique vertex count")
@@ -41,6 +41,8 @@ def read_run(path):
             times[variant] = bg + opaque
             times[variant + "_bg"] = bg
             times[variant + "_opaque"] = opaque
+        if mode == "cluster":
+            times["error"] = (int(row["changed_pixels"]), int(row["max_channel_error"]))
         if "unique" in times and times["A_vertices"] != times["B_vertices"]:
             raise ValueError(f"{path}: index comparison changed the input corner count")
         times["delta"] = times["B"] - times["A"]
@@ -59,6 +61,8 @@ def summarize(paths):
         if len(counts) != 1:
             raise ValueError("Different unique vertex counts")
         print("Unique vertices:", counts.pop())
+    if "error" in runs[0][0]:
+        print("BGRA8 (changed pixels, max channel error):", sorted({t["error"] for run in runs for t in run}))
     for variant in "AB":
         probes = [(run[0][variant + "_vertices"], run[0][variant + "_vs"], run[0][variant + "_ps"])
                   for run in runs if variant + "_vs" in run[0]]

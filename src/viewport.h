@@ -66,7 +66,7 @@ class Viewport
 
     void shutdownUI();
     gpu::Profiler profiler;
-    enum class Benchmark { Settings, Depth, Solid, DepthSolid, Index, IndexDepth, IndexSolid, IndexShared };
+    enum class Benchmark { Settings, Depth, Solid, DepthSolid, Index, IndexDepth, IndexSolid, IndexShared, Cluster, ClusterDepth };
     Benchmark benchmarkMode = Benchmark::Settings;
     bool benchmarkRequested = false;
     bool benchmarkSaved = false;

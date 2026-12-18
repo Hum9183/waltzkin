@@ -705,7 +705,8 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
     const D3D12_VIEWPORT viewport{
         float((w - fitted.width) / 2), float((h - fitted.height) / 2), float(fitted.width), float(fitted.height), 0, 1};
     enum class Pass { Schlick, Belcour, Depth, Solid };
-    enum class Stream { Original, Expanded, Indexed };
+    enum class Stream { Original, Expanded, Indexed, Clustered };
+    IndexedMesh clustered;
     const Stream standard = importedMesh.count ? Stream::Indexed : Stream::Original;
     Resource comparison; // Only the index benchmarks need a non-indexed baseline.
     auto renderScene = [&](List* cmd, UINT slot, UINT depthSlot, D3D12_VIEWPORT vp, ImageSize size,
@@ -727,8 +728,9 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                 const auto &pipeline = pass == Pass::Depth ? sharedDepth :
                                        pass == Pass::Solid ? sharedSolid : sharedLit[pass == Pass::Belcour];
                 cmd->SetPipelineState(pipeline.Get());
-                cmd->SetGraphicsRootShaderResourceView(5, importedMesh.faces->GetGPUVirtualAddress());
-                if (stream == Stream::Indexed) importedMesh.draw(cmd);
+                const auto &model = stream == Stream::Clustered ? clustered : importedMesh;
+                cmd->SetGraphicsRootShaderResourceView(5, model.faces->GetGPUVirtualAddress());
+                if (stream != Stream::Expanded) model.draw(cmd);
                 else {
                     geometry(cmd, comparison.Get(), sizeof(SharedVertex));
                     cmd->DrawInstanced(importedMesh.count, 1, 0, 0);
@@ -834,10 +836,31 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
             {"index-depth", Pass::Depth, Pass::Depth, Stream::Original, Stream::Indexed},
             {"index-solid", Pass::Solid, Pass::Solid, Stream::Original, Stream::Indexed},
             {"index-shared", Pass::Schlick, Pass::Schlick, Stream::Expanded, Stream::Indexed},
+            {"cluster", Pass::Schlick, Pass::Schlick, Stream::Indexed, Stream::Clustered},
+            {"cluster-depth", Pass::Depth, Pass::Depth, Stream::Indexed, Stream::Clustered},
         };
         const Pair &pair = pairs[static_cast<size_t>(benchmarkMode)];
         const bool compareIndex = pair.first != pair.second;
-        if (compareIndex) {
+        const bool reorder = pair.second == Stream::Clustered;
+        if (reorder) {
+            if (!importedMesh.count) return true;
+            try {
+                waltzkin::Mesh::IndexedGeometry data;
+                unsigned slot = 0;
+                for (const auto &source : cachedMeshes) {
+                    source->appendIndexed(data, slot);
+                    slot += static_cast<unsigned>(source->slots().size());
+                }
+                data.clusterTriangles();
+                clustered = importedMesh;
+                if (!gpuDevice.uploadBuffer(clustered.indices, data.indices.data(), UINT(data.indices.size() * sizeof(UINT)),
+                                            D3D12_RESOURCE_STATE_INDEX_BUFFER) ||
+                    !gpuDevice.uploadBuffer(clustered.faces, data.faces.data(), UINT(data.faces.size() * sizeof(waltzkin::Vec3)),
+                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) return true;
+            } catch (const std::bad_alloc &) {
+                return true;
+            }
+        } else if (compareIndex) {
             using Vertex = waltzkin::Mesh::RasterVertex;
             if (!importedMesh.count || importedMesh.count > UINT_MAX / sizeof(Vertex)) return true;
             try {
@@ -888,7 +911,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                 renderScene(cmd, outputSlot, 2, {0, 0, float(renderSize.width), float(renderSize.height), 0, 1},
                             renderSize, false, candidate ? pair.b : pair.a, candidate ? pair.second : pair.first, mark);
             };
-            bool identical = true;
+            UINT changed = 0, maxError = 0;
             if (compareIndex && pair.b != Pass::Depth) {
                 // Compare the two BGRA8 images outside the measured draws.
                 Commands check;
@@ -906,13 +929,20 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                     images[0].buffer->Unmap(0, &empty);
                     return false;
                 }
-                for (int y = 0; y < renderSize.height; ++y)
-                    if (memcmp(static_cast<BYTE*>(a) + y * images[0].pitch,
-                               static_cast<BYTE*>(b) + y * images[1].pitch, renderSize.width * 4)) identical = false;
+                for (int y = 0; y < renderSize.height; ++y) {
+                    auto *lhs = static_cast<BYTE*>(a) + y * images[0].pitch;
+                    auto *rhs = static_cast<BYTE*>(b) + y * images[1].pitch;
+                    for (int x = 0; x < renderSize.width * 4; x += 4) {
+                        if (!memcmp(lhs + x, rhs + x, 4)) continue;
+                        ++changed;
+                        for (int k = x; k < x + 4; ++k)
+                            maxError = std::max(maxError, UINT(std::abs(lhs[k] - rhs[k])));
+                    }
+                }
                 for (auto &img : images) img.buffer->Unmap(0, &empty);
             }
-            benchmarkSaved = identical && csv && gpu::benchmark(gpuDevice, csv, pair.mode, draw,
-                                                               importedMesh.unique);
+            benchmarkSaved = (reorder || !changed) && csv &&
+                gpu::benchmark(gpuDevice, csv, pair.mode, draw, importedMesh.unique, changed, maxError);
             csv.close();
             benchmarkSaved = benchmarkSaved && !csv.fail();
         }

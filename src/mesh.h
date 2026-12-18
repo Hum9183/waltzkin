@@ -16,6 +16,7 @@ public:
         std::vector<SharedVertex> vertices;
         std::vector<unsigned> indices;
         std::vector<Vec3> faces;
+        void clusterTriangles();
     };
     void appendIndexed(IndexedGeometry& out, unsigned firstSlot) const;
     void appendRasterVertices(std::vector<RasterVertex>& vertices, unsigned firstSlot) const;

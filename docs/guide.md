@@ -113,6 +113,10 @@ Start-Sleep -Seconds 4
 | `profiler index-depth` | Depth Only | 頂点共有で Depth Only |
 | `profiler index-solid` | 単色 PS | 頂点共有で単色 PS |
 | `profiler index-shared` | 面法線を分離、共有なし | 同じ形式で頂点共有 |
+| `profiler cluster` | 通常のインデックス順 | 頂点を共有する三角形を近くに配置 |
+| `profiler cluster-depth` | 通常の順で Depth Only | 並べ替えて Depth Only |
+
+`cluster` 系は不透明メッシュ専用で、両側とも頂点を共有します。`cluster` は Schlick ＋ Split-Sum を使い、計時前に BGRA8 の差が出た画素数と最大チャンネル差を CSV に記録します。差があっても計測を続けます。`cluster-depth` では画像比較を行わず、該当列のゼロは未計測を表します。[検証結果](research/ps5-performance.md#三角形の描画順)を参照してください。
 
 `index` 系は読み込んだ不透明メッシュ専用です。比較元 A は従来の非インデックス描画です。通常描画には Schlick ＋ Split-Sum を使い、カラー出力がある場合は計測前に A/B の全画素が一致することを確認します。CSV の `unique_vertices` は共有後の格納頂点数、`probe_vs` は実際の VS 実行回数です。[頂点共有の検証](research/ps5-performance.md#インデックスによる頂点共有)はオフスクリーンで行います。ビューポート、Shadow Map、通常の比較計測は静的メッシュにインデックス描画を使います。
 

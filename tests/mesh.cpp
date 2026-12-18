@@ -19,6 +19,25 @@ bool matches(const waltzkin::Mesh::IndexedGeometry& data, const std::vector<walt
 int main()
 {
     using namespace waltzkin;
+    // Cross a window boundary and verify the triangle permutation including winding and face IDs.
+    Mesh::IndexedGeometry trial;
+    trial.vertices.resize(512);
+    for (unsigned i = 0; i < 515; ++i) {
+        unsigned a = i * 37 % 512;
+        trial.indices.insert(trial.indices.end(), {a, (a+1)%512, (a+2)%512});
+        trial.faces.push_back({float(i), 0, 0});
+    }
+    const auto original = trial.indices;
+    trial.clusterTriangles();
+    if (trial.indices == original) return 23;
+    std::vector<bool> seenFaces(trial.faces.size());
+    for (size_t i = 0; i < trial.faces.size(); ++i) {
+        auto id = static_cast<size_t>(trial.faces[i].x);
+        if (id >= seenFaces.size() || seenFaces[id] || id / 256 != i / 256) return 24;
+        seenFaces[id] = true;
+        for (size_t j = 0; j < 3; ++j)
+            if (trial.indices[3*i+j] != original[3*id+j]) return 25;
+    }
     const std::filesystem::path root = "assimp-6.0.4/test/models";
     for (auto file : {"FBX/box.fbx", "OBJ/box.obj", "glTF2/BoxTextured-glTF/BoxTextured.gltf",
                       "glTF2/BoxTextured-glTF-Binary/BoxTextured.glb", "PLY/cube.ply"}) {

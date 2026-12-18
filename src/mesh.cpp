@@ -126,6 +126,53 @@ void Mesh::appendIndexed(IndexedGeometry& out, unsigned firstSlot) const
     }
 }
 
+// Benchmark heuristic: retain coarse BVH locality, then grow vertex-sharing
+// groups inside each window. The group sizes are not hardware guarantees.
+void Mesh::IndexedGeometry::clusterTriangles()
+{
+    constexpr unsigned window = 256, budget = 64;
+    std::vector<unsigned char> used(vertices.size());
+    for (size_t base = 0; base < faces.size(); base += window) {
+        const unsigned n = static_cast<unsigned>(std::min<size_t>(window, faces.size() - base));
+        unsigned ids[3 * window], touched[budget];
+        Vec3 normals[window];
+        bool emitted[window]{};
+        unsigned active = 0;
+        auto clear = [&] { while (active) used[touched[--active]] = 0; };
+        for (unsigned i = 0; i < n;) {
+            unsigned best = n, reuse = 0;
+            for (unsigned j = 0; j < n; ++j) {
+                if (emitted[j]) continue;
+                const auto *v = indices.data() + 3 * (base + j);
+                const unsigned score = used[v[0]] + used[v[1]] + used[v[2]];
+                if (active + 3 - score > budget) continue;
+                if (best == n || score > reuse) {
+                    best = j;
+                    reuse = score;
+                    if (!active || score == 3) break;
+                }
+            }
+            if (best == n) {
+                clear();
+                continue;
+            }
+            emitted[best] = true;
+            for (unsigned k = 0; k < 3; ++k) {
+                const unsigned id = indices[3 * (base + best) + k];
+                if (!used[id]) {
+                    touched[active++] = id;
+                    used[id] = 1;
+                }
+                ids[3 * i + k] = id;
+            }
+            normals[i++] = faces[base + best];
+        }
+        clear();
+        std::copy_n(ids, 3 * n, indices.begin() + 3 * base);
+        std::copy_n(normals, n, faces.begin() + base);
+    }
+}
+
 void Mesh::appendRasterVertices(std::vector<RasterVertex>& vertices, unsigned firstSlot) const
 {
     for (const auto& tri : triangles) {
