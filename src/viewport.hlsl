@@ -502,8 +502,12 @@ cbuffer Trace : register(b4) {
     float4 previousRotation;
     float2 previousScale;
     float2 screenSize;
-    uint stride;
+    float2 gridSize;
 };
+
+int2 surfacePixel(int2 cell) {
+    return int2((cell + .5) * (screenSize / gridSize));
+}
 
 float3 viewSpace(float3 v) {
     float sy = rotation.x, cy = rotation.y, sp = rotation.z, cp = rotation.w;
@@ -513,7 +517,7 @@ float3 viewSpace(float3 v) {
 float3 eyePosition(float2 uv, float z) { return float3((uv * float2(2, -2) + float2(-1, 1)) * rayScale, 1) * z; }
 // The alpha channel is hit coverage. Replace that portion of the split-sum estimate.
 float4 tracePS(Vertex input) : SV_TARGET {
-    int2 pixel = min(int2(input.position.xy) * int(stride) + int(stride / 2), int2(screenSize) - 1);
+    int2 pixel = surfacePixel(int2(input.position.xy));
     float4 g = geom.Load(int3(pixel, 0));
     if (g.w <= 0)
         return 0;
@@ -538,7 +542,7 @@ float4 tracePS(Vertex input) : SV_TARGET {
     const float diskBlend = 0.5 * (1.0 + stretchedView.z);
     const float smithView = sqrt(alphaSquared + (1.0 - alphaSquared) * nv * nv);
 
-    uint seed = (pixel.x + pixel.y * 1920u) ^ ((frameId + 1) * 0x9e3779b9u);
+    uint seed = (pixel.x + pixel.y * uint(screenSize.x)) ^ ((frameId + 1) * 0x9e3779b9u);
     seed ^= seed >> 16;
     seed *= 0x7feb352du;
     seed ^= seed >> 15;
@@ -616,7 +620,7 @@ struct Result {
 Result filterPS(Vertex input) {
     Result result = (Result)0;
     int2 xy = int2(input.position.xy);
-    int2 center = min(xy * int(stride) + int(stride / 2), int2(screenSize) - 1);
+    int2 center = surfacePixel(xy);
     float4 g = geom.Load(int3(center, 0));
     if (g.w == 0)
         return result;
@@ -624,9 +628,9 @@ Result filterPS(Vertex input) {
     float sum = 0;
     [unroll] for (int y = -2; y <= 2; y++)[unroll] for (int x = -2; x <= 2; x++) {
         int2 at = xy + int2(x, y);
-        if (any(at < 0) || any(at * int(stride) >= int2(screenSize)))
+        if (any(at < 0) || any(at >= int2(gridSize)))
             continue;
-        float4 other = geom.Load(int3(min(at * int(stride) + int(stride / 2), int2(screenSize) - 1), 0));
+        float4 other = geom.Load(int3(surfacePixel(at), 0));
         float w = exp2(-.5 * (x * x + y * y) - 60 * abs(g.w - other.w) - 32 * saturate(1 - dot(g.xyz, other.xyz)));
         total += w * traced.Load(int3(at, 0));
         sum += w;
@@ -647,7 +651,7 @@ Result filterPS(Vertex input) {
     float2 st = .5 + v.xy * float2(.5, -.5) / (previousScale * v.z);
     if (any(st <= 0) || any(st >= 1))
         return result;
-    int2 oldPixel = int2(st * screenSize / stride);
+    int2 oldPixel = int2(st * gridSize);
     float4 old = previousGeometry.Load(int3(oldPixel, 0));
     if (abs(old.w - v.z) < .006 * v.z && dot(old.xyz, g.xyz) > .96) {
         float4 previous = history.Load(int3(oldPixel, 0));
@@ -661,8 +665,9 @@ float4 resolvePS(Vertex input) : SV_TARGET {
     int3 coord = int3(int2(input.uv * screenSize), 0);
     if (geom.Load(coord).w == 0)
         discard;
-    float2 extent = ceil(screenSize / stride);
-    float2 coordHalf = clamp(input.uv * screenSize / stride, .5, extent - .5);
-    float4 r = filtered.SampleLevel(lutSampler, coordHalf / ceil(screenSize * .5), 0);
+    uint width, height;
+    filtered.GetDimensions(width, height);
+    float2 gridCoord = clamp(input.uv * gridSize, .5, gridSize - .5);
+    float4 r = filtered.SampleLevel(lutSampler, gridCoord / float2(width, height), 0);
     return display(baseColorBuffer.Load(coord) + (1 - r.w) * specBuffer.Load(coord) + r.xyz);
 }

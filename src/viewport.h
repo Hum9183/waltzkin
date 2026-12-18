@@ -69,6 +69,7 @@ class Viewport
     enum class Benchmark { Settings, Depth, Solid, DepthSolid, Index, IndexDepth, IndexSolid, IndexShared, Cluster, ClusterDepth, Ssr, SsrOrbit };
     Benchmark benchmarkMode = Benchmark::Settings;
     bool selfReflection = false;
+    ImageSize reflectionGrid() const { return selfReflection ? reflections.grid : ImageSize{}; }
     bool accumulatingReflections() const { return selfReflection && reflections.stableFrames < 48; }
     bool benchmarkRequested = false;
     bool benchmarkSaved = false;
@@ -111,8 +112,8 @@ class Viewport
         Resource maps[8], depth;
         ImageSize size{};
         UINT sample{}, lighting{}, stableFrames{};
-        float lastView[13]{};
-        UINT stride{};
+        float lastView[14]{};
+        ImageSize grid{};
         float material[8]{};
         bool shadows{};
     } reflections;

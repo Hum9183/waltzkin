@@ -150,7 +150,7 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
     params[6].DescriptorTable = {1, &reflectionRange};
     params[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     params[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[7].Constants = {4, 0, 13};
+    params[7].Constants = {4, 0, 14};
     D3D12_ROOT_SIGNATURE_DESC signature{8, params, 4, samplers,
                                         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
     Ptr<ID3DBlob> blob;
@@ -660,6 +660,15 @@ bool Readback::save(ImageSize desc, const std::filesystem::path &path) const
     out.close();
     return static_cast<bool>(out);
 }
+// Keep the target aspect ratio, including for portrait and ultrawide output.
+static ImageSize traceGrid(ImageSize size, bool close)
+{
+    const int step = close ? 4 : 2;
+    const ImageSize limit{1920 / step, 1080 / step};
+    if (size.width > 1920 || size.height > 1080) return fitImage(size, limit);
+    return {(size.width + step - 1) / step, (size.height + step - 1) / step};
+}
+
 bool Viewport::prepareReflections(ImageSize size)
 {
     if (size == reflections.size) return true;
@@ -668,9 +677,10 @@ bool Viewport::prepareReflections(ImageSize size)
     next.size = size;
     if (!gpuDevice.texture(next.depth, size.width, size.height, DXGI_FORMAT_D32_FLOAT,
                             D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return false;
+    const auto capacity = traceGrid(size, false);
     for (UINT i = 0; i < 8; ++i) {
-        const UINT width = i < 3 ? size.width : (size.width + 1) / 2;
-        const UINT height = i < 3 ? size.height : (size.height + 1) / 2;
+        const UINT width = i < 3 ? size.width : capacity.width;
+        const UINT height = i < 3 ? size.height : capacity.height;
         if (!gpuDevice.texture(next.maps[i], width, height, (i == 1 || i == 2) ? lightFormat : halfFormat,
                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
             return false;
@@ -810,17 +820,18 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                             dz = currentEye[2] - bounds[2];
                 const float coverage =
                     bounds[3] / std::max(.0001f, currentView[14] * std::sqrt(dx * dx + dy * dy + dz * dz));
-                const UINT step = coverage > 1.2f ? 4u : 2u;
-                if (step != reflections.stride) reflections.sample = 0;
-                reflections.stride = step;
+                const auto grid = traceGrid(renderSize, coverage > 1.2f);
+                if (grid != reflections.grid) reflections.sample = 0;
+                reflections.grid = grid;
                 const UINT phase = reflections.sample & 1;
                 cmd->SetGraphicsRootDescriptorTable(6, srv.gpu(traceStart + 7 * phase));
                 auto *constants = reflections.lastView;
                 memcpy(constants, &reflections.sample, sizeof(UINT));
                 constants[10] = float(renderSize.width);
                 constants[11] = float(renderSize.height);
-                memcpy(constants + 12, &step, sizeof(UINT));
-                cmd->SetGraphicsRoot32BitConstants(7, 13, constants, 0);
+                constants[12] = float(grid.width);
+                constants[13] = float(grid.height);
+                cmd->SetGraphicsRoot32BitConstants(7, 14, constants, 0);
                 memcpy(constants + 1, currentEye, 12);
                 memcpy(constants + 4, currentView, 16);
                 memcpy(constants + 8, currentView + 13, 8);
@@ -836,8 +847,6 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                 importedMesh.draw(cmd);
                 for (UINT i = 0; i < 3; ++i)
                     transition(cmd, maps[i].Get(), rt, read);
-                const ImageSize grid{(renderSize.width + int(step) - 1) / int(step),
-                                     (renderSize.height + int(step) - 1) / int(step)};
                 area(cmd, {0, 0, float(grid.width), float(grid.height), 0, 1}, grid);
                 const UINT now = 4 + phase * 2;
                 transition(cmd, maps[3].Get(), read, rt);
@@ -1125,11 +1134,14 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                 if (pair.b == Pass::Ssr) {
                     void *raw{};
                     if (FAILED(surface.buffer->Map(0, nullptr, &raw))) return false;
-                    const UINT step = reflections.stride;
-                    for (UINT y = step / 2; y < 1080; y += step) {
+                    const auto grid = reflections.grid;
+                    for (int j = 0; j < grid.height; ++j) {
+                        const int y = (2 * j + 1) * renderSize.height / (2 * grid.height);
                         auto *row = reinterpret_cast<const uint16_t *>(static_cast<BYTE *>(raw) + surface.pitch * y);
-                        for (UINT x = step / 2; x < 1920; x += step)
+                        for (int i = 0; i < grid.width; ++i) {
+                            const int x = (2 * i + 1) * renderSize.width / (2 * grid.width);
                             targets += row[x * 4 + 3] != 0;
+                        }
                     }
                     surface.buffer->Unmap(0, &empty);
                 }

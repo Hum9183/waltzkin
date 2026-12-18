@@ -363,7 +363,7 @@ IndirectSample indirectSobolSample(unsigned index, std::uint32_t pixelSeed, unsi
 constexpr float defaultVerticalFov = 50.0f;
 constexpr ImageSize defaultRenderSize{900, 900};
 constexpr int minRenderDimension = 16;
-constexpr int maxRenderDimension = 1920;
+constexpr int maxRenderDimension = 4096;
 float verticalFov = defaultVerticalFov;
 ImageSize renderSize = defaultRenderSize;
 float yaw = pi, pitch = 0, distanceToSphere = 9.0f;
@@ -2569,7 +2569,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         const Camera camera = currentCamera();
         const bool imported = !assets.meshes.empty();
         auto supportsReflection = [&] {
-            return renderSize.width <= 1920 && renderSize.height <= 1080 && imported && spheres.size() == 1 && spheres[0].material.metallic == 1.f &&
+            return imported && spheres.size() == 1 && spheres[0].material.metallic == 1.f &&
                    !rasterBelcour && specularIblMode == SpecularIblMode::SplitSum &&
                    lighting.direct.enabled() && directSpecularDebugMask() == 7u;
         };
@@ -2945,7 +2945,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     ImGui::BeginDisabled(!supportsReflection());
                     ImGui::Checkbox("Self Reflection (SSR)", &selfReflection);
                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                        ImGui::SetTooltip("Up to 1920x1080. Single-slot metal mesh, Schlick, Split-Sum, directional light, default BRDF.");
+                        ImGui::SetTooltip("Single-slot metal mesh, Schlick, Split-Sum, directional light, default BRDF.");
                     ImGui::EndDisabled();
                     if (lookdevTreeNode(Section::rasterMetal, "Metal")) {
                         int fresnel = rasterBelcour ? 1 : 0;
@@ -3268,7 +3268,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                   << " mask=" << std::hex << visibleComponents << std::dec
                   << " exposure=" << exposureEV << " exposureenabled=" << exposureEnabled << " knee=" << knee
                   << " softclip=" << softClip << " selected=" << selectedSphere << " bounces=" << interObjectBounces
-                  << " ssr=" << viewport.selfReflection << " ssrAccumulating=" << viewport.accumulatingReflections() << " rasterfresnel=" << (rasterBelcour ? "belcour" : "schlick")
+                  << " ssr=" << viewport.selfReflection << " ssrAccumulating=" << viewport.accumulatingReflections()
+                  << " ssrGrid=" << viewport.reflectionGrid().width << 'x' << viewport.reflectionGrid().height
+                  << " rasterfresnel=" << (rasterBelcour ? "belcour" : "schlick")
                   << " metalms=" << metalScatteringIds[static_cast<int>(metalScattering)]
                   << " metalfresnel=" << (metalFresnel == waltzkin::MetalFresnel::Exact ? "exact" : "approx")
                   << " shadows=" << shadowsEnabled << " skybox=" << skyboxVisible
