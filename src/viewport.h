@@ -66,7 +66,7 @@ class Viewport
 
     void shutdownUI();
     gpu::Profiler profiler;
-    enum class Benchmark { Settings, Depth, Solid, DepthSolid };
+    enum class Benchmark { Settings, Depth, Solid, DepthSolid, Index, IndexDepth, IndexSolid, IndexShared };
     Benchmark benchmarkMode = Benchmark::Settings;
     bool benchmarkRequested = false;
     bool benchmarkSaved = false;
@@ -100,6 +100,12 @@ class Viewport
     bool waitIdle() const;
     bool initPipelines(const std::filesystem::path &);
     gpu::Ptr<ID3D12RootSignature> root;
+    struct IndexTrial {
+        Resource vertices, indices, faces, expanded;
+        UINT unique{};
+        bool prepare(const gpu::Device &, const MeshList &, UINT count);
+    } trial;
+    Pipeline sharedLit, sharedDepth, sharedSolid;
     Pipeline depthOnly[2], solid[2];
     Pipeline background, outline, shadow, balls[2], models[2];
     Resource mesh, importedBuffer, depth, shadowMap, sphere;

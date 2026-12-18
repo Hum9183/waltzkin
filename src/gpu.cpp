@@ -137,7 +137,7 @@ bool Device::staticTexture(UINT w, UINT h, UINT layers, DXGI_FORMAT format, cons
            cmd.begin(device.Get()) && upload(cmd.list.Get(), out.Get(), data, staging) && cmd.submit(queue.Get()) &&
            cmd.wait();
 }
-bool Device::vertices(Resource &out, const void *src, UINT size) const
+bool Device::uploadBuffer(Resource &out, const void *src, UINT size, D3D12_RESOURCE_STATES state) const
 {
     Commands cmd;
     Resource staging;
@@ -150,8 +150,7 @@ bool Device::vertices(Resource &out, const void *src, UINT size) const
     memcpy(data, src, size);
     staging->Unmap(0, nullptr);
     cmd.list->CopyBufferRegion(out.Get(), 0, staging.Get(), 0, size);
-    transition(cmd.list.Get(), out.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-               D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+    transition(cmd.list.Get(), out.Get(), D3D12_RESOURCE_STATE_COPY_DEST, state);
     return cmd.submit(queue.Get()) && cmd.wait();
 }
 bool Device::readback(List *list, ID3D12Resource *source, Resource &out, UINT &pitch) const

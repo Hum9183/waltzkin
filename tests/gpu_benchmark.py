@@ -30,11 +30,19 @@ def read_run(path):
             if "probe_vs" in row:
                 for counter in ("vertices", "vs", "ps"):
                     times[variant + "_" + counter] = int(row["probe_" + counter])
-                if (mode, variant) in (("depth", "B"), ("depth-solid", "A")) and times[variant + "_ps"]:
+                depth_only = mode == "index-depth" or (mode, variant) in (("depth", "B"), ("depth-solid", "A"))
+                if depth_only and times[variant + "_ps"]:
                     raise ValueError(f"{path}: unexpected depth-only pixel shader invocations")
+            if mode.startswith("index"):
+                unique = int(row["unique_vertices"])
+                if not 0 < unique <= times[variant + "_vertices"] or unique != int(rows[0]["unique_vertices"]):
+                    raise ValueError(f"{path}: invalid unique vertex count")
+                times["unique"] = unique
             times[variant] = bg + opaque
             times[variant + "_bg"] = bg
             times[variant + "_opaque"] = opaque
+        if "unique" in times and times["A_vertices"] != times["B_vertices"]:
+            raise ValueError(f"{path}: index comparison changed the input corner count")
         times["delta"] = times["B"] - times["A"]
         times["opaque_delta"] = times["B_opaque"] - times["A_opaque"]
         pairs.append(times)
@@ -46,6 +54,11 @@ def summarize(paths):
     if len({run[0]["mode"] for run in runs}) != 1:
         raise ValueError("Use only runs of the same benchmark mode")
     print("Mode:", runs[0][0]["mode"])
+    if "unique" in runs[0][0]:
+        counts = {run[0]["unique"] for run in runs}
+        if len(counts) != 1:
+            raise ValueError("Different unique vertex counts")
+        print("Unique vertices:", counts.pop())
     for variant in "AB":
         probes = [(run[0][variant + "_vertices"], run[0][variant + "_vs"], run[0][variant + "_ps"])
                   for run in runs if variant + "_vs" in run[0]]

@@ -544,8 +544,13 @@ void pollAutomation(HWND window)
         args >> op;
         if (op == "on" || op == "off") valid = setProfiling(window, op == "on");
         else if (op == "reset") viewport.profiler.reset();
-        else if (op == "benchmark" || op == "depth" || op == "solid" || op == "depth-solid") {
-            viewport.benchmarkMode = op == "depth" ? Viewport::Benchmark::Depth :
+        else if (op == "benchmark" || op == "depth" || op == "solid" || op == "depth-solid" ||
+                 op == "index" || op == "index-depth" || op == "index-solid" || op == "index-shared") {
+            viewport.benchmarkMode = op == "index" ? Viewport::Benchmark::Index :
+                                     op == "index-depth" ? Viewport::Benchmark::IndexDepth :
+                                     op == "index-solid" ? Viewport::Benchmark::IndexSolid :
+                                     op == "index-shared" ? Viewport::Benchmark::IndexShared :
+                                     op == "depth" ? Viewport::Benchmark::Depth :
                                      op == "solid" ? Viewport::Benchmark::Solid :
                                      op == "depth-solid" ? Viewport::Benchmark::DepthSolid : Viewport::Benchmark::Settings;
             valid = renderMode == RenderMode::Rasterization && !viewport.profiler.enabled() &&

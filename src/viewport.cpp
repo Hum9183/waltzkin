@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <iterator>
+#include <unordered_map>
+#include <string_view>
 #include <type_traits>
 #include <cstdint>
 #include <cmath>
@@ -21,6 +23,11 @@
 using namespace gpu;
 namespace
 {
+struct SharedVertex {
+    waltzkin::Vec3 position, normal;
+    UINT slot;
+};
+static_assert(sizeof(SharedVertex) == 28);
 constexpr UINT textureCount = 11;
 constexpr UINT outputSlot = 2 * frameCount;
 constexpr UINT imguiStart = frameCount * textureCount;
@@ -130,7 +137,7 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
         s.MaxLOD = D3D12_FLOAT32_MAX;
     }
     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, textureCount, 0, 0, 0};
-    D3D12_ROOT_PARAMETER params[5]{};
+    D3D12_ROOT_PARAMETER params[6]{};
     for (UINT i = 0; i < 4; i++) {
         params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[i].Descriptor.ShaderRegister = i;
@@ -138,7 +145,10 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
     params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[4].DescriptorTable = {1, &range};
     params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    D3D12_ROOT_SIGNATURE_DESC signature{5, params, 4, samplers,
+    params[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[5].Descriptor.ShaderRegister = textureCount;
+    params[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC signature{6, params, 4, samplers,
                                         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
     Ptr<ID3DBlob> blob;
     if (FAILED(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)) ||
@@ -150,18 +160,22 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
         {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, normal)},
         {"NORMAL", 1, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, geometric)},
         {"BLENDINDICES", 0, DXGI_FORMAT_R32_UINT, 0, offsetof(Vertex, slot)}};
+    const D3D12_INPUT_ELEMENT_DESC sharedAttributes[]{
+        attributes[0], attributes[1], {"BLENDINDICES", 0, DXGI_FORMAT_R32_UINT, 0, offsetof(SharedVertex, slot)}};
+    const D3D_SHADER_MACRO faces[]{{"FACE_BUFFER", "1"}, {nullptr, nullptr}};
     const D3D_SHADER_MACRO defines[]{{"BELCOUR", "1"}, {nullptr, nullptr}};
-    auto compile = [&](const char *name, const char *target, Ptr<ID3DBlob> &output, bool metal = false) {
+    auto compile = [&](const char *name, const char *target, Ptr<ID3DBlob> &output, const D3D_SHADER_MACRO *macros = nullptr) {
         Ptr<ID3DBlob> errors;
-        HRESULT hr = D3DCompileFromFile(shader.c_str(), metal ? defines : nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        HRESULT hr = D3DCompileFromFile(shader.c_str(), macros, D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                         name, target, 0, 0, &output, &errors);
         if (errors) OutputDebugStringA(static_cast<const char *>(errors->GetBufferPointer()));
         return SUCCEEDED(hr);
     };
-    Ptr<ID3DBlob> vs, ps, sphereVS, importedVS, lit, metal, shadowVS, outlinePS, solidPS;
+    Ptr<ID3DBlob> vs, ps, sphereVS, importedVS, lit, metal, shadowVS, outlinePS, solidPS, sharedVS, facePS;
     if (!compile("vs", "vs_5_0", vs) || !compile("ps", "ps_5_0", ps) || !compile("sphereVS", "vs_5_0", sphereVS) ||
         !compile("importedVS", "vs_5_0", importedVS) || !compile("spherePS", "ps_5_0", lit) ||
-        !compile("spherePS", "ps_5_0", metal, true) || !compile("shadowVS", "vs_5_0", shadowVS) ||
+        !compile("spherePS", "ps_5_0", metal, defines) || !compile("shadowVS", "vs_5_0", shadowVS) ||
+        !compile("sharedVS", "vs_5_0", sharedVS) || !compile("spherePS", "ps_5_0", facePS, faces) ||
         !compile("solidPS", "ps_5_0", solidPS) || !compile("outlinePS", "ps_5_0", outlinePS))
         return false;
     auto make = [&](Pipeline &result, const Ptr<ID3DBlob> &vertex, const Ptr<ID3DBlob> &pixel, UINT inputs) {
@@ -179,7 +193,7 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
         desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
         desc.RasterizerState.DepthClipEnable = TRUE;
         if (inputs) {
-            desc.InputLayout = {attributes, inputs};
+            desc.InputLayout = {inputs == 3 ? sharedAttributes : attributes, inputs};
             desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
             desc.DepthStencilState.DepthEnable = TRUE;
             desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
@@ -190,7 +204,8 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
         return SUCCEEDED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&result)));
     };
     return make(background, vs, ps, 0) && make(outline, vs, outlinePS, 0) && make(shadow, shadowVS, {}, 4) &&
-           make(depthOnly[0], sphereVS, {}, 1) && make(depthOnly[1], importedVS, {}, 4) &&
+           make(sharedLit, sharedVS, facePS, 3) && make(sharedDepth, sharedVS, {}, 3) &&
+           make(sharedSolid, sharedVS, solidPS, 3) && make(depthOnly[0], sphereVS, {}, 1) && make(depthOnly[1], importedVS, {}, 4) &&
            make(solid[0], sphereVS, solidPS, 1) && make(solid[1], importedVS, solidPS, 4) &&
            make(balls[0], sphereVS, lit, 1) && make(balls[1], sphereVS, metal, 1) &&
            make(models[0], importedVS, lit, 4) && make(models[1], importedVS, metal, 4);
@@ -247,7 +262,8 @@ bool Viewport::initialize(HWND window, HWND controls, const std::filesystem::pat
         }
     }
     meshVertexCount = static_cast<UINT>(vertices.size());
-    if (!gpuDevice.vertices(mesh, vertices.data(), meshVertexCount * sizeof(waltzkin::Vec3))) return false;
+    if (!gpuDevice.uploadBuffer(mesh, vertices.data(), meshVertexCount * sizeof(waltzkin::Vec3),
+                                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)) return false;
     constexpr auto lobeLayerCount = [] {
         int count = 0;
         for (int lobes : indirect::specularLobeCounts)
@@ -405,6 +421,50 @@ bool Viewport::prepareEnvironment(const Environment &skybox, const std::filesyst
     return true;
 }
 
+// Only allocate the additional streams on demand. Keep the BVH triangle order
+// so PrimitiveID addresses the original face normals and preserves depth ties.
+bool Viewport::IndexTrial::prepare(const Device &device, const MeshList &sources, UINT count)
+{
+    if (unique) return true;
+    if (!count) return false;
+    try {
+        std::vector<waltzkin::Mesh::RasterVertex> corners;
+        corners.reserve(count);
+        UINT slot = 0;
+        for (const auto &source : sources) {
+            source->appendRasterVertices(corners, slot);
+            slot += static_cast<UINT>(source->slots().size());
+        }
+        std::vector<SharedVertex> stream, compact;
+        std::vector<UINT> ids;
+        std::vector<waltzkin::Vec3> geometric;
+        stream.reserve(count);
+        ids.reserve(count);
+        geometric.reserve(count / 3);
+        // Views point into the reserved stream. Compare exact bytes, including normal and slot seams.
+        std::unordered_map<std::string_view, UINT> lookup;
+        for (const auto &v : corners) {
+            if (stream.size() % 3 == 0) geometric.push_back(v.geometric);
+            stream.push_back({v.position, v.normal, v.slot});
+            std::string_view key(reinterpret_cast<const char *>(&stream.back()), sizeof(SharedVertex));
+            auto entry = lookup.emplace(key, static_cast<UINT>(compact.size()));
+            if (entry.second) compact.push_back(stream.back());
+            ids.push_back(entry.first->second);
+        }
+        auto upload = [&](Resource &target, const auto &data, D3D12_RESOURCE_STATES state) {
+            return device.uploadBuffer(target, data.data(), static_cast<UINT>(data.size() * sizeof(data[0])), state);
+        };
+        if (!upload(vertices, compact, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) ||
+            !upload(expanded, stream, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) ||
+            !upload(indices, ids, D3D12_RESOURCE_STATE_INDEX_BUFFER) ||
+            !upload(faces, geometric, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) return false;
+        unique = static_cast<UINT>(compact.size());
+        return true;
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+}
+
 bool Viewport::setMeshes(const MeshList &sources)
 {
     if (sources == cachedMeshes) return true;
@@ -427,7 +487,8 @@ bool Viewport::setMeshes(const MeshList &sources)
             firstSlot += static_cast<unsigned>(source->slots().size());
         }
 
-        if (!gpuDevice.vertices(buffer, vertices.data(), static_cast<UINT>(count * sizeof(Vertex)))) return false;
+        if (!gpuDevice.uploadBuffer(buffer, vertices.data(), static_cast<UINT>(count * sizeof(Vertex)),
+                                    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)) return false;
     }
     if (count && !shadowMap) {
         if (!gpuDevice.texture(shadowMap, shadowSize, shadowSize, DXGI_FORMAT_R32_TYPELESS,
@@ -441,6 +502,7 @@ bool Viewport::setMeshes(const MeshList &sources)
     if (!waitIdle()) return false;
     shadowValid = false;
     if (profiler.enabled()) profiler.reset();
+    trial = {};
     cachedMeshes = sources;
     importedBuffer = std::move(buffer);
     importedVertexCount = static_cast<UINT>(count);
@@ -680,8 +742,9 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
     const D3D12_VIEWPORT viewport{
         float((w - fitted.width) / 2), float((h - fitted.height) / 2), float(fitted.width), float(fitted.height), 0, 1};
     enum class Pass { Schlick, Belcour, Depth, Solid };
+    enum class Stream { Original, Expanded, Indexed };
     auto renderScene = [&](List* cmd, UINT slot, UINT depthSlot, D3D12_VIEWPORT vp, ImageSize size,
-                           bool showOutline, Pass pass, auto afterBackground) {
+                           bool showOutline, Pass pass, Stream stream, auto afterBackground) {
         auto color = rtv.cpu(slot);
         const float black[4]{};
         cmd->ClearRenderTargetView(color, black, 0, nullptr);
@@ -696,11 +759,24 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
             if (pass == Pass::Depth) cmd->OMSetRenderTargets(0, nullptr, FALSE, &z);
             else cmd->OMSetRenderTargets(1, &color, FALSE, &z);
             bool imported = importedVertexCount != 0;
-            const auto& pipeline = pass == Pass::Depth ? depthOnly[imported] :
+            const bool separateFaces = stream != Stream::Original;
+            const auto& pipeline = separateFaces ? (pass == Pass::Depth ? sharedDepth :
+                                                     pass == Pass::Solid ? sharedSolid : sharedLit) :
+                                   pass == Pass::Depth ? depthOnly[imported] :
                                    pass == Pass::Solid ? solid[imported] :
                                    (imported ? models : balls)[pass == Pass::Belcour];
             cmd->SetPipelineState(pipeline.Get());
-            if (imported) {
+            if (separateFaces) {
+                const bool indexed = stream == Stream::Indexed;
+                cmd->SetGraphicsRootShaderResourceView(5, trial.faces->GetGPUVirtualAddress());
+                geometry(cmd, indexed ? trial.vertices.Get() : trial.expanded.Get(), sizeof(SharedVertex));
+                if (indexed) {
+                    const D3D12_INDEX_BUFFER_VIEW ib{trial.indices->GetGPUVirtualAddress(),
+                                                   UINT(importedVertexCount * sizeof(UINT)), DXGI_FORMAT_R32_UINT};
+                    cmd->IASetIndexBuffer(&ib);
+                    cmd->DrawIndexedInstanced(importedVertexCount, 1, 0, 0, 0);
+                } else cmd->DrawInstanced(importedVertexCount, 1, 0, 0);
+            } else if (imported) {
                 geometry(cmd, importedBuffer.Get(), sizeof(waltzkin::Mesh::RasterVertex));
                 cmd->DrawInstanced(importedVertexCount, 1, 0, 0);
             } else {
@@ -718,7 +794,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
     };
     auto drawScene = [&](UINT slot, UINT depthSlot, D3D12_VIEWPORT vp, ImageSize size, bool showOutline) {
         renderScene(list, slot, depthSlot, vp, size, showOutline, fits ? Pass::Belcour : Pass::Schlick,
-                    [&] { profiler.endPass(Profiler::Background); });
+                    Stream::Original, [&] { profiler.endPass(Profiler::Background); });
     };
     Resource output, outputDepth;
     Readback image, snapshot;
@@ -781,13 +857,26 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
     if ((capture || imagePath) && !frame.commands.wait()) return false;
     if (benchmarkRequested && raster && !profiler.enabled() && !capture && !imagePath) {
         // The normal draw has populated the shadow cache and candidate constants.
-        // Diagnostic pairs isolate the opaque pass while keeping the camera VS and vertex stream.
+        // IndexShared compares identical layouts and shaders, varying only vertex reuse.
         const bool settingsPair = benchmarkMode == Benchmark::Settings;
-        const Pass firstPass = benchmarkMode == Benchmark::DepthSolid ? Pass::Depth : Pass::Schlick;
-        const Pass secondPass = settingsPair ? (fits ? Pass::Belcour : Pass::Schlick) :
-                                benchmarkMode == Benchmark::Depth ? Pass::Depth : Pass::Solid;
-        const char* mode = settingsPair ? "settings" : benchmarkMode == Benchmark::Depth ? "depth" :
-                           benchmarkMode == Benchmark::Solid ? "solid" : "depth-solid";
+        struct Pair {
+            const char* mode;
+            Pass a, b;
+            Stream first = Stream::Original, second = Stream::Original;
+        };
+        const Pair pairs[]{
+            {"settings", Pass::Schlick, fits ? Pass::Belcour : Pass::Schlick},
+            {"depth", Pass::Schlick, Pass::Depth},
+            {"solid", Pass::Schlick, Pass::Solid},
+            {"depth-solid", Pass::Depth, Pass::Solid},
+            {"index", Pass::Schlick, Pass::Schlick, Stream::Original, Stream::Indexed},
+            {"index-depth", Pass::Depth, Pass::Depth, Stream::Original, Stream::Indexed},
+            {"index-solid", Pass::Solid, Pass::Solid, Stream::Original, Stream::Indexed},
+            {"index-shared", Pass::Schlick, Pass::Schlick, Stream::Expanded, Stream::Indexed},
+        };
+        const Pair &pair = pairs[static_cast<size_t>(benchmarkMode)];
+        const bool indexed = pair.second == Stream::Indexed;
+        if (indexed && !trial.prepare(gpuDevice, cachedMeshes, importedVertexCount)) return true;
         if (!frame.commands.wait()) return false;
         Resource baseline;
         if (gpuDevice.buffer(baseline, alignConstant(sceneConstantCount * 16), D3D12_HEAP_TYPE_UPLOAD) &&
@@ -812,9 +901,33 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                 cmd->SetGraphicsRootDescriptorTable(4, srv.gpu(display.index * textureCount));
                 cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 renderScene(cmd, outputSlot, 2, {0, 0, float(renderSize.width), float(renderSize.height), 0, 1},
-                            renderSize, false, candidate ? secondPass : firstPass, mark);
+                            renderSize, false, candidate ? pair.b : pair.a, candidate ? pair.second : pair.first, mark);
             };
-            benchmarkSaved = csv && gpu::benchmark(gpuDevice, csv, mode, draw);
+            bool identical = true;
+            if (indexed && pair.b != Pass::Depth) {
+                // Compare the two BGRA8 images outside the measured draws.
+                Commands check;
+                Readback images[2];
+                if (!check.begin(gpuDevice.device.Get())) return false;
+                for (int i = 0; i < 2; ++i) {
+                    draw(check.list.Get(), i != 0, [] {});
+                    if (!gpuDevice.readback(check.list.Get(), output.Get(), images[i].buffer, images[i].pitch))
+                        return false;
+                }
+                if (!check.submit(gpuDevice.queue.Get()) || !check.wait()) return false;
+                void *a{}, *b{};
+                if (FAILED(images[0].buffer->Map(0, nullptr, &a))) return false;
+                if (FAILED(images[1].buffer->Map(0, nullptr, &b))) {
+                    images[0].buffer->Unmap(0, &empty);
+                    return false;
+                }
+                for (int y = 0; y < renderSize.height; ++y)
+                    if (memcmp(static_cast<BYTE*>(a) + y * images[0].pitch,
+                               static_cast<BYTE*>(b) + y * images[1].pitch, renderSize.width * 4)) identical = false;
+                for (auto &img : images) img.buffer->Unmap(0, &empty);
+            }
+            benchmarkSaved = identical && csv && gpu::benchmark(gpuDevice, csv, pair.mode, draw,
+                                                               indexed ? trial.unique : 0);
             csv.close();
             benchmarkSaved = benchmarkSaved && !csv.fail();
         }

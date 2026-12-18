@@ -48,7 +48,7 @@ struct Device {
                  D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE, UINT layers = 1, UINT mips = 1) const;
     bool upload(List *, ID3D12Resource *, const Pixels *, Resource &staging) const;
     bool staticTexture(UINT w, UINT h, UINT layers, DXGI_FORMAT, const Pixels *, Resource &, UINT mips = 1) const;
-    bool vertices(Resource &, const void *, UINT) const;
+    bool uploadBuffer(Resource &, const void *, UINT, D3D12_RESOURCE_STATES) const;
     bool readback(List *, ID3D12Resource *, Resource &, UINT &pitch) const;
 };
 } // namespace gpu

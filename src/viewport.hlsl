@@ -182,6 +182,10 @@ float4 solidPS() : SV_TARGET {
     return float4(0.5, 0.5, 0.5, 1.0);
 }
 
+MeshVertex sharedVS(float3 position : POSITION, float3 normal : NORMAL, uint slot : BLENDINDICES) {
+    return projectVertex(position, normal, slot);
+}
+
 MeshVertex importedVS(float3 position : POSITION, float3 normal : NORMAL, float3 geometric : NORMAL1,
                       uint slot : BLENDINDICES) {
     MeshVertex output = projectVertex(position, normal, slot);
@@ -326,7 +330,13 @@ float2 sampleDielectricAlbedo(float cosine, float roughness, float ior) {
     return lerp(a, b, slice - low);
 }
 
+#ifdef FACE_BUFFER
+StructuredBuffer<float3> faceNormals : register(t11);
+float4 spherePS(MeshVertex input, uint faceIndex : SV_PrimitiveID) : SV_TARGET {
+    input.geometric = faceNormals[faceIndex];
+#else
 float4 spherePS(MeshVertex input) : SV_TARGET {
+#endif
     float3 n = normalize(input.normal);
     float3 wo = normalize(cameraPosition.xyz - input.world);
     float3 ng = n;
