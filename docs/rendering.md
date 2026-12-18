@@ -49,6 +49,8 @@ CPU パストレーサーを、ラスタライズの近似精度を測るため�
 
 [1080p の比較計測](guide.md#1080p-の比較計測)では [gpu_benchmark.h](../src/gpu_benchmark.h) が同一シーンの2方式を交互に描き、[集計スクリプト](../tests/gpu_benchmark.py)で時間差を求めます。[描画面積別の負荷](research/ps5-performance.md#d3d12-の1080p計測)に加え、[Depth Only と単色 PS](research/ps5-performance.md#depth-only-と単色ps)でシェーディングを省いたときの時間と VS・PS の実行回数を確認できます。
 
+[頂点共有の比較](research/ps5-performance.md#インデックスによる頂点共有)では面法線を三角形ごとに保持し、PS から `SV_PrimitiveID` で参照します。比較用バッファは初回の計測要求時に作成し、メッシュが変わるまで再利用します。
+
 ビューポートと Settings はそれぞれ2バッファのスワップチェーンを持ち、1本の Direct キューを共有します。各バッファのフェンス完了後にコマンドアロケーターを再利用します。描画用の定数・SRV・パストレ画像の転送領域もフレームごとに分けます。非同期で読み込む環境の転送には独立したコマンドリストとフェンスを使います。
 
 CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています。Save Image は指定解像度のオフスクリーン描画を、Capture は進捗表示を重ねる前の表示領域を読み戻します。Windows の Graphics Tools がある環境では、起動前に PowerShell で `$env:WALTZKIN_D3D12_DEBUG = '1'` を設定すると、終了時に `build/d3d12.log` にデバッグレイヤーのメッセージを出力します。通常計測ではこの環境変数を解除します。

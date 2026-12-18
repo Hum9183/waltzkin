@@ -109,6 +109,12 @@ Start-Sleep -Seconds 4
 | `profiler depth` | Schlick ＋ Split-Sum | Depth Only |
 | `profiler solid` | Schlick ＋ Split-Sum | 単色 PS |
 | `profiler depth-solid` | Depth Only | 単色 PS |
+| `profiler index` | 通常描画 | 頂点共有で通常描画 |
+| `profiler index-depth` | Depth Only | 頂点共有で Depth Only |
+| `profiler index-solid` | 単色 PS | 頂点共有で単色 PS |
+| `profiler index-shared` | 面法線を分離、共有なし | 同じ形式で頂点共有 |
+
+`index` 系は読み込んだ不透明メッシュ専用です。通常描画には Schlick ＋ Split-Sum を使い、カラー出力がある場合は計測前に A/B の全画素が一致することを確認します。CSV の `unique_vertices` は共有後の格納頂点数、`probe_vs` は実際の VS 実行回数です。[頂点共有の検証](research/ps5-performance.md#インデックスによる頂点共有)はオフスクリーンで行い、ビューポートの描画方式は変えません。
 
 ```powershell
 .\control.ps1 profiler off
