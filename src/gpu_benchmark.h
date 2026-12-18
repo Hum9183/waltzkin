@@ -2,12 +2,13 @@
 #include "gpu.h"
 #include <algorithm>
 #include <ostream>
+#include <cstring>
 
 namespace gpu {
 // Measure adjacent A/B draws on the same queue. The caller binds immutable
 // constants and renders a complete offscreen image for each draw.
 template<class Draw>
-bool benchmark(const Device& device, std::ostream& csv, Draw draw)
+bool benchmark(const Device& device, std::ostream& csv, const char* mode, Draw draw)
 {
     constexpr UINT pairs = 12, stamps = pairs * 2 * 3;
     D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, stamps};
@@ -19,7 +20,31 @@ bool benchmark(const Device& device, std::ostream& csv, Draw draw)
         FAILED(device.device->CreateQueryHeap(&desc, IID_PPV_ARGS(&heap))) ||
         !device.buffer(readback, stamps * sizeof(UINT64), D3D12_HEAP_TYPE_READBACK)) return false;
 
-    csv << "pair,order,variant,background_ticks,opaque_ticks,hz\n";
+    // Count invocations in two independent, untimed draws so statistics queries
+    // cannot change the timing distribution of the interleaved pairs.
+    using Counters = D3D12_QUERY_DATA_PIPELINE_STATISTICS;
+    D3D12_QUERY_HEAP_DESC statsDesc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, 2};
+    Ptr<ID3D12QueryHeap> stats;
+    Resource counts;
+    Counters invocations[2]{};
+    if (FAILED(device.device->CreateQueryHeap(&statsDesc, IID_PPV_ARGS(&stats))) ||
+        !device.buffer(counts, sizeof(invocations), D3D12_HEAP_TYPE_READBACK) ||
+        !commands.begin(device.device.Get())) return false;
+    auto* probe = commands.list.Get();
+    constexpr auto type = D3D12_QUERY_TYPE_PIPELINE_STATISTICS;
+    for (UINT i = 0; i < 2; ++i) {
+        draw(probe, i != 0, [&] { probe->BeginQuery(stats.Get(), type, i); });
+        probe->EndQuery(stats.Get(), type, i);
+    }
+    probe->ResolveQueryData(stats.Get(), type, 0, 2, counts.Get(), 0);
+    if (!commands.submit(device.queue.Get()) || !commands.wait()) return false;
+    void* mapped{};
+    if (FAILED(counts->Map(0, nullptr, &mapped))) return false;
+    std::memcpy(invocations, mapped, sizeof(invocations));
+    const D3D12_RANGE noWrite{};
+    counts->Unmap(0, &noWrite);
+
+    csv << "pair,order,variant,background_ticks,opaque_ticks,hz,mode,probe_vertices,probe_vs,probe_ps\n";
     for (int batch = -10; batch < 30; ++batch) {
         if (!commands.begin(device.device.Get())) return false;
         auto* list = commands.list.Get();
@@ -48,8 +73,10 @@ bool benchmark(const Device& device, std::ostream& csv, Draw draw)
         if (valid) {
             for (UINT i = 0; i < pairs * 2; ++i) {
                 const auto* t = ticks + 3 * i;
+                const auto& counters = invocations[(i / 2 + i + phase) % 2];
                 csv << batch * pairs + i / 2 << ',' << i % 2 << ',' << ((i / 2 + i + phase) % 2 ? 'B' : 'A')
-                    << ',' << t[1] - t[0] << ',' << t[2] - t[1] << ',' << frequency << '\n';
+                    << ',' << t[1] - t[0] << ',' << t[2] - t[1] << ',' << frequency << ',' << mode
+                    << ',' << counters.IAVertices << ',' << counters.VSInvocations << ',' << counters.PSInvocations << '\n';
             }
         }
         const D3D12_RANGE empty{};

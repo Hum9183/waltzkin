@@ -66,6 +66,8 @@ class Viewport
 
     void shutdownUI();
     gpu::Profiler profiler;
+    enum class Benchmark { Settings, Depth, Solid, DepthSolid };
+    Benchmark benchmarkMode = Benchmark::Settings;
     bool benchmarkRequested = false;
     bool benchmarkSaved = false;
 
@@ -98,6 +100,7 @@ class Viewport
     bool waitIdle() const;
     bool initPipelines(const std::filesystem::path &);
     gpu::Ptr<ID3D12RootSignature> root;
+    Pipeline depthOnly[2], solid[2];
     Pipeline background, outline, shadow, balls[2], models[2];
     Resource mesh, importedBuffer, depth, shadowMap, sphere;
     Resource brdfLut, dielectricAlbedoLut, specularLobeLut, metalBasis, metalIntegral;

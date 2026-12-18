@@ -158,11 +158,11 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
         if (errors) OutputDebugStringA(static_cast<const char *>(errors->GetBufferPointer()));
         return SUCCEEDED(hr);
     };
-    Ptr<ID3DBlob> vs, ps, sphereVS, importedVS, lit, metal, shadowVS, outlinePS;
+    Ptr<ID3DBlob> vs, ps, sphereVS, importedVS, lit, metal, shadowVS, outlinePS, solidPS;
     if (!compile("vs", "vs_5_0", vs) || !compile("ps", "ps_5_0", ps) || !compile("sphereVS", "vs_5_0", sphereVS) ||
         !compile("importedVS", "vs_5_0", importedVS) || !compile("spherePS", "ps_5_0", lit) ||
         !compile("spherePS", "ps_5_0", metal, true) || !compile("shadowVS", "vs_5_0", shadowVS) ||
-        !compile("outlinePS", "ps_5_0", outlinePS))
+        !compile("solidPS", "ps_5_0", solidPS) || !compile("outlinePS", "ps_5_0", outlinePS))
         return false;
     auto make = [&](Pipeline &result, const Ptr<ID3DBlob> &vertex, const Ptr<ID3DBlob> &pixel, UINT inputs) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
@@ -190,6 +190,8 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
         return SUCCEEDED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&result)));
     };
     return make(background, vs, ps, 0) && make(outline, vs, outlinePS, 0) && make(shadow, shadowVS, {}, 4) &&
+           make(depthOnly[0], sphereVS, {}, 1) && make(depthOnly[1], importedVS, {}, 4) &&
+           make(solid[0], sphereVS, solidPS, 1) && make(solid[1], importedVS, solidPS, 4) &&
            make(balls[0], sphereVS, lit, 1) && make(balls[1], sphereVS, metal, 1) &&
            make(models[0], importedVS, lit, 4) && make(models[1], importedVS, metal, 4);
 }
@@ -677,8 +679,9 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
     list->SetGraphicsRootDescriptorTable(4, srv.gpu(display.index * textureCount));
     const D3D12_VIEWPORT viewport{
         float((w - fitted.width) / 2), float((h - fitted.height) / 2), float(fitted.width), float(fitted.height), 0, 1};
+    enum class Pass { Schlick, Belcour, Depth, Solid };
     auto renderScene = [&](List* cmd, UINT slot, UINT depthSlot, D3D12_VIEWPORT vp, ImageSize size,
-                           bool showOutline, bool metal, auto afterBackground) {
+                           bool showOutline, Pass pass, auto afterBackground) {
         auto color = rtv.cpu(slot);
         const float black[4]{};
         cmd->ClearRenderTargetView(color, black, 0, nullptr);
@@ -690,9 +693,13 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         if (raster) {
             auto z = dsv.cpu(depthSlot);
             cmd->ClearDepthStencilView(z, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
-            cmd->OMSetRenderTargets(1, &color, FALSE, &z);
+            if (pass == Pass::Depth) cmd->OMSetRenderTargets(0, nullptr, FALSE, &z);
+            else cmd->OMSetRenderTargets(1, &color, FALSE, &z);
             bool imported = importedVertexCount != 0;
-            cmd->SetPipelineState((imported ? models : balls)[metal].Get());
+            const auto& pipeline = pass == Pass::Depth ? depthOnly[imported] :
+                                   pass == Pass::Solid ? solid[imported] :
+                                   (imported ? models : balls)[pass == Pass::Belcour];
+            cmd->SetPipelineState(pipeline.Get());
             if (imported) {
                 geometry(cmd, importedBuffer.Get(), sizeof(waltzkin::Mesh::RasterVertex));
                 cmd->DrawInstanced(importedVertexCount, 1, 0, 0);
@@ -710,7 +717,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         }
     };
     auto drawScene = [&](UINT slot, UINT depthSlot, D3D12_VIEWPORT vp, ImageSize size, bool showOutline) {
-        renderScene(list, slot, depthSlot, vp, size, showOutline, fits != nullptr,
+        renderScene(list, slot, depthSlot, vp, size, showOutline, fits ? Pass::Belcour : Pass::Schlick,
                     [&] { profiler.endPass(Profiler::Background); });
     };
     Resource output, outputDepth;
@@ -774,7 +781,13 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
     if ((capture || imagePath) && !frame.commands.wait()) return false;
     if (benchmarkRequested && raster && !profiler.enabled() && !capture && !imagePath) {
         // The normal draw has populated the shadow cache and candidate constants.
-        // A uses the same scene with Schlick + Split-Sum. B uses the selected settings.
+        // Diagnostic pairs isolate the opaque pass while keeping the camera VS and vertex stream.
+        const bool settingsPair = benchmarkMode == Benchmark::Settings;
+        const Pass firstPass = benchmarkMode == Benchmark::DepthSolid ? Pass::Depth : Pass::Schlick;
+        const Pass secondPass = settingsPair ? (fits ? Pass::Belcour : Pass::Schlick) :
+                                benchmarkMode == Benchmark::Depth ? Pass::Depth : Pass::Solid;
+        const char* mode = settingsPair ? "settings" : benchmarkMode == Benchmark::Depth ? "depth" :
+                           benchmarkMode == Benchmark::Solid ? "solid" : "depth-solid";
         if (!frame.commands.wait()) return false;
         Resource baseline;
         if (gpuDevice.buffer(baseline, alignConstant(sceneConstantCount * 16), D3D12_HEAP_TYPE_UPLOAD) &&
@@ -793,15 +806,15 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                 cmd->SetDescriptorHeaps(1, srv.heap.GetAddressOf());
                 cmd->SetGraphicsRootSignature(root.Get());
                 cmd->SetGraphicsRootConstantBufferView(0, address);
-                cmd->SetGraphicsRootConstantBufferView(1, candidate ? address + sceneOffset : baseline->GetGPUVirtualAddress());
+                cmd->SetGraphicsRootConstantBufferView(1, candidate && settingsPair ? address + sceneOffset : baseline->GetGPUVirtualAddress());
                 cmd->SetGraphicsRootConstantBufferView(2, address + metalOffset);
                 cmd->SetGraphicsRootConstantBufferView(3, address + shadowOffset);
                 cmd->SetGraphicsRootDescriptorTable(4, srv.gpu(display.index * textureCount));
                 cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 renderScene(cmd, outputSlot, 2, {0, 0, float(renderSize.width), float(renderSize.height), 0, 1},
-                            renderSize, false, candidate && fits, mark);
+                            renderSize, false, candidate ? secondPass : firstPass, mark);
             };
-            benchmarkSaved = csv && gpu::benchmark(gpuDevice, csv, draw);
+            benchmarkSaved = csv && gpu::benchmark(gpuDevice, csv, mode, draw);
             csv.close();
             benchmarkSaved = benchmarkSaved && !csv.fail();
         }

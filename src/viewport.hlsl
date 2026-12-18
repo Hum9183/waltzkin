@@ -177,6 +177,11 @@ MeshVertex sphereVS(float3 normal : POSITION, uint id : SV_InstanceID) {
     return projectVertex(sphereGeometry[id].xyz + sphereGeometry[id].w * normal, normal, id);
 }
 
+// Offscreen benchmark only. Preserve the normal color target and depth state.
+float4 solidPS() : SV_TARGET {
+    return float4(0.5, 0.5, 0.5, 1.0);
+}
+
 MeshVertex importedVS(float3 position : POSITION, float3 normal : NORMAL, float3 geometric : NORMAL1,
                       uint slot : BLENDINDICES) {
     MeshVertex output = projectVertex(position, normal, slot);

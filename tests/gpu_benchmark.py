@@ -11,9 +11,13 @@ def read_run(path):
         rows = list(csv.DictReader(file))
     if len(rows) != 720:
         raise ValueError(f"{path}: expected 360 pairs")
+    modes = {row.get("mode", "settings") for row in rows}
+    if len(modes) != 1:
+        raise ValueError(f"{path}: mixed benchmark modes")
+    mode = modes.pop()
     pairs = []
     for i in range(360):
-        times = {}
+        times = {"mode": mode}
         for j, row in enumerate(rows[2*i:2*i+2]):
             variant = "AB"[(i + j + i // 12) % 2]
             if (int(row["pair"]), int(row["order"]), row["variant"]) != (i, j, variant):
@@ -23,26 +27,43 @@ def read_run(path):
             opaque = int(row["opaque_ticks"]) * scale
             if min(bg, opaque) < 0 or bg + opaque <= 0:
                 raise ValueError(f"{path}: invalid timestamp interval")
+            if "probe_vs" in row:
+                for counter in ("vertices", "vs", "ps"):
+                    times[variant + "_" + counter] = int(row["probe_" + counter])
+                if (mode, variant) in (("depth", "B"), ("depth-solid", "A")) and times[variant + "_ps"]:
+                    raise ValueError(f"{path}: unexpected depth-only pixel shader invocations")
             times[variant] = bg + opaque
             times[variant + "_bg"] = bg
             times[variant + "_opaque"] = opaque
         times["delta"] = times["B"] - times["A"]
+        times["opaque_delta"] = times["B_opaque"] - times["A_opaque"]
         pairs.append(times)
     return pairs
 
 
 def summarize(paths):
     runs = [read_run(p) for p in paths]
+    if len({run[0]["mode"] for run in runs}) != 1:
+        raise ValueError("Use only runs of the same benchmark mode")
+    print("Mode:", runs[0][0]["mode"])
+    for variant in "AB":
+        probes = [(run[0][variant + "_vertices"], run[0][variant + "_vs"], run[0][variant + "_ps"])
+                  for run in runs if variant + "_vs" in run[0]]
+        if probes:
+            print(variant, "untimed probes (vertices, VS, PS):", sorted(set(probes)))
     medians = [median(t["A"] for t in run) for run in runs]
     spread = max(medians) / min(medians)
     print("A medians (ms):", *(round(t, 4) for t in medians), "ratio", round(spread, 3))
-    if len(runs) != 5 or spread > 1.1:
+    opaque = [median(t["A_opaque"] for t in run) for run in runs]
+    opaque_spread = max(opaque) / min(opaque)
+    print("A opaque medians (ms):", *(round(t, 4) for t in opaque), "ratio", round(opaque_spread, 3))
+    if len(runs) != 5 or max(spread, opaque_spread) > 1.1:
         print("Exploratory only: expected five runs and A max/min <= 1.10")
-    print("interval     P50 ms    P95 ms    P99 ms")
-    for key in ("A", "B", "delta", "B_bg", "B_opaque"):
+    print("interval     P05 ms    P50 ms    P95 ms    P99 ms")
+    for key in ("A", "B", "delta", "B_bg", "A_opaque", "B_opaque", "opaque_delta"):
         values = sorted(t[key] for run in runs for t in run)
-        p95, p99 = (values[math.ceil(q * len(values)) - 1] for q in (.95, .99))
-        print(f"{key:10s} {median(values):8.4f} {p95:9.4f} {p99:9.4f}")
+        p05, p95, p99 = (values[math.ceil(q * len(values)) - 1] for q in (.05, .95, .99))
+        print(f"{key:12s} {p05:7.4f} {median(values):8.4f} {p95:9.4f} {p99:9.4f}")
 
 
 if __name__ == "__main__":
