@@ -8,7 +8,7 @@ namespace gpu {
 // Measure adjacent A/B draws on the same queue. The caller binds immutable
 // constants and renders a complete offscreen image for each draw.
 template<class Draw>
-bool benchmark(const Device& device, std::ostream& csv, const char* mode, Draw draw, UINT unique, UINT changed, UINT maxError)
+bool benchmark(const Device& device, std::ostream& csv, const char* mode, Draw draw, UINT unique, UINT changed, UINT maxError, UINT targets)
 {
     constexpr UINT pairs = 12, stamps = pairs * 2 * 3;
     D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, stamps};
@@ -44,7 +44,7 @@ bool benchmark(const Device& device, std::ostream& csv, const char* mode, Draw d
     const D3D12_RANGE noWrite{};
     counts->Unmap(0, &noWrite);
 
-    csv << "pair,order,variant,background_ticks,opaque_ticks,hz,mode,probe_vertices,probe_vs,probe_ps,unique_vertices,changed_pixels,max_channel_error\n";
+    csv << "pair,order,variant,background_ticks,opaque_ticks,hz,mode,probe_vertices,probe_vs,probe_ps,unique_vertices,changed_pixels,max_channel_error,reflection_targets\n";
     for (int batch = -10; batch < 30; ++batch) {
         if (!commands.begin(device.device.Get())) return false;
         auto* list = commands.list.Get();
@@ -76,7 +76,7 @@ bool benchmark(const Device& device, std::ostream& csv, const char* mode, Draw d
                 const auto& counters = invocations[(i / 2 + i + phase) % 2];
                 csv << batch * pairs + i / 2 << ',' << i % 2 << ',' << ((i / 2 + i + phase) % 2 ? 'B' : 'A')
                     << ',' << t[1] - t[0] << ',' << t[2] - t[1] << ',' << frequency << ',' << mode
-                    << ',' << counters.IAVertices << ',' << counters.VSInvocations << ',' << counters.PSInvocations << ',' << unique << ',' << changed << ',' << maxError << '\n';
+                    << ',' << counters.IAVertices << ',' << counters.VSInvocations << ',' << counters.PSInvocations << ',' << unique << ',' << changed << ',' << maxError << ',' << targets << '\n';
             }
         }
         const D3D12_RANGE empty{};

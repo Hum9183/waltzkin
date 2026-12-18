@@ -61,6 +61,8 @@ HDRIの変換結果、ラスタ用の事前積分済み環境光、BRDF LUTは `
 - **Renderer → Lighting** で、JSON に登録した照明プリセットを切り替えます。HDRI（背景表示と環境光）、指向性ライト、基準露出が切り替わり、パストレは集積をやり直します。
 - **Rasterization → Metal → Fresnel** は **Schlick**（既定）と **Belcour** を切り替えます。Belcour は金属の `baseColor` と `edgeTint` を使う4基底近似です。パストレの Fresnel 設定とは独立です。
 - ラスタ表示中は **Rasterization** の **Specular IBL** で **Split-Sum**、**Filtered**、**Precomputed** を選べます。既定は **Split-Sum** です。Filtered の **Samples** は4・8・16・32・64から選べ、**Mip Bias** の初期値は −1.0 です。Precomputed の **Lobes** では、起動時に求めた1・2・4・8ローブの近似を切り替えられます。Precomputed 選択時の初期値は4ローブです。
+- **Rasterization → Self Reflection (SSR)** は既定でオフです。1920×1080以内、単一スロットの金属メッシュ（metallic = 1）、Schlick ＋ Split-Sum、指向性ライトあり、Direct Specular の各項が通常設定のときに使えます。反射は Indirect Specular に含まれます。接写では探索解像度を下げます。画面外や遮蔽された面は再現できません。
+- `control.ps1 ssr 1` で有効、`ssr 0` で無効にします。`status` の `ssr` は適用状態、`ssrAccumulating` は履歴の更新中を示します。
 - **Path Tracing** の **Sample limits** で **Camera AA** を4・16・64本から選べます。既定は4本です。ピクセルを格子状に分け、集積パスごとに各区画内のカメラレイの位置を変えます。総 spp の既定値は Direct Diffuse が16、Direct Specular が32、Indirect Diffuse・Indirect Specular・Transmission が各256です。16〜4096 sppを2倍刻みで選べます。総 spp をカメラレイに分配するため、64本を選ぶと各成分の下限は64 sppになります。**Inter-object bounces** は既定でオフです。
 - パストレ中に視点を動かすと、新しい視点の低解像度プレビューが表示されます。Skybox は操作中も GPU で表示領域の解像度で描画します。操作を止めると、球を外れたカメラレイの方向から Skybox の色を読み、球と同じカメラ AA で集積します。Skybox の表示切り替えには既存の集積を使います。
 - 静止時の Skybox は、画面の1ピクセルが覆う HDRI の範囲を使って、拡大時はバイキュービック、縮小時はバイリニアと mip 間補間で読みます。mip bias は 0 です。
@@ -115,6 +117,10 @@ Start-Sleep -Seconds 4
 | `profiler index-shared` | 面法線を分離、共有なし | 同じ形式で頂点共有 |
 | `profiler cluster` | 通常のインデックス順 | 頂点を共有する三角形を近くに配置 |
 | `profiler cluster-depth` | 通常の順で Depth Only | 並べ替えて Depth Only |
+| `profiler ssr` | Schlick ＋ Split-Sum | 同じ静止視点で SSR を追加 |
+| `profiler ssr-orbit` | 同じ方式で旋回 | 同じ軌道で SSR を追加 |
+
+SSR 計測は単一スロットの金属メッシュと指向性ライトを使います。[計測条件と予算](research/ps5-performance.md#自己反射の実測)を参照してください。
 
 `cluster` 系は不透明メッシュ専用で、両側とも頂点を共有します。`cluster` は Schlick ＋ Split-Sum を使い、計時前に BGRA8 の差が出た画素数と最大チャンネル差を CSV に記録します。差があっても計測を続けます。`cluster-depth` では画像比較を行わず、該当列のゼロは未計測を表します。[検証結果](research/ps5-performance.md#三角形の描画順)を参照してください。
 

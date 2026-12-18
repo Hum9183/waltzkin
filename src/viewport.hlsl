@@ -332,7 +332,12 @@ float2 sampleDielectricAlbedo(float cosine, float roughness, float ior) {
 
 #ifdef FACE_BUFFER
 StructuredBuffer<float3> faceNormals : register(t11);
+#ifdef REFLECTION
+struct Surface { float4 geometry : SV_Target0; float3 base : SV_Target1; float3 ibl : SV_Target2; };
+Surface spherePS(MeshVertex input, uint faceIndex : SV_PrimitiveID) {
+#else
 float4 spherePS(MeshVertex input, uint faceIndex : SV_PrimitiveID) : SV_TARGET {
+#endif
     input.geometric = faceNormals[faceIndex];
 #else
 float4 spherePS(MeshVertex input) : SV_TARGET {
@@ -427,7 +432,9 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
             [branch] if ((mask & 32u) != 0) direct *= meshVisibility(input.world, ng, saturate(dot(ng,wi)));
         }
     }
+#ifndef REFLECTION
     if ((mask & 12u) == 0) return display(direct);
+#endif
     float3 f0 = lerp(dielectricF0(ior),material.rgb,material.w);
     // The prefiltered modes integrate the Schlick basis stored in the LUT.
     float4 lut = brdfLut.SampleLevel(lutSampler,float2(nv,roughness),0);
@@ -437,24 +444,35 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
     // transmission by its hemispherical average, canceling the normalization.
     float3 diffuse = irradianceOverPi * material.rgb * (1-material.w) * (1.0 - outgoingAlbedo.x);
     if ((mask & 4u) != 0) direct += diffuse;
+#ifndef REFLECTION
     if ((mask & 8u) == 0) return display(direct);
+#endif
     // Approximate hemispherical integration of the incident energy term with
     // its cosine-weighted average when using prefiltered environment lighting.
     if (material.w > 0.0 && 1.0 - lut.w > 0.0001) {
         direct += irradianceOverPi * material.w * (1.0 - saturate(lut.x + lut.y)) *
                   multiscatterTint(material.rgb, lut.w, input.id);
     }
+#ifndef REFLECTION
     [branch] if (rasterSettings.y > 0.0) {
         return display(direct + filteredSpecularIBL(n, wo, nv, roughness, material, ior, input.id, (uint)rasterSettings.y));
     }
 #ifdef BELCOUR
     if (material.w > 0) response += integratedCorrection(input.id, material, float3(nv,roughness,0), lut.xy);
 #endif
+#endif
     // Frostbite's dominant direction approximation uses GGX alpha.
     const float alpha = roughness * roughness;
     const float smoothness = 1.0 - alpha;
     const float mirrorWeight = smoothness * (sqrt(smoothness) + alpha);
     const float3 reflectionDirection = normalize(lerp(n, reflect(-wo, n), mirrorWeight));
+#ifdef REFLECTION
+    Surface o;
+    o.geometry = float4(n, 1.0/input.position.w);
+    o.base = direct;
+    o.ibl = sampleSpecularPrefilter(reflectionDirection, roughness*8)*response;
+    return o;
+#else
     [branch] if (rasterSettings.x == 3.0) {
         // Near normal incidence the fitted lobes have no stable azimuth. Blend to
         // the rotationally symmetric prefilter there and for near-mirror materials.
@@ -469,4 +487,182 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
         return display(direct + splitSum);
     }
     return display(direct + sampleSpecularPrefilter(reflectionDirection, roughness * 8) * response);
+#endif
+}
+Texture2D<float4> geom : register(t12);
+Texture2D<float3> baseColorBuffer : register(t13);
+Texture2D<float3> specBuffer : register(t14);
+Texture2D<float4> traced : register(t15);
+Texture2D<float4> filtered : register(t16);
+Texture2D<float4> history : register(t17);
+Texture2D<float4> previousGeometry : register(t18);
+cbuffer Trace : register(b4) {
+    uint frameId;
+    float3 previousEye;
+    float4 previousRotation;
+    float2 previousScale;
+    float2 screenSize;
+    uint stride;
+};
+
+float3 viewSpace(float3 v) {
+    float sy = rotation.x, cy = rotation.y, sp = rotation.z, cp = rotation.w;
+    return float3(dot(v, float3(cy, 0, -sy)), dot(v, float3(-sy * sp, cp, -cy * sp)),
+                  dot(v, float3(sy * cp, sp, cy * cp)));
+}
+float3 eyePosition(float2 uv, float z) { return float3((uv * float2(2, -2) + float2(-1, 1)) * rayScale, 1) * z; }
+// The alpha channel is hit coverage. Replace that portion of the split-sum estimate.
+float4 tracePS(Vertex input) : SV_TARGET {
+    int2 pixel = min(int2(input.position.xy) * int(stride) + int(stride / 2), int2(screenSize) - 1);
+    float4 g = geom.Load(int3(pixel, 0));
+    if (g.w <= 0)
+        return 0;
+    float2 uv = (pixel + .5) / screenSize;
+    float3 wo = -viewRay(uv), n = normalize(g.xyz);
+    float nv = saturate(dot(wo, n));
+    float roughness = sphereRoughness[0].x;
+    float3 color = sphereMaterial[0].rgb;
+    if (nv <= 0)
+        return 0;
+    const float clampedRoughness = clamp(roughness, 0.045, 1.0);
+    const float alpha = clampedRoughness * clampedRoughness;
+    const float alphaSquared = alpha * alpha;
+    const float3 tangent = normalize(cross(abs(n.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0), n));
+    const float3 bitangent = cross(n, tangent);
+    const float3 localView = float3(dot(wo, tangent), dot(wo, bitangent), nv);
+    const float3 stretchedView = normalize(float3(alpha * localView.xy, nv));
+    const float stretchXY = dot(stretchedView.xy, stretchedView.xy);
+    const float3 diskX =
+        stretchXY > 0.0 ? float3(-stretchedView.y, stretchedView.x, 0.0) * rsqrt(stretchXY) : float3(1.0, 0.0, 0.0);
+    const float3 diskY = cross(stretchedView, diskX);
+    const float diskBlend = 0.5 * (1.0 + stretchedView.z);
+    const float smithView = sqrt(alphaSquared + (1.0 - alphaSquared) * nv * nv);
+
+    uint seed = (pixel.x + pixel.y * 1920u) ^ ((frameId + 1) * 0x9e3779b9u);
+    seed ^= seed >> 16;
+    seed *= 0x7feb352du;
+    seed ^= seed >> 15;
+    seed *= 0x846ca68bu;
+    seed ^= seed >> 16;
+    float radius = sqrt(((seed & 65535u) + .5) / 65536.0), phi = 2 * pi * ((seed >> 16) + .5) / 65536.0;
+    const float x = radius * cos(phi);
+    const float y = lerp(sqrt(saturate(1.0 - x * x)), radius * sin(phi), diskBlend);
+    // Heitz 2018: sample a projected disk, then undo the GGX stretch.
+    const float3 stretchedNormal = x * diskX + y * diskY + sqrt(saturate(1.0 - x * x - y * y)) * stretchedView;
+    const float3 h = normalize(float3(alpha * stretchedNormal.xy, max(0.0, stretchedNormal.z)));
+    const float vh = saturate(dot(localView, h));
+    const float3 localLight = reflect(-localView, h);
+    const float nl = saturate(localLight.z);
+
+    if (nl <= 0)
+        return 0;
+    float3 dir = localLight.x * tangent + localLight.y * bitangent + localLight.z * n;
+    float3 d = viewSpace(dir);
+    float3 p = eyePosition(uv, g.w);
+    float pixelSize = g.w * rayScale.y * 2 / screenSize.y;
+    float t = 1.5 * pixelSize;
+    float stepSize = pixelSize;
+    float prev = t;
+    // Advance in view space, then bisect a candidate depth crossing.
+    [loop] for (int i = 0; i < 48; i++) {
+        float3 q = p + t * d;
+        if (q.z <= 0.01)
+            break;
+        float2 st = .5 + q.xy * float2(.5, -.5) / (rayScale * q.z);
+        if (any(st <= 0) || any(st >= 1))
+            break;
+        int2 coord = int2(st * screenSize);
+        float z = geom.Load(int3(coord, 0)).w;
+        if (z > 0 && q.z >= z && q.z - z < 2 * pixelSize + stepSize) {
+            float lo = prev, hi = t;
+            [unroll] for (int j = 0; j < 4; j++) {
+                float mid = .5 * (lo + hi);
+                float3 u = p + d * mid;
+                float2 xy = .5 + u.xy * float2(.5, -.5) / (rayScale * u.z);
+                float test = geom.Load(int3(int2(xy * screenSize), 0)).w;
+                if (test > 0 && u.z >= test)
+                    hi = mid;
+                else
+                    lo = mid;
+            }
+            q = p + hi * d;
+            st = .5 + q.xy * float2(.5, -.5) / (rayScale * q.z);
+            float4 hit = geom.Load(int3(int2(st * screenSize), 0));
+            if (hit.w > 0 && abs(hit.w - q.z) < 2 * pixelSize && dot(hit.xyz, -dir) > 0.01) {
+                float3 hn = normalize(hit.xyz), wi = directDirection.xyz;
+                float3 halfway = (wi - dir) * rsqrt(max(1e-8, dot(wi - dir, wi - dir)));
+                float cosine = saturate(dot(hn, wi));
+                float3 f = lerp(color, 1, schlickGrazing(saturate(dot(wi, halfway))));
+                float3 l =
+                    f *
+                    specularReflectionScale(roughness, cosine, max(.001, dot(hn, -dir)), saturate(dot(hn, halfway))) *
+                    cosine * directIlluminance.rgb;
+                if ((uint(directIlluminance.w) & 32u) != 0)
+                    l *= meshVisibility(cameraPosition.xyz - wo * length(p) + hi * dir, hn, cosine);
+                float weight = 2 * smithVisibility(nl, nv, alphaSquared) * nl * (nv + smithView);
+                return float4(min(l * weight * lerp(color, 1, schlickGrazing(vh)), 65504), 1);
+            }
+        }
+        prev = t;
+        t += stepSize;
+        stepSize *= 1.09;
+    }
+    return 0;
+}
+struct Result {
+    float4 reflection : SV_Target0;
+    float4 surface : SV_Target1;
+};
+Result filterPS(Vertex input) {
+    Result result = (Result)0;
+    int2 xy = int2(input.position.xy);
+    int2 center = min(xy * int(stride) + int(stride / 2), int2(screenSize) - 1);
+    float4 g = geom.Load(int3(center, 0));
+    if (g.w == 0)
+        return result;
+    float4 total = 0;
+    float sum = 0;
+    [unroll] for (int y = -2; y <= 2; y++)[unroll] for (int x = -2; x <= 2; x++) {
+        int2 at = xy + int2(x, y);
+        if (any(at < 0) || any(at * int(stride) >= int2(screenSize)))
+            continue;
+        float4 other = geom.Load(int3(min(at * int(stride) + int(stride / 2), int2(screenSize) - 1), 0));
+        float w = exp2(-.5 * (x * x + y * y) - 60 * abs(g.w - other.w) - 32 * saturate(1 - dot(g.xyz, other.xyz)));
+        total += w * traced.Load(int3(at, 0));
+        sum += w;
+    }
+    result.surface = g;
+    result.reflection = total / max(sum, .0001);
+    if (frameId == 0)
+        return result;
+    float2 uv = (center + .5) / screenSize;
+    // Reproject the primary surface and reject disocclusions before accumulating.
+    float3 world = cameraPosition.xyz + viewRay(uv) * length(eyePosition(uv, g.w));
+    float3 delta = world - previousEye;
+    float sy = previousRotation.x, cy = previousRotation.y, sp = previousRotation.z, cp = previousRotation.w;
+    float3 v = float3(dot(delta, float3(cy, 0, -sy)), dot(delta, float3(-sy * sp, cp, -cy * sp)),
+                      dot(delta, float3(sy * cp, sp, cy * cp)));
+    if (v.z <= 0.01)
+        return result;
+    float2 st = .5 + v.xy * float2(.5, -.5) / (previousScale * v.z);
+    if (any(st <= 0) || any(st >= 1))
+        return result;
+    int2 oldPixel = int2(st * screenSize / stride);
+    float4 old = previousGeometry.Load(int3(oldPixel, 0));
+    if (abs(old.w - v.z) < .006 * v.z && dot(old.xyz, g.xyz) > .96) {
+        float4 previous = history.Load(int3(oldPixel, 0));
+        float motion = length(cameraPosition.xyz - previousEye);
+        float keep = min(frameId / (frameId + 1.0), lerp(.94, .65, saturate(motion * 6)));
+        result.reflection = lerp(result.reflection, previous, keep);
+    }
+    return result;
+}
+float4 resolvePS(Vertex input) : SV_TARGET {
+    int3 coord = int3(int2(input.uv * screenSize), 0);
+    if (geom.Load(coord).w == 0)
+        discard;
+    float2 extent = ceil(screenSize / stride);
+    float2 coordHalf = clamp(input.uv * screenSize / stride, .5, extent - .5);
+    float4 r = filtered.SampleLevel(lutSampler, coordHalf / ceil(screenSize * .5), 0);
+    return display(baseColorBuffer.Load(coord) + (1 - r.w) * specBuffer.Load(coord) + r.xyz);
 }

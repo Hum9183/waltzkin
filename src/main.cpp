@@ -235,6 +235,7 @@ enum class SpecularIblMode {
 constexpr SpecularIblMode filteredSpecularModes[]{SpecularIblMode::Filtered4, SpecularIblMode::Filtered8,
     SpecularIblMode::Filtered16, SpecularIblMode::Filtered32, SpecularIblMode::Filtered64};
 bool rasterBelcour = false;
+bool selfReflection = false;
 SpecularIblMode specularIblMode = SpecularIblMode::SplitSum;
 int specularLobeCount = 4;
 float specularMipBias = -1.0f;
@@ -546,8 +547,9 @@ void pollAutomation(HWND window)
         else if (op == "reset") viewport.profiler.reset();
         else if (op == "benchmark" || op == "depth" || op == "solid" || op == "depth-solid" ||
                  op == "index" || op == "index-depth" || op == "index-solid" || op == "index-shared" ||
-                 op == "cluster" || op == "cluster-depth") {
-            viewport.benchmarkMode = op == "cluster" ? Viewport::Benchmark::Cluster :
+                 op == "cluster" || op == "cluster-depth" || op == "ssr" || op == "ssr-orbit") {
+            viewport.benchmarkMode = op == "ssr-orbit" ? Viewport::Benchmark::SsrOrbit :
+                                     op == "ssr" ? Viewport::Benchmark::Ssr : op == "cluster" ? Viewport::Benchmark::Cluster :
                                      op == "cluster-depth" ? Viewport::Benchmark::ClusterDepth :
                                      op == "index" ? Viewport::Benchmark::Index :
                                      op == "index-depth" ? Viewport::Benchmark::IndexDepth :
@@ -725,6 +727,10 @@ void pollAutomation(HWND window)
         if ((args >> value) && (value == 0 || value == 1)) {
             setShadows(window, value != 0);
         } else valid = false;
+    } else if (action == "ssr") {
+        int enabled;
+        if ((args >> enabled) && (enabled == 0 || enabled == 1)) selfReflection = enabled != 0;
+        else valid = false;
     } else if (action == "rasterfresnel") {
         std::string mode;
         if ((args >> mode) && (mode == "schlick" || mode == "belcour")) rasterBelcour = mode == "belcour";
@@ -2562,6 +2568,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         const auto& spheres = *sceneSnapshot;
         const Camera camera = currentCamera();
         const bool imported = !assets.meshes.empty();
+        auto supportsReflection = [&] {
+            return renderSize.width <= 1920 && renderSize.height <= 1080 && imported && spheres.size() == 1 && spheres[0].material.metallic == 1.f &&
+                   !rasterBelcour && specularIblMode == SpecularIblMode::SplitSum &&
+                   lighting.direct.enabled() && directSpecularDebugMask() == 7u;
+        };
         static const AssetSet* uploadFailure = nullptr;
         if (uploadFailure != &assets) uploadFailure = nullptr;
         const bool requestedRaster = renderMode == RenderMode::Rasterization;
@@ -2931,6 +2942,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             }
             if (section(Section::rasterization, "Rasterization", !raster)) {
                 ImGui::BeginDisabled(!raster);
+                    ImGui::BeginDisabled(!supportsReflection());
+                    ImGui::Checkbox("Self Reflection (SSR)", &selfReflection);
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                        ImGui::SetTooltip("Up to 1920x1080. Single-slot metal mesh, Schlick, Split-Sum, directional light, default BRDF.");
+                    ImGui::EndDisabled();
                     if (lookdevTreeNode(Section::rasterMetal, "Metal")) {
                         int fresnel = rasterBelcour ? 1 : 0;
                         if (ImGui::Combo("Fresnel", &fresnel, "Schlick\0Belcour\0")) rasterBelcour = fresnel == 1;
@@ -3122,7 +3138,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             scene[2][1] = directLight.illuminanceLux.y / static_cast<float>(sceneUnitLuminance);
             scene[2][2] = directLight.illuminanceLux.z / static_cast<float>(sceneUnitLuminance);
             const unsigned componentMask = visibleComponents & (directLight.enabled() ? 15u : 12u);
-            const unsigned shadowMode = shadowsEnabled && (componentMask & 3u) ? (imported ? 32u : 16u) : 0u;
+            const bool reflectDirect = selfReflection && supportsReflection() && (componentMask & 8u);
+            const unsigned shadowMode = shadowsEnabled && ((componentMask & 3u) || reflectDirect)
+                ? (imported ? 32u : 16u) : 0u;
             scene[2][3] = static_cast<float>(componentMask | shadowMode);
             scene[Viewport::sceneConstantCount - 2][0] = static_cast<float>(spheres.size());
             scene[Viewport::sceneConstantCount - 1][0] = static_cast<float>(specularIblMode);
@@ -3222,6 +3240,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         const auto& image = tracedSkybox ? composedWithSkybox : foreground;
         const auto& imagePath = !pendingImagePath.empty() ? pendingImagePath : automationImagePath;
         bool imageSaved = false;
+        viewport.selfReflection = raster && selfReflection && supportsReflection() && (visibleComponents & 8u);
         const bool presented = viewport.draw(client.right, client.bottom, view,
             raster || selectedSphere >= 0 ? scene : nullptr, raster,
             renderSize, actualSize, raster ? nullptr : image.data(), frame->size, upload,
@@ -3249,7 +3268,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                   << " mask=" << std::hex << visibleComponents << std::dec
                   << " exposure=" << exposureEV << " exposureenabled=" << exposureEnabled << " knee=" << knee
                   << " softclip=" << softClip << " selected=" << selectedSphere << " bounces=" << interObjectBounces
-                  << " rasterfresnel=" << (rasterBelcour ? "belcour" : "schlick")
+                  << " ssr=" << viewport.selfReflection << " ssrAccumulating=" << viewport.accumulatingReflections() << " rasterfresnel=" << (rasterBelcour ? "belcour" : "schlick")
                   << " metalms=" << metalScatteringIds[static_cast<int>(metalScattering)]
                   << " metalfresnel=" << (metalFresnel == waltzkin::MetalFresnel::Exact ? "exact" : "approx")
                   << " shadows=" << shadowsEnabled << " skybox=" << skyboxVisible
@@ -3283,6 +3302,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 MessageBoxW(controlWindow, saveResult.c_str(), L"Save Image", MB_OK | MB_ICONERROR);
             }
         }
+        if (presented && viewport.accumulatingReflections() && !IsIconic(window))
+            InvalidateRect(window, nullptr, FALSE);
         if (!presented) PostMessageW(window, WM_CLOSE, 0, 0);
         return 0;
     }

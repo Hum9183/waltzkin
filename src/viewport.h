@@ -66,8 +66,10 @@ class Viewport
 
     void shutdownUI();
     gpu::Profiler profiler;
-    enum class Benchmark { Settings, Depth, Solid, DepthSolid, Index, IndexDepth, IndexSolid, IndexShared, Cluster, ClusterDepth };
+    enum class Benchmark { Settings, Depth, Solid, DepthSolid, Index, IndexDepth, IndexSolid, IndexShared, Cluster, ClusterDepth, Ssr, SsrOrbit };
     Benchmark benchmarkMode = Benchmark::Settings;
+    bool selfReflection = false;
+    bool accumulatingReflections() const { return selfReflection && reflections.stableFrames < 48; }
     bool benchmarkRequested = false;
     bool benchmarkSaved = false;
 
@@ -105,6 +107,17 @@ class Viewport
         UINT count{}, unique{};
         void draw(gpu::List *) const;
     } importedMesh;
+    struct Reflections {
+        Resource maps[8], depth;
+        ImageSize size{};
+        UINT sample{}, lighting{}, stableFrames{};
+        float lastView[13]{};
+        UINT stride{};
+        float material[8]{};
+        bool shadows{};
+    } reflections;
+    bool prepareReflections(ImageSize);
+    Pipeline gbuffer, trace, smooth, composite;
     Pipeline sharedLit[2], sharedDepth, sharedSolid;
     Pipeline depthOnly[2], solid[2];
     Pipeline background, outline, shadow, balls[2], legacyLit;

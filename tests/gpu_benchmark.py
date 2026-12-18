@@ -41,6 +41,10 @@ def read_run(path):
             times[variant] = bg + opaque
             times[variant + "_bg"] = bg
             times[variant + "_opaque"] = opaque
+        if mode in ("ssr", "ssr-orbit"):
+            times["targets"] = int(row["reflection_targets"])
+            if not 0 < times["targets"] <= 960 * 540:
+                raise ValueError(f"{path}: invalid SSR coverage")
         if mode == "cluster":
             times["error"] = (int(row["changed_pixels"]), int(row["max_channel_error"]))
         if "unique" in times and times["A_vertices"] != times["B_vertices"]:
@@ -63,6 +67,8 @@ def summarize(paths):
         print("Unique vertices:", counts.pop())
     if "error" in runs[0][0]:
         print("BGRA8 (changed pixels, max channel error):", sorted({t["error"] for run in runs for t in run}))
+    if "targets" in runs[0][0]:
+        print("SSR initial target counts:", sorted({t["targets"] for run in runs for t in run}))
     for variant in "AB":
         probes = [(run[0][variant + "_vertices"], run[0][variant + "_vs"], run[0][variant + "_ps"])
                   for run in runs if variant + "_vs" in run[0]]
@@ -80,6 +86,10 @@ def summarize(paths):
     for key in ("A", "B", "delta", "B_bg", "A_opaque", "B_opaque", "opaque_delta"):
         values = sorted(t[key] for run in runs for t in run)
         p05, p95, p99 = (values[math.ceil(q * len(values)) - 1] for q in (.05, .95, .99))
+        if key == "delta" and "targets" in runs[0][0]:
+            if len(runs) == 5 and max(spread, opaque_spread) <= 1.1:
+                print("SSR budget for this run set:", "PASS" if median(values) <= .50 and p95 <= .75 else "FAIL")
+            print("Pairs above 0.75 ms:", sum(v > .75 for v in values), "/", len(values))
         print(f"{key:12s} {p05:7.4f} {median(values):8.4f} {p95:9.4f} {p99:9.4f}")
 
 
