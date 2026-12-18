@@ -544,7 +544,11 @@ void pollAutomation(HWND window)
         args >> op;
         if (op == "on" || op == "off") valid = setProfiling(window, op == "on");
         else if (op == "reset") viewport.profiler.reset();
-        else if (op == "csv") {
+        else if (op == "benchmark") {
+            valid = renderMode == RenderMode::Rasterization && !viewport.profiler.enabled() &&
+                    renderSize.width == 1920 && renderSize.height == 1080;
+            viewport.benchmarkRequested = valid;
+        } else if (op == "csv") {
             std::ofstream reply(directory / L"control.reply");
             if (exportProfile()) reply << "ok file=gpu-profile.csv frames=" << viewport.profiler.size() << '\n';
             else reply << "error no samples or could not write gpu-profile.csv\n";
@@ -3215,7 +3219,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             imagePath.empty() ? nullptr : &imagePath, imageSaved, fits);
         if (automationReady && (automationImagePath.empty() || pendingImagePath.empty())) {
             std::ofstream reply(directory / L"control.reply");
-            reply << (presented && !(requestedRaster && uploadFailure) && (!automationCapture || captured) &&
+            reply << (presented && (!viewport.benchmarkRequested || viewport.benchmarkSaved) &&
+                      !(requestedRaster && uploadFailure) && (!automationCapture || captured) &&
                       (automationImagePath.empty() || imageSaved) ? "ok" : "error")
                   << " mode=" << (raster ? "raster" : "path")
                   << " environment=" << preset.id
@@ -3248,6 +3253,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             if (!raster && frame == displayed.get()) {
                 reply << " counts=" << frame->counts[0] << ',' << frame->counts[1]
                       << ',' << frame->counts[2] << ',' << frame->counts[3] << ',' << frame->counts[transmissionTerm];
+            }
+            if (viewport.benchmarkRequested) {
+                if (viewport.benchmarkSaved) reply << " benchmark=gpu-benchmark.csv";
+                viewport.benchmarkRequested = false;
             }
             if (profilerRequest) viewport.profiler.report(reply);
             reply << '\n';

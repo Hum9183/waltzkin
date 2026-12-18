@@ -1,4 +1,5 @@
 #include "viewport.h"
+#include "gpu_benchmark.h"
 #include "indirect_lighting.h"
 #include "render_cache.h"
 
@@ -196,6 +197,7 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
 bool Viewport::initialize(HWND window, HWND controls, const std::filesystem::path &shader)
 {
     if (!gpuDevice.init()) return false;
+    benchmarkPath = shader.parent_path() / L"gpu-benchmark.csv";
     profiler.init(gpuDevice); // Optional on devices without timestamp support.
     if (GetEnvironmentVariableW(L"WALTZKIN_D3D12_DEBUG", nullptr, 0))
         debugLog = shader.parent_path() / L"d3d12.log";
@@ -610,6 +612,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                     bool upload, int accumulatingSamples, int targetSamples, const std::filesystem::path *capture,
                     bool &captured, const std::filesystem::path *imagePath, bool &imageSaved, const MetalFit *fits)
 {
+    benchmarkSaved = false;
     if (w <= 0 || h <= 0) return true;
     if (!begin(display, {w, h})) return false;
     auto &frame = display.frames[display.index];
@@ -674,36 +677,41 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
     list->SetGraphicsRootDescriptorTable(4, srv.gpu(display.index * textureCount));
     const D3D12_VIEWPORT viewport{
         float((w - fitted.width) / 2), float((h - fitted.height) / 2), float(fitted.width), float(fitted.height), 0, 1};
-    auto drawScene = [&](UINT slot, UINT depthSlot, D3D12_VIEWPORT vp, ImageSize size, bool showOutline) {
+    auto renderScene = [&](List* cmd, UINT slot, UINT depthSlot, D3D12_VIEWPORT vp, ImageSize size,
+                           bool showOutline, bool metal, auto afterBackground) {
         auto color = rtv.cpu(slot);
         const float black[4]{};
-        list->ClearRenderTargetView(color, black, 0, nullptr);
-        list->OMSetRenderTargets(1, &color, FALSE, nullptr);
-        area(list, vp, size);
-        list->SetPipelineState(background.Get());
-        list->DrawInstanced(3, 1, 0, 0);
-        profiler.endPass(Profiler::Background);
+        cmd->ClearRenderTargetView(color, black, 0, nullptr);
+        cmd->OMSetRenderTargets(1, &color, FALSE, nullptr);
+        area(cmd, vp, size);
+        cmd->SetPipelineState(background.Get());
+        cmd->DrawInstanced(3, 1, 0, 0);
+        afterBackground();
         if (raster) {
             auto z = dsv.cpu(depthSlot);
-            list->ClearDepthStencilView(z, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
-            list->OMSetRenderTargets(1, &color, FALSE, &z);
+            cmd->ClearDepthStencilView(z, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
+            cmd->OMSetRenderTargets(1, &color, FALSE, &z);
             bool imported = importedVertexCount != 0;
-            list->SetPipelineState((imported ? models : balls)[fits != nullptr].Get());
+            cmd->SetPipelineState((imported ? models : balls)[metal].Get());
             if (imported) {
-                geometry(list, importedBuffer.Get(), sizeof(waltzkin::Mesh::RasterVertex));
-                list->DrawInstanced(importedVertexCount, 1, 0, 0);
+                geometry(cmd, importedBuffer.Get(), sizeof(waltzkin::Mesh::RasterVertex));
+                cmd->DrawInstanced(importedVertexCount, 1, 0, 0);
             } else {
-                geometry(list, mesh.Get(), sizeof(waltzkin::Vec3));
-                list->DrawInstanced(meshVertexCount, static_cast<UINT>(scene[sceneConstantCount - 2][0]), 0, 0);
+                geometry(cmd, mesh.Get(), sizeof(waltzkin::Vec3));
+                cmd->DrawInstanced(meshVertexCount, static_cast<UINT>(scene[sceneConstantCount - 2][0]), 0, 0);
             }
-            list->OMSetRenderTargets(1, &color, FALSE, nullptr);
+            cmd->OMSetRenderTargets(1, &color, FALSE, nullptr);
             profiler.endPass(Profiler::Opaque);
         }
         if (showOutline && scene && scene[0][3] >= 0) {
-            list->SetPipelineState(outline.Get());
-            list->DrawInstanced(3, 1, 0, 0);
+            cmd->SetPipelineState(outline.Get());
+            cmd->DrawInstanced(3, 1, 0, 0);
             profiler.endPass(Profiler::Outline);
         }
+    };
+    auto drawScene = [&](UINT slot, UINT depthSlot, D3D12_VIEWPORT vp, ImageSize size, bool showOutline) {
+        renderScene(list, slot, depthSlot, vp, size, showOutline, fits != nullptr,
+                    [&] { profiler.endPass(Profiler::Background); });
     };
     Resource output, outputDepth;
     Readback image, snapshot;
@@ -764,6 +772,40 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
     profiler.resolve();
     if (!present(display, 1)) return false;
     if ((capture || imagePath) && !frame.commands.wait()) return false;
+    if (benchmarkRequested && raster && !profiler.enabled() && !capture && !imagePath) {
+        // The normal draw has populated the shadow cache and candidate constants.
+        // A uses the same scene with Schlick + Split-Sum. B uses the selected settings.
+        if (!frame.commands.wait()) return false;
+        Resource baseline;
+        if (gpuDevice.buffer(baseline, alignConstant(sceneConstantCount * 16), D3D12_HEAP_TYPE_UPLOAD) &&
+            gpuDevice.texture(output, renderSize.width, renderSize.height, colorFormat, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                              D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
+            gpuDevice.texture(outputDepth, renderSize.width, renderSize.height, DXGI_FORMAT_D32_FLOAT,
+                              D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
+            SUCCEEDED(baseline->Map(0, &empty, &mapped))) {
+            memcpy(mapped, scene, sceneConstantCount * 16);
+            memset(static_cast<BYTE*>(mapped) + (sceneConstantCount - 1) * 16, 0, 2 * sizeof(float));
+            baseline->Unmap(0, nullptr);
+            gpuDevice.device->CreateRenderTargetView(output.Get(), nullptr, rtv.cpu(outputSlot));
+            gpuDevice.device->CreateDepthStencilView(outputDepth.Get(), nullptr, dsv.cpu(2));
+            std::ofstream csv(benchmarkPath);
+            auto draw = [&](List* cmd, bool candidate, auto mark) {
+                cmd->SetDescriptorHeaps(1, srv.heap.GetAddressOf());
+                cmd->SetGraphicsRootSignature(root.Get());
+                cmd->SetGraphicsRootConstantBufferView(0, address);
+                cmd->SetGraphicsRootConstantBufferView(1, candidate ? address + sceneOffset : baseline->GetGPUVirtualAddress());
+                cmd->SetGraphicsRootConstantBufferView(2, address + metalOffset);
+                cmd->SetGraphicsRootConstantBufferView(3, address + shadowOffset);
+                cmd->SetGraphicsRootDescriptorTable(4, srv.gpu(display.index * textureCount));
+                cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                renderScene(cmd, outputSlot, 2, {0, 0, float(renderSize.width), float(renderSize.height), 0, 1},
+                            renderSize, false, candidate && fits, mark);
+            };
+            benchmarkSaved = csv && gpu::benchmark(gpuDevice, csv, draw);
+            csv.close();
+            benchmarkSaved = benchmarkSaved && !csv.fail();
+        }
+    }
     captured = capture && snapshot.save({w, h}, *capture);
     imageSaved = imagePath && image.save(renderSize, *imagePath);
     return true;

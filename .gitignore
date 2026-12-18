@@ -65,6 +65,7 @@ vcpkg_installed/
 *.dwo
 
 # test output & cache
+__pycache__/
 Testing/
 .cache/
 

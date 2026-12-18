@@ -66,6 +66,8 @@ class Viewport
 
     void shutdownUI();
     gpu::Profiler profiler;
+    bool benchmarkRequested = false;
+    bool benchmarkSaved = false;
 
   private:
     using Resource = gpu::Resource;
@@ -85,7 +87,7 @@ class Viewport
         UINT index{};
     };
     gpu::Device gpuDevice;
-    std::filesystem::path debugLog;
+    std::filesystem::path debugLog, benchmarkPath;
     Window display, settings;
     gpu::Heap rtv, dsv, srv;
     std::vector<UINT> freeDescriptors;
