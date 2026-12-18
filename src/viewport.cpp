@@ -196,6 +196,7 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
 bool Viewport::initialize(HWND window, HWND controls, const std::filesystem::path &shader)
 {
     if (!gpuDevice.init()) return false;
+    profiler.init(gpuDevice); // Optional on devices without timestamp support.
     if (GetEnvironmentVariableW(L"WALTZKIN_D3D12_DEBUG", nullptr, 0))
         debugLog = shader.parent_path() / L"d3d12.log";
     auto *device = gpuDevice.device.Get();
@@ -435,6 +436,7 @@ bool Viewport::setMeshes(const MeshList &sources)
     }
     if (!waitIdle()) return false;
     shadowValid = false;
+    if (profiler.enabled()) profiler.reset();
     cachedMeshes = sources;
     importedBuffer = std::move(buffer);
     importedVertexCount = static_cast<UINT>(count);
@@ -612,6 +614,16 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
     if (!begin(display, {w, h})) return false;
     auto &frame = display.frames[display.index];
     auto *list = frame.commands.list.Get();
+    const auto fitted = actualSize ? renderSize : fitImage(renderSize, {w, h});
+    if (profiler.enabled()) {
+        const auto* spec = raster ? scene[sceneConstantCount - 1] : nullptr;
+        const Profiler::Config config{
+            fitted.width, fitted.height, std::min(fitted.width, w), std::min(fitted.height, h), w, h,
+            raster, fits != nullptr, view[12] != 0, lightingVersion,
+            raster ? static_cast<unsigned>(scene[2][3]) : 0u, spec ? static_cast<unsigned>(spec[0]) : 0u,
+            spec ? static_cast<unsigned>(spec[3]) : 0u, importedVertexCount, spec ? spec[2] : 0.f};
+        profiler.begin(list, display.index, config, capture || imagePath);
+    }
     if (pixels) {
         if (imageSize != sphereSize) {
             if (!gpuDevice.texture(sphere, imageSize.width, imageSize.height, DXGI_FORMAT_R32G32B32A32_FLOAT,
@@ -624,6 +636,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         if (upload) {
             Pixels source{pixels, static_cast<UINT>(imageSize.width * sizeof(ViewportPixel))};
             if (!gpuDevice.upload(list, sphere.Get(), &source, frame.staging)) return false;
+            profiler.endPass(Profiler::Upload);
         }
     }
     frame.pathImage = pixels ? sphere : Resource{};
@@ -655,10 +668,10 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         geometry(list, importedBuffer.Get(), sizeof(waltzkin::Mesh::RasterVertex));
         list->DrawInstanced(importedVertexCount, 1, 0, 0);
         transition(list, shadowMap.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        profiler.endPass(Profiler::Shadow);
     }
     bindTextures(frame);
     list->SetGraphicsRootDescriptorTable(4, srv.gpu(display.index * textureCount));
-    const auto fitted = actualSize ? renderSize : fitImage(renderSize, {w, h});
     const D3D12_VIEWPORT viewport{
         float((w - fitted.width) / 2), float((h - fitted.height) / 2), float(fitted.width), float(fitted.height), 0, 1};
     auto drawScene = [&](UINT slot, UINT depthSlot, D3D12_VIEWPORT vp, ImageSize size, bool showOutline) {
@@ -669,6 +682,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         area(list, vp, size);
         list->SetPipelineState(background.Get());
         list->DrawInstanced(3, 1, 0, 0);
+        profiler.endPass(Profiler::Background);
         if (raster) {
             auto z = dsv.cpu(depthSlot);
             list->ClearDepthStencilView(z, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
@@ -683,10 +697,12 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                 list->DrawInstanced(meshVertexCount, static_cast<UINT>(scene[sceneConstantCount - 2][0]), 0, 0);
             }
             list->OMSetRenderTargets(1, &color, FALSE, nullptr);
+            profiler.endPass(Profiler::Opaque);
         }
         if (showOutline && scene && scene[0][3] >= 0) {
             list->SetPipelineState(outline.Get());
             list->DrawInstanced(3, 1, 0, 0);
+            profiler.endPass(Profiler::Outline);
         }
     };
     Resource output, outputDepth;
@@ -743,8 +759,9 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         ImGui::Render();
         ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), list);
         ImGui::SetCurrentContext(controlsContext);
+        profiler.endPass(Profiler::Overlay);
     }
-
+    profiler.resolve();
     if (!present(display, 1)) return false;
     if ((capture || imagePath) && !frame.commands.wait()) return false;
     captured = capture && snapshot.save({w, h}, *capture);

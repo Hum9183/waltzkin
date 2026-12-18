@@ -54,7 +54,7 @@ struct SettingsSection {
 };
 
 enum class Section { renderer, postProcess, pathTracing, rasterization, debug, camera,
-                     exposure, softClip, sampleLimits, diffuse, specular, directSpecular, fresnel, visibility, materials, assignments, metal, rasterMetal };
+                     exposure, softClip, sampleLimits, diffuse, specular, directSpecular, fresnel, visibility, materials, assignments, metal, rasterMetal, profiler };
 SettingsSection settingsSections[]{
     {"renderer", L"renderer", true}, {"post-process", L"post-process", true},
     {"path-tracing", L"path-tracing", true}, {"rasterization", L"rasterization", true},
@@ -65,8 +65,9 @@ SettingsSection settingsSections[]{
     {"fresnel", L"fresnel", false}, {"visibility", L"visibility", false},
     {"materials", L"materials", true}, {"assignments", L"assignments", false},
     {"metal", L"metal", true}, {"raster-metal", L"raster-metal", true},
+    {"gpu-profiler", L"gpu-profiler", false},
 };
-static_assert(std::size(settingsSections) == static_cast<unsigned>(Section::rasterMetal) + 1);
+static_assert(std::size(settingsSections) == static_cast<unsigned>(Section::profiler) + 1);
 
 void loadSection(SettingsSection& section, const wchar_t* key)
 {
@@ -447,6 +448,76 @@ bool switchMaterial(HWND window, const std::string& id, int slot = -1);
 void switchMetalFresnel(HWND window, waltzkin::MetalFresnel mode);
 bool switchPreset(HWND window, const std::string& id);
 
+constexpr UINT_PTR profilerTimer = 43;
+bool profilerRequest = false;
+
+bool setProfiling(HWND window, bool enable)
+{
+    if (enable) {
+        if (!viewport.profiler.available() || !SetTimer(window, profilerTimer, 16, nullptr)) return false;
+    } else {
+        KillTimer(window, profilerTimer);
+    }
+    viewport.profiler.enable(enable);
+    return true;
+}
+
+bool exportProfile()
+{
+    if (!viewport.profiler.size()) return false;
+    std::ofstream file(buildDirectory / L"gpu-profile.csv");
+    viewport.profiler.csv(file);
+    file.close();
+    return static_cast<bool>(file);
+}
+
+void drawProfiler(HWND window)
+{
+    using P = gpu::Profiler;
+    auto& gpuTime = viewport.profiler;
+    if (!gpuTime.available()) {
+        ImGui::TextDisabled("Timestamps unavailable");
+        return;
+    }
+    bool enabled = gpuTime.enabled();
+    if (ImGui::Checkbox("Live", &enabled)) setProfiling(window, enabled);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Redraw continuously. Turn off to freeze the results.");
+    ImGui::SameLine();
+    if (ImGui::Button("Reset##profile")) gpuTime.reset();
+    ImGui::SameLine();
+    ImGui::TextDisabled("%3u / %u", gpuTime.size(), P::capacity);
+    if (!gpuTime.size()) {
+        ImGui::TextDisabled(enabled ? "Waiting for GPU" : "Enable Live to collect GPU times");
+        return;
+    }
+    const auto& config = gpuTime.config();
+    ImGui::Text("%s  %d x %d", config.raster ? "Raster" : "Path display", config.width, config.height);
+    if (config.visibleWidth != config.width || config.visibleHeight != config.height)
+        ImGui::TextDisabled("Clipped to %d x %d", config.visibleWidth, config.visibleHeight);
+    if (ImGui::BeginTable("##gpu", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("Pass", 0, 1.6f);
+        ImGui::TableSetupColumn("N", 0, 0.65f);
+        ImGui::TableSetupColumn("P50 ms", 0, 1.1f);
+        ImGui::TableSetupColumn("P95 ms", 0, 1.1f);
+        ImGui::TableHeadersRow();
+        for (unsigned i = 0; i < P::Count; ++i) {
+            const auto stats = gpuTime.stats(static_cast<P::Pass>(i));
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(P::names[i]);
+            ImGui::TableNextColumn();
+            ImGui::Text("%3u", stats.samples);
+            for (double value : {stats.median, stats.p95}) {
+                ImGui::TableNextColumn();
+                if (stats.samples) ImGui::Text("%.3f", value);
+                else ImGui::TextDisabled("--");
+            }
+        }
+        ImGui::EndTable();
+    }
+    ImGui::TextWrapped("Excludes CPU, Settings and Present");
+}
+
 void pollAutomation(HWND window)
 {
     if (automationRequest) return;
@@ -467,7 +538,19 @@ void pollAutomation(HWND window)
     automationCapture = false;
     automationImagePath.clear();
     automationMinSamples = 0;
-    if (action == "section") {
+    profilerRequest = action == "profiler";
+    if (profilerRequest) {
+        std::string op;
+        args >> op;
+        if (op == "on" || op == "off") valid = setProfiling(window, op == "on");
+        else if (op == "reset") viewport.profiler.reset();
+        else if (op == "csv") {
+            std::ofstream reply(directory / L"control.reply");
+            if (exportProfile()) reply << "ok file=gpu-profile.csv frames=" << viewport.profiler.size() << '\n';
+            else reply << "error no samples or could not write gpu-profile.csv\n";
+            return;
+        } else valid = op.empty() || op == "status";
+    } else if (action == "section") {
         std::string name;
         std::string operation;
         args >> name >> operation;
@@ -2305,6 +2388,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                               message == WM_RBUTTONDOWN) && (GetKeyState(VK_MENU) & 0x8000);
     switch (message) {
     case WM_TIMER:
+        if (wParam == profilerTimer && viewport.profiler.enabled() && !IsIconic(window))
+            InvalidateRect(window, nullptr, FALSE);
         if (wParam == automationTimer) {
             finishEnvironmentSwitch(window);
             pollAutomation(window);
@@ -2453,6 +2538,12 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         const auto& preset = environmentPresets[activeEnvironment];
         const auto& assets = assetSets[activeAssets];
         const auto sceneSnapshot = assets.spheres;
+        // Material changes replace the immutable scene. Keep camera motion in the same history.
+        static std::weak_ptr<const std::vector<Sphere>> profiledScene;
+        if (viewport.profiler.enabled() && profiledScene.lock() != sceneSnapshot) {
+            viewport.profiler.reset();
+            profiledScene = sceneSnapshot;
+        }
         const auto& spheres = *sceneSnapshot;
         const Camera camera = currentCamera();
         const bool imported = !assets.meshes.empty();
@@ -2946,6 +3037,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 ImGui::Text("Mask 0x%X", visibleLightingComponents());
                 ImGui::TreePop();
             }
+            if (section(Section::profiler, "GPU Profiler")) {
+                drawProfiler(window);
+                ImGui::TreePop();
+            }
             if (section(Section::camera, "Camera")) {
                 const auto eye = camera.eye();
                 float position[]{eye.x, eye.y, eye.z};
@@ -3154,6 +3249,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 reply << " counts=" << frame->counts[0] << ',' << frame->counts[1]
                       << ',' << frame->counts[2] << ',' << frame->counts[3] << ',' << frame->counts[transmissionTerm];
             }
+            if (profilerRequest) viewport.profiler.report(reply);
             reply << '\n';
             automationRequest = false;
             automationImagePath.clear();

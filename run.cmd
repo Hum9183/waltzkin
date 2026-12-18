@@ -15,7 +15,7 @@ if not exist "importer\lib\Release\assimp-vc143-mt.lib" (
 )
 set "WALTZKIN_IMGUI=..\third_party\imgui"
 cl /nologo /I"assimp-6.0.4\include" /I"importer\include" /I"%WALTZKIN_IMGUI%" /I"%WALTZKIN_IMGUI%\backends" /I"%WindowsSdkDir%Include\%WindowsSDKVersion%cppwinrt" /I"oidn\include" /std:c++17 /O2 /EHsc /W4 /utf-8 ^
-    ..\src\main.cpp ..\src\mesh.cpp ..\src\brdf.cpp ..\src\environment.cpp ..\src\viewport.cpp ..\src\gpu.cpp ..\src\denoise.cpp ^
+    ..\src\main.cpp ..\src\mesh.cpp ..\src\brdf.cpp ..\src\environment.cpp ..\src\viewport.cpp ..\src\gpu.cpp ..\src\gpu_profiler.cpp ..\src\denoise.cpp ^
     "%WALTZKIN_IMGUI%\imgui.cpp" "%WALTZKIN_IMGUI%\imgui_draw.cpp" ^
     "%WALTZKIN_IMGUI%\imgui_tables.cpp" "%WALTZKIN_IMGUI%\imgui_widgets.cpp" ^
     "%WALTZKIN_IMGUI%\backends\imgui_impl_win32.cpp" "%WALTZKIN_IMGUI%\backends\imgui_impl_dx12.cpp" ^

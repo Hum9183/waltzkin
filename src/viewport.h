@@ -3,7 +3,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <cstdint>
-#include "gpu.h"
+#include "gpu_profiler.h"
 
 #include "environment.h"
 #include "mesh.h"
@@ -57,6 +57,7 @@ class Viewport
     void setEnvironment(const EnvironmentTextures &textures)
     {
         environmentTextures = textures;
+        ++lightingVersion;
     }
     bool draw(int width, int height, const float (&view)[viewConstantCount], const float (*scene)[4], bool raster,
               ImageSize renderSize, bool actualSize, const ViewportPixel *pixels, ImageSize imageSize, bool upload,
@@ -64,6 +65,7 @@ class Viewport
               const std::filesystem::path *imagePath, bool &imageSaved, const MetalFit *fits);
 
     void shutdownUI();
+    gpu::Profiler profiler;
 
   private:
     using Resource = gpu::Resource;
@@ -100,6 +102,7 @@ class Viewport
     UINT meshVertexCount{}, importedVertexCount{};
     MeshList cachedMeshes;
     EnvironmentTextures environmentTextures;
+    unsigned lightingVersion{};
     ImageSize sphereSize{};
     static constexpr UINT shadowSize = 2048;
     bool shadowValid = false;
