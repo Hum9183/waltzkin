@@ -7,11 +7,14 @@ namespace waltzkin {
 class Mesh {
 public:
     static std::shared_ptr<const Mesh> load(const std::filesystem::path& file, Vec3 center, float radius);
-    bool intersect(Vec3 origin, Vec3 direction, float& distance, Vec3& normal, unsigned* slot = nullptr) const;
+    bool intersect(Vec3 origin, Vec3 direction, float& distance, Vec3& normal, unsigned* slot = nullptr,
+                   Vec3* shading = nullptr) const;
     const std::vector<std::string>& slots() const { return names; }
+    struct RasterVertex { Vec3 position, normal, geometric; unsigned slot; };
+    void appendRasterVertices(std::vector<RasterVertex>& vertices, unsigned firstSlot) const;
     size_t triangleCount() const { return triangles.size(); }
 private:
-    struct Triangle { Vec3 a, b, c, normal; unsigned slot; };
+    struct Triangle { Vec3 a, b, c, normal; unsigned slot; Vec3 normals[3]{}; };
     struct Node {
         Vec3 low, high;
         unsigned start, count, right;

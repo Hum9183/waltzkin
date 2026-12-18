@@ -13,6 +13,11 @@ Vec3 sub(Vec3 a, Vec3 b) { return {a.x-b.x, a.y-b.y, a.z-b.z}; }
 Vec3 scale(Vec3 v, float s) { return {v.x*s, v.y*s, v.z*s}; }
 Vec3 cross3(Vec3 a, Vec3 b) { return {a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x}; }
 float dot3(Vec3 a, Vec3 b) { return a.x*b.x+a.y*b.y+a.z*b.z; }
+Vec3 unitOr(Vec3 v, Vec3 fallback)
+{
+    const float length2 = dot3(v,v);
+    return length2 > 1e-12f && std::isfinite(length2) ? scale(v,1.f/std::sqrt(length2)) : fallback;
+}
 void expand(Vec3& lo, Vec3& hi, Vec3 p)
 {
     lo = {std::min(lo.x,p.x), std::min(lo.y,p.y), std::min(lo.z,p.z)};
@@ -24,8 +29,9 @@ constexpr float inf = std::numeric_limits<float>::infinity();
 std::shared_ptr<const Mesh> Mesh::load(const std::filesystem::path& file, Vec3 center, float radius)
 {
     Assimp::Importer importer;
+    // Assimp defaults to unrestricted smoothing when vertex normals are missing.
     const auto scene = importer.ReadFile(file.u8string(), aiProcess_Triangulate |
-        aiProcess_PreTransformVertices | aiProcess_ValidateDataStructure);
+        aiProcess_PreTransformVertices | aiProcess_GenSmoothNormals | aiProcess_ValidateDataStructure);
     if (!scene) return {};
     auto mesh = std::make_shared<Mesh>();
     Vec3 lo{inf,inf,inf}, hi{-inf,-inf,-inf};
@@ -55,6 +61,12 @@ std::shared_ptr<const Mesh> Mesh::load(const std::filesystem::path& file, Vec3 c
             if (face.mNumIndices != 3) continue;
             const auto* idx = face.mIndices;
             Triangle tri{point(idx[0]),point(idx[1]),point(idx[2]),{},slot};
+            if (part.HasNormals()) {
+                for (unsigned j = 0; j < 3; ++j) {
+                    const auto& n = part.mNormals[idx[j]];
+                    tri.normals[j] = {n.x,n.y,n.z};
+                }
+            }
             for (auto p : {tri.a,tri.b,tri.c}) {
                 if (!std::isfinite(dot3(p,p))) return {};
                 expand(lo,hi,p);
@@ -78,6 +90,10 @@ std::shared_ptr<const Mesh> Mesh::load(const std::filesystem::path& file, Vec3 c
         const auto n = cross3(sub(tri.b,tri.a),sub(tri.c,tri.a));
         const float length = std::sqrt(dot3(n,n));
         if (length > 0) tri.normal = scale(n,1.f/length);
+        for (auto& vertex : tri.normals) {
+            vertex = unitOr(vertex, tri.normal);
+            if (dot3(vertex,tri.normal) < 0) vertex = scale(vertex,-1);
+        }
     }
     tris.erase(std::remove_if(tris.begin(),tris.end(),[](const Triangle& t) {
         return !(dot3(t.normal,t.normal)>0);
@@ -85,6 +101,15 @@ std::shared_ptr<const Mesh> Mesh::load(const std::filesystem::path& file, Vec3 c
     if (tris.empty() || tris.size()>UINT32_MAX/2) return {};
     mesh->build(0,static_cast<unsigned>(tris.size()));
     return mesh;
+}
+
+void Mesh::appendRasterVertices(std::vector<RasterVertex>& vertices, unsigned firstSlot) const
+{
+    for (const auto& tri : triangles) {
+        unsigned corner = 0;
+        for (auto p : {tri.a, tri.b, tri.c})
+            vertices.push_back({p, tri.normals[corner++], tri.normal, firstSlot + tri.slot});
+    }
 }
 
 unsigned Mesh::build(unsigned start, unsigned count)
@@ -111,7 +136,7 @@ unsigned Mesh::build(unsigned start, unsigned count)
     return index;
 }
 
-bool Mesh::intersect(Vec3 origin, Vec3 direction, float& distance, Vec3& normal, unsigned* slot) const
+bool Mesh::intersect(Vec3 origin, Vec3 direction, float& distance, Vec3& normal, unsigned* slot, Vec3* shading) const
 {
     // Median splits bound depth by the bit width of the triangle count.
     unsigned stack[34]{}, top = 1;
@@ -153,7 +178,16 @@ bool Mesh::intersect(Vec3 origin, Vec3 direction, float& distance, Vec3& normal,
             if (!(t>0 && t<distance)) continue;
             distance = t;
             if (slot) *slot = tri.slot;
-            normal = dot3(tri.normal,direction)>0 ? scale(tri.normal,-1) : tri.normal;
+            const float side = dot3(tri.normal,direction)>0 ? -1.f : 1.f;
+            normal = scale(tri.normal,side);
+            if (shading) {
+                const auto& n = tri.normals;
+                const float w = 1.f-u-v;
+                const auto ns = unitOr({side*(w*n[0].x+u*n[1].x+v*n[2].x),
+                                        side*(w*n[0].y+u*n[1].y+v*n[2].y),
+                                        side*(w*n[0].z+u*n[1].z+v*n[2].z)}, normal);
+                *shading = dot3(ns,direction) < 0 ? ns : normal;
+            }
             hit = true;
         }
     }
