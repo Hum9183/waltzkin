@@ -100,17 +100,17 @@ class Viewport
     bool waitIdle() const;
     bool initPipelines(const std::filesystem::path &);
     gpu::Ptr<ID3D12RootSignature> root;
-    struct IndexTrial {
-        Resource vertices, indices, faces, expanded;
-        UINT unique{};
-        bool prepare(const gpu::Device &, const MeshList &, UINT count);
-    } trial;
-    Pipeline sharedLit, sharedDepth, sharedSolid;
+    struct IndexedMesh {
+        Resource vertices, indices, faces;
+        UINT count{}, unique{};
+        void draw(gpu::List *) const;
+    } importedMesh;
+    Pipeline sharedLit[2], sharedDepth, sharedSolid;
     Pipeline depthOnly[2], solid[2];
-    Pipeline background, outline, shadow, balls[2], models[2];
-    Resource mesh, importedBuffer, depth, shadowMap, sphere;
+    Pipeline background, outline, shadow, balls[2], legacyLit;
+    Resource mesh, depth, shadowMap, sphere;
     Resource brdfLut, dielectricAlbedoLut, specularLobeLut, metalBasis, metalIntegral;
-    UINT meshVertexCount{}, importedVertexCount{};
+    UINT meshVertexCount{};
     MeshList cachedMeshes;
     EnvironmentTextures environmentTextures;
     unsigned lightingVersion{};

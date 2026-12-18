@@ -6,7 +6,7 @@ Waltzkin は、CPU パストレーシングを基準に、Direct3D 12 のラス�
 
 | 対象 | CPU パストレーシング | D3D12 ラスタライズ |
 |---|---|---|
-| 形状（静的メッシュは両方式で頂点法線に対応） | 解析球、BVH で交差判定する静的三角形メッシュ | 三角形化した球、静的メッシュ（指向性ライトの Shadow Map 対応） |
+| 形状（静的メッシュは両方式で頂点法線に対応） | 解析球、BVH で交差判定する静的三角形メッシュ | 三角形化した球、静的メッシュ（通常描画と Shadow Map で頂点を共有） |
 | 金属 | 複素 IOR による導体フレネル（厳密式／簡略式）。多重散乱は Kulla–Conty（既定）／Smith Random Walk／[Arnold 比較用の近似](docs/research/dragon.md#金属補償項の一般化) | [Schlick（既定）／Belcour 4基底の GPU 比較](docs/research/metal-fresnel.md) |
 | ガラス | 粗面屈折、内部反射、全反射、光路長に応じた Beer–Lambert 吸収 | 透過・屈折は未対応 |
 | 環境光 | HDRI と BRDF の重点サンプリングを組み合わせて積分 | 鏡面反射は Split-Sum、Filtered、Precomputed から選択。[自己反射は CPU 検証段階](docs/research/dragon.md#少数レイでの自己反射)（[GPU 負荷の評価基準](docs/research/ps5-performance.md)） |

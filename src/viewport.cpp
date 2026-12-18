@@ -5,8 +5,6 @@
 
 #include <algorithm>
 #include <iterator>
-#include <unordered_map>
-#include <string_view>
 #include <type_traits>
 #include <cstdint>
 #include <cmath>
@@ -23,11 +21,7 @@
 using namespace gpu;
 namespace
 {
-struct SharedVertex {
-    waltzkin::Vec3 position, normal;
-    UINT slot;
-};
-static_assert(sizeof(SharedVertex) == 28);
+using SharedVertex = waltzkin::Mesh::SharedVertex;
 constexpr UINT textureCount = 11;
 constexpr UINT outputSlot = 2 * frameCount;
 constexpr UINT imguiStart = frameCount * textureCount;
@@ -163,6 +157,7 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
     const D3D12_INPUT_ELEMENT_DESC sharedAttributes[]{
         attributes[0], attributes[1], {"BLENDINDICES", 0, DXGI_FORMAT_R32_UINT, 0, offsetof(SharedVertex, slot)}};
     const D3D_SHADER_MACRO faces[]{{"FACE_BUFFER", "1"}, {nullptr, nullptr}};
+    const D3D_SHADER_MACRO metalFaces[]{{"FACE_BUFFER", "1"}, {"BELCOUR", "1"}, {nullptr, nullptr}};
     const D3D_SHADER_MACRO defines[]{{"BELCOUR", "1"}, {nullptr, nullptr}};
     auto compile = [&](const char *name, const char *target, Ptr<ID3DBlob> &output, const D3D_SHADER_MACRO *macros = nullptr) {
         Ptr<ID3DBlob> errors;
@@ -171,11 +166,12 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
         if (errors) OutputDebugStringA(static_cast<const char *>(errors->GetBufferPointer()));
         return SUCCEEDED(hr);
     };
-    Ptr<ID3DBlob> vs, ps, sphereVS, importedVS, lit, metal, shadowVS, outlinePS, solidPS, sharedVS, facePS;
+    Ptr<ID3DBlob> vs, ps, sphereVS, importedVS, lit, metal, shadowVS, outlinePS, solidPS, sharedVS, facePS, faceMetalPS;
     if (!compile("vs", "vs_5_0", vs) || !compile("ps", "ps_5_0", ps) || !compile("sphereVS", "vs_5_0", sphereVS) ||
         !compile("importedVS", "vs_5_0", importedVS) || !compile("spherePS", "ps_5_0", lit) ||
         !compile("spherePS", "ps_5_0", metal, defines) || !compile("shadowVS", "vs_5_0", shadowVS) ||
         !compile("sharedVS", "vs_5_0", sharedVS) || !compile("spherePS", "ps_5_0", facePS, faces) ||
+        !compile("spherePS", "ps_5_0", faceMetalPS, metalFaces) ||
         !compile("solidPS", "ps_5_0", solidPS) || !compile("outlinePS", "ps_5_0", outlinePS))
         return false;
     auto make = [&](Pipeline &result, const Ptr<ID3DBlob> &vertex, const Ptr<ID3DBlob> &pixel, UINT inputs) {
@@ -203,12 +199,13 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
         desc.SampleDesc.Count = 1;
         return SUCCEEDED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&result)));
     };
-    return make(background, vs, ps, 0) && make(outline, vs, outlinePS, 0) && make(shadow, shadowVS, {}, 4) &&
-           make(sharedLit, sharedVS, facePS, 3) && make(sharedDepth, sharedVS, {}, 3) &&
-           make(sharedSolid, sharedVS, solidPS, 3) && make(depthOnly[0], sphereVS, {}, 1) && make(depthOnly[1], importedVS, {}, 4) &&
+    return make(background, vs, ps, 0) && make(outline, vs, outlinePS, 0) && make(shadow, shadowVS, {}, 1) &&
+           make(sharedLit[0], sharedVS, facePS, 3) && make(sharedLit[1], sharedVS, faceMetalPS, 3) &&
+           make(sharedDepth, sharedVS, {}, 3) && make(sharedSolid, sharedVS, solidPS, 3) &&
+           make(depthOnly[0], sphereVS, {}, 1) && make(depthOnly[1], importedVS, {}, 4) &&
            make(solid[0], sphereVS, solidPS, 1) && make(solid[1], importedVS, solidPS, 4) &&
            make(balls[0], sphereVS, lit, 1) && make(balls[1], sphereVS, metal, 1) &&
-           make(models[0], importedVS, lit, 4) && make(models[1], importedVS, metal, 4);
+           make(legacyLit, importedVS, lit, 4);
 }
 
 bool Viewport::initialize(HWND window, HWND controls, const std::filesystem::path &shader)
@@ -421,74 +418,43 @@ bool Viewport::prepareEnvironment(const Environment &skybox, const std::filesyst
     return true;
 }
 
-// Only allocate the additional streams on demand. Keep the BVH triangle order
-// so PrimitiveID addresses the original face normals and preserves depth ties.
-bool Viewport::IndexTrial::prepare(const Device &device, const MeshList &sources, UINT count)
+void Viewport::IndexedMesh::draw(List *cmd) const
 {
-    if (unique) return true;
-    if (!count) return false;
-    try {
-        std::vector<waltzkin::Mesh::RasterVertex> corners;
-        corners.reserve(count);
-        UINT slot = 0;
-        for (const auto &source : sources) {
-            source->appendRasterVertices(corners, slot);
-            slot += static_cast<UINT>(source->slots().size());
-        }
-        std::vector<SharedVertex> stream, compact;
-        std::vector<UINT> ids;
-        std::vector<waltzkin::Vec3> geometric;
-        stream.reserve(count);
-        ids.reserve(count);
-        geometric.reserve(count / 3);
-        // Views point into the reserved stream. Compare exact bytes, including normal and slot seams.
-        std::unordered_map<std::string_view, UINT> lookup;
-        for (const auto &v : corners) {
-            if (stream.size() % 3 == 0) geometric.push_back(v.geometric);
-            stream.push_back({v.position, v.normal, v.slot});
-            std::string_view key(reinterpret_cast<const char *>(&stream.back()), sizeof(SharedVertex));
-            auto entry = lookup.emplace(key, static_cast<UINT>(compact.size()));
-            if (entry.second) compact.push_back(stream.back());
-            ids.push_back(entry.first->second);
-        }
-        auto upload = [&](Resource &target, const auto &data, D3D12_RESOURCE_STATES state) {
-            return device.uploadBuffer(target, data.data(), static_cast<UINT>(data.size() * sizeof(data[0])), state);
-        };
-        if (!upload(vertices, compact, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) ||
-            !upload(expanded, stream, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) ||
-            !upload(indices, ids, D3D12_RESOURCE_STATE_INDEX_BUFFER) ||
-            !upload(faces, geometric, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) return false;
-        unique = static_cast<UINT>(compact.size());
-        return true;
-    } catch (const std::bad_alloc &) {
-        return false;
-    }
+    geometry(cmd, vertices.Get(), sizeof(SharedVertex));
+    const D3D12_INDEX_BUFFER_VIEW ib{indices->GetGPUVirtualAddress(), UINT(count * sizeof(UINT)), DXGI_FORMAT_R32_UINT};
+    cmd->IASetIndexBuffer(&ib);
+    cmd->DrawIndexedInstanced(count, 1, 0, 0, 0);
 }
 
 bool Viewport::setMeshes(const MeshList &sources)
 {
     if (sources == cachedMeshes) return true;
-    Resource buffer;
+    IndexedMesh next;
     size_t count = 0;
     for (const auto &source : sources)
         count += 3 * source->triangleCount();
+    if (count > UINT_MAX / sizeof(SharedVertex)) return false;
     if (count) {
-        using Vertex = waltzkin::Mesh::RasterVertex;
-        if (count > UINT_MAX / sizeof(Vertex)) return false;
-        std::vector<Vertex> vertices;
+        waltzkin::Mesh::IndexedGeometry data;
         try {
-            vertices.reserve(count);
+            data.indices.reserve(count);
+            data.faces.reserve(count / 3);
+            unsigned firstSlot = 0;
+            for (const auto &source : sources) {
+                source->appendIndexed(data, firstSlot);
+                firstSlot += static_cast<unsigned>(source->slots().size());
+            }
         } catch (const std::bad_alloc &) {
             return false;
         }
-        unsigned firstSlot = 0;
-        for (const auto &source : sources) {
-            source->appendRasterVertices(vertices, firstSlot);
-            firstSlot += static_cast<unsigned>(source->slots().size());
-        }
-
-        if (!gpuDevice.uploadBuffer(buffer, vertices.data(), static_cast<UINT>(count * sizeof(Vertex)),
-                                    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)) return false;
+        auto upload = [&](Resource &target, const auto &values, D3D12_RESOURCE_STATES state) {
+            return gpuDevice.uploadBuffer(target, values.data(), static_cast<UINT>(values.size() * sizeof(values[0])), state);
+        };
+        if (!upload(next.vertices, data.vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) ||
+            !upload(next.indices, data.indices, D3D12_RESOURCE_STATE_INDEX_BUFFER) ||
+            !upload(next.faces, data.faces, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) return false;
+        next.count = static_cast<UINT>(count);
+        next.unique = static_cast<UINT>(data.vertices.size());
     }
     if (count && !shadowMap) {
         if (!gpuDevice.texture(shadowMap, shadowSize, shadowSize, DXGI_FORMAT_R32_TYPELESS,
@@ -502,10 +468,8 @@ bool Viewport::setMeshes(const MeshList &sources)
     if (!waitIdle()) return false;
     shadowValid = false;
     if (profiler.enabled()) profiler.reset();
-    trial = {};
     cachedMeshes = sources;
-    importedBuffer = std::move(buffer);
-    importedVertexCount = static_cast<UINT>(count);
+    importedMesh = std::move(next);
     return true;
 }
 
@@ -688,7 +652,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
             fitted.width, fitted.height, std::min(fitted.width, w), std::min(fitted.height, h), w, h,
             raster, fits != nullptr, view[12] != 0, lightingVersion,
             raster ? static_cast<unsigned>(scene[2][3]) : 0u, spec ? static_cast<unsigned>(spec[0]) : 0u,
-            spec ? static_cast<unsigned>(spec[3]) : 0u, importedVertexCount, spec ? spec[2] : 0.f};
+            spec ? static_cast<unsigned>(spec[3]) : 0u, importedMesh.unique, spec ? spec[2] : 0.f};
         profiler.begin(list, display.index, config, capture || imagePath);
     }
     if (pixels) {
@@ -708,7 +672,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
     }
     frame.pathImage = pixels ? sphere : Resource{};
     const bool renderShadow =
-        raster && importedVertexCount && (static_cast<unsigned>(scene[2][3]) & 32u) && updateShadow(scene);
+        raster && importedMesh.count && (static_cast<unsigned>(scene[2][3]) & 32u) && updateShadow(scene);
     void *mapped;
     const D3D12_RANGE empty{};
     if (FAILED(frame.constants->Map(0, &empty, &mapped))) return false;
@@ -732,8 +696,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         list->ClearDepthStencilView(handle, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
         area(list, {0, 0, shadowSize, shadowSize, 0, 1}, {shadowSize, shadowSize});
         list->SetPipelineState(shadow.Get());
-        geometry(list, importedBuffer.Get(), sizeof(waltzkin::Mesh::RasterVertex));
-        list->DrawInstanced(importedVertexCount, 1, 0, 0);
+        importedMesh.draw(list);
         transition(list, shadowMap.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         profiler.endPass(Profiler::Shadow);
     }
@@ -743,6 +706,8 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         float((w - fitted.width) / 2), float((h - fitted.height) / 2), float(fitted.width), float(fitted.height), 0, 1};
     enum class Pass { Schlick, Belcour, Depth, Solid };
     enum class Stream { Original, Expanded, Indexed };
+    const Stream standard = importedMesh.count ? Stream::Indexed : Stream::Original;
+    Resource comparison; // Only the index benchmarks need a non-indexed baseline.
     auto renderScene = [&](List* cmd, UINT slot, UINT depthSlot, D3D12_VIEWPORT vp, ImageSize size,
                            bool showOutline, Pass pass, Stream stream, auto afterBackground) {
         auto color = rtv.cpu(slot);
@@ -758,28 +723,24 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
             cmd->ClearDepthStencilView(z, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
             if (pass == Pass::Depth) cmd->OMSetRenderTargets(0, nullptr, FALSE, &z);
             else cmd->OMSetRenderTargets(1, &color, FALSE, &z);
-            bool imported = importedVertexCount != 0;
-            const bool separateFaces = stream != Stream::Original;
-            const auto& pipeline = separateFaces ? (pass == Pass::Depth ? sharedDepth :
-                                                     pass == Pass::Solid ? sharedSolid : sharedLit) :
-                                   pass == Pass::Depth ? depthOnly[imported] :
-                                   pass == Pass::Solid ? solid[imported] :
-                                   (imported ? models : balls)[pass == Pass::Belcour];
-            cmd->SetPipelineState(pipeline.Get());
-            if (separateFaces) {
-                const bool indexed = stream == Stream::Indexed;
-                cmd->SetGraphicsRootShaderResourceView(5, trial.faces->GetGPUVirtualAddress());
-                geometry(cmd, indexed ? trial.vertices.Get() : trial.expanded.Get(), sizeof(SharedVertex));
-                if (indexed) {
-                    const D3D12_INDEX_BUFFER_VIEW ib{trial.indices->GetGPUVirtualAddress(),
-                                                   UINT(importedVertexCount * sizeof(UINT)), DXGI_FORMAT_R32_UINT};
-                    cmd->IASetIndexBuffer(&ib);
-                    cmd->DrawIndexedInstanced(importedVertexCount, 1, 0, 0, 0);
-                } else cmd->DrawInstanced(importedVertexCount, 1, 0, 0);
-            } else if (imported) {
-                geometry(cmd, importedBuffer.Get(), sizeof(waltzkin::Mesh::RasterVertex));
-                cmd->DrawInstanced(importedVertexCount, 1, 0, 0);
+            if (stream != Stream::Original) {
+                const auto &pipeline = pass == Pass::Depth ? sharedDepth :
+                                       pass == Pass::Solid ? sharedSolid : sharedLit[pass == Pass::Belcour];
+                cmd->SetPipelineState(pipeline.Get());
+                cmd->SetGraphicsRootShaderResourceView(5, importedMesh.faces->GetGPUVirtualAddress());
+                if (stream == Stream::Indexed) importedMesh.draw(cmd);
+                else {
+                    geometry(cmd, comparison.Get(), sizeof(SharedVertex));
+                    cmd->DrawInstanced(importedMesh.count, 1, 0, 0);
+                }
+            } else if (importedMesh.count) {
+                cmd->SetPipelineState((pass == Pass::Depth ? depthOnly[1] :
+                                       pass == Pass::Solid ? solid[1] : legacyLit).Get());
+                geometry(cmd, comparison.Get(), sizeof(waltzkin::Mesh::RasterVertex));
+                cmd->DrawInstanced(importedMesh.count, 1, 0, 0);
             } else {
+                cmd->SetPipelineState((pass == Pass::Depth ? depthOnly[0] :
+                                       pass == Pass::Solid ? solid[0] : balls[pass == Pass::Belcour]).Get());
                 geometry(cmd, mesh.Get(), sizeof(waltzkin::Vec3));
                 cmd->DrawInstanced(meshVertexCount, static_cast<UINT>(scene[sceneConstantCount - 2][0]), 0, 0);
             }
@@ -794,7 +755,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
     };
     auto drawScene = [&](UINT slot, UINT depthSlot, D3D12_VIEWPORT vp, ImageSize size, bool showOutline) {
         renderScene(list, slot, depthSlot, vp, size, showOutline, fits ? Pass::Belcour : Pass::Schlick,
-                    Stream::Original, [&] { profiler.endPass(Profiler::Background); });
+                    standard, [&] { profiler.endPass(Profiler::Background); });
     };
     Resource output, outputDepth;
     Readback image, snapshot;
@@ -862,21 +823,45 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         struct Pair {
             const char* mode;
             Pass a, b;
-            Stream first = Stream::Original, second = Stream::Original;
+            Stream first, second;
         };
         const Pair pairs[]{
-            {"settings", Pass::Schlick, fits ? Pass::Belcour : Pass::Schlick},
-            {"depth", Pass::Schlick, Pass::Depth},
-            {"solid", Pass::Schlick, Pass::Solid},
-            {"depth-solid", Pass::Depth, Pass::Solid},
+            {"settings", Pass::Schlick, fits ? Pass::Belcour : Pass::Schlick, standard, standard},
+            {"depth", Pass::Schlick, Pass::Depth, standard, standard},
+            {"solid", Pass::Schlick, Pass::Solid, standard, standard},
+            {"depth-solid", Pass::Depth, Pass::Solid, standard, standard},
             {"index", Pass::Schlick, Pass::Schlick, Stream::Original, Stream::Indexed},
             {"index-depth", Pass::Depth, Pass::Depth, Stream::Original, Stream::Indexed},
             {"index-solid", Pass::Solid, Pass::Solid, Stream::Original, Stream::Indexed},
             {"index-shared", Pass::Schlick, Pass::Schlick, Stream::Expanded, Stream::Indexed},
         };
         const Pair &pair = pairs[static_cast<size_t>(benchmarkMode)];
-        const bool indexed = pair.second == Stream::Indexed;
-        if (indexed && !trial.prepare(gpuDevice, cachedMeshes, importedVertexCount)) return true;
+        const bool compareIndex = pair.first != pair.second;
+        if (compareIndex) {
+            using Vertex = waltzkin::Mesh::RasterVertex;
+            if (!importedMesh.count || importedMesh.count > UINT_MAX / sizeof(Vertex)) return true;
+            try {
+                std::vector<Vertex> corners;
+                corners.reserve(importedMesh.count);
+                unsigned slot = 0;
+                for (const auto &source : cachedMeshes) {
+                    source->appendRasterVertices(corners, slot);
+                    slot += static_cast<unsigned>(source->slots().size());
+                }
+                auto uploadComparison = [&](const auto &data) {
+                    return gpuDevice.uploadBuffer(comparison, data.data(), UINT(data.size() * sizeof(data[0])),
+                                                  D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+                };
+                if (pair.first == Stream::Expanded) {
+                    std::vector<SharedVertex> expanded;
+                    expanded.reserve(corners.size());
+                    for (const auto &v : corners) expanded.push_back({v.position, v.normal, v.slot});
+                    if (!uploadComparison(expanded)) return true;
+                } else if (!uploadComparison(corners)) return true;
+            } catch (const std::bad_alloc &) {
+                return true;
+            }
+        }
         if (!frame.commands.wait()) return false;
         Resource baseline;
         if (gpuDevice.buffer(baseline, alignConstant(sceneConstantCount * 16), D3D12_HEAP_TYPE_UPLOAD) &&
@@ -904,7 +889,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                             renderSize, false, candidate ? pair.b : pair.a, candidate ? pair.second : pair.first, mark);
             };
             bool identical = true;
-            if (indexed && pair.b != Pass::Depth) {
+            if (compareIndex && pair.b != Pass::Depth) {
                 // Compare the two BGRA8 images outside the measured draws.
                 Commands check;
                 Readback images[2];
@@ -927,7 +912,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                 for (auto &img : images) img.buffer->Unmap(0, &empty);
             }
             benchmarkSaved = identical && csv && gpu::benchmark(gpuDevice, csv, pair.mode, draw,
-                                                               indexed ? trial.unique : 0);
+                                                               importedMesh.unique);
             csv.close();
             benchmarkSaved = benchmarkSaved && !csv.fail();
         }

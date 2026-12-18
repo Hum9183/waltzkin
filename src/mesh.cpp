@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <unordered_map>
+#include <string_view>
 
 namespace waltzkin {
 namespace {
@@ -101,6 +103,27 @@ std::shared_ptr<const Mesh> Mesh::load(const std::filesystem::path& file, Vec3 c
     if (tris.empty() || tris.size()>UINT32_MAX/2) return {};
     mesh->build(0,static_cast<unsigned>(tris.size()));
     return mesh;
+}
+
+void Mesh::appendIndexed(IndexedGeometry& out, unsigned firstSlot) const
+{
+    // Keep triangle order for SV_PrimitiveID. Only merge exact attributes within this mesh.
+    static_assert(sizeof(SharedVertex) == 28);
+    std::unordered_map<std::string_view, unsigned> lookup;
+    // Keys point into the vector. Reserve the worst case before inserting any views.
+    out.vertices.reserve(out.vertices.size() + 3 * triangles.size());
+    for (const auto& tri : triangles) {
+        out.faces.push_back(tri.normal);
+        unsigned corner = 0;
+        for (auto p : {tri.a, tri.b, tri.c}) {
+            const auto id = static_cast<unsigned>(out.vertices.size());
+            out.vertices.push_back({p, tri.normals[corner++], firstSlot + tri.slot});
+            const std::string_view key(reinterpret_cast<const char*>(&out.vertices.back()), sizeof(SharedVertex));
+            auto entry = lookup.try_emplace(key, id);
+            if (!entry.second) out.vertices.pop_back();
+            out.indices.push_back(entry.first->second);
+        }
+    }
 }
 
 void Mesh::appendRasterVertices(std::vector<RasterVertex>& vertices, unsigned firstSlot) const

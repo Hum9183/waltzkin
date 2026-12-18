@@ -14,7 +14,7 @@ Visual Studio 2022 Community の「C++ によるデスクトップ開発」と C
 .\setup-mesh.ps1
 ```
 
-[Assimp 6.0.4](https://github.com/assimp/assimp/tree/v6.0.4) を取得し、SHA-256 を照合して build 内に静的ライブラリを作成します。バイナリ配布時は [Assimp のライセンス](https://github.com/assimp/assimp/blob/v6.0.4/LICENSE) と同梱依存物の条件を確認してください。通常ビルド後、`.\tests\mesh.cmd` で5形式の読み込み、交差判定、ラスタ用の頂点と材質スロット、頂点法線の生成と補間を検証できます。
+[Assimp 6.0.4](https://github.com/assimp/assimp/tree/v6.0.4) を取得し、SHA-256 を照合して build 内に静的ライブラリを作成します。バイナリ配布時は [Assimp のライセンス](https://github.com/assimp/assimp/blob/v6.0.4/LICENSE) と同梱依存物の条件を確認してください。通常ビルド後、`.\tests\mesh.cmd` で5形式の読み込み、交差判定、インデックス展開後の頂点・面法線・材質スロット、頂点法線の生成と補間を検証できます。
 
 ### 2. 照明を用意する
 
@@ -114,7 +114,7 @@ Start-Sleep -Seconds 4
 | `profiler index-solid` | 単色 PS | 頂点共有で単色 PS |
 | `profiler index-shared` | 面法線を分離、共有なし | 同じ形式で頂点共有 |
 
-`index` 系は読み込んだ不透明メッシュ専用です。通常描画には Schlick ＋ Split-Sum を使い、カラー出力がある場合は計測前に A/B の全画素が一致することを確認します。CSV の `unique_vertices` は共有後の格納頂点数、`probe_vs` は実際の VS 実行回数です。[頂点共有の検証](research/ps5-performance.md#インデックスによる頂点共有)はオフスクリーンで行い、ビューポートの描画方式は変えません。
+`index` 系は読み込んだ不透明メッシュ専用です。比較元 A は従来の非インデックス描画です。通常描画には Schlick ＋ Split-Sum を使い、カラー出力がある場合は計測前に A/B の全画素が一致することを確認します。CSV の `unique_vertices` は共有後の格納頂点数、`probe_vs` は実際の VS 実行回数です。[頂点共有の検証](research/ps5-performance.md#インデックスによる頂点共有)はオフスクリーンで行います。ビューポート、Shadow Map、通常の比較計測は静的メッシュにインデックス描画を使います。
 
 ```powershell
 .\control.ps1 profiler off

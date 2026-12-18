@@ -3,6 +3,19 @@
 #include <cmath>
 #include <fstream>
 
+bool matches(const waltzkin::Mesh::IndexedGeometry& data, const std::vector<waltzkin::Mesh::RasterVertex>& corners)
+{
+    auto same = [](waltzkin::Vec3 a, waltzkin::Vec3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
+    if (data.indices.size() != corners.size() || data.faces.size() * 3 != corners.size()) return false;
+    for (size_t i = 0; i < corners.size(); ++i) {
+        if (data.indices[i] >= data.vertices.size()) return false;
+        const auto& v = data.vertices[data.indices[i]];
+        if (!same(v.position, corners[i].position) || !same(v.normal, corners[i].normal) ||
+            !same(data.faces[i / 3], corners[i].geometric) || v.slot != corners[i].slot) return false;
+    }
+    return true;
+}
+
 int main()
 {
     using namespace waltzkin;
@@ -14,6 +27,9 @@ int main()
         if (!mesh || mesh->triangleCount()<4) return 1;
         std::vector<Mesh::RasterVertex> vertices;
         mesh->appendRasterVertices(vertices, 7);
+        Mesh::IndexedGeometry data;
+        mesh->appendIndexed(data, 7);
+        if (!matches(data, vertices)) return 20;
         if (vertices.size() != mesh->triangleCount() * 3) return 7;
         for (size_t i = 0; i < vertices.size(); i += 3) {
             const auto& a = vertices[i];
@@ -48,6 +64,9 @@ int main()
         if (!mesh) return 15;
         std::vector<Mesh::RasterVertex> verts;
         mesh->appendRasterVertices(verts, 0);
+        Mesh::IndexedGeometry indexed;
+        mesh->appendIndexed(indexed, 0);
+        if (!matches(indexed, verts) || indexed.vertices.size() != (authored ? 3u : 4u)) return 21;
         Vec3 origin{}, expected{}, ng{}, ns{};
         for (int i = 0; i < 3; ++i) {
             const auto& v = verts[i];
@@ -71,6 +90,10 @@ int main()
     const auto split = combined.size();
     cube->appendRasterVertices(combined, 3);
     if (combined.size() != 2 * split) return 12;
+    Mesh::IndexedGeometry indexed;
+    cube->appendIndexed(indexed, 0);
+    cube->appendIndexed(indexed, 3);
+    if (!matches(indexed, combined)) return 22;
     unsigned seen = 0;
     for (size_t i = 0; i < split; ++i) {
         const auto slot = combined[i].slot;

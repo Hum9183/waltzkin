@@ -11,6 +11,13 @@ public:
                    Vec3* shading = nullptr) const;
     const std::vector<std::string>& slots() const { return names; }
     struct RasterVertex { Vec3 position, normal, geometric; unsigned slot; };
+    struct SharedVertex { Vec3 position, normal; unsigned slot; };
+    struct IndexedGeometry {
+        std::vector<SharedVertex> vertices;
+        std::vector<unsigned> indices;
+        std::vector<Vec3> faces;
+    };
+    void appendIndexed(IndexedGeometry& out, unsigned firstSlot) const;
     void appendRasterVertices(std::vector<RasterVertex>& vertices, unsigned firstSlot) const;
     size_t triangleCount() const { return triangles.size(); }
 private:
