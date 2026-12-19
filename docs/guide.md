@@ -75,9 +75,9 @@ HDRIの変換結果、ラスタ用の事前積分済み環境光、BRDF LUTは `
 
 ## デノイズ
 
-**Path Tracing → Denoise Beauty (OIDN)** は、集積完了後の HDR Beauty を CPU でデノイズします。
+**Path Tracing → Denoise (OIDN)** は集積完了後、Debug で選択した成分を合成した HDR 画像に CPU で一度だけ適用します。Beauty、単一成分、複数成分、Direct Specular の各項の切り替えに対応します。None では適用しません。切り替え時は集積を再利用し、新しい結果が届くまで未処理画像を表示します。背景は処理後に合成します。
 輝度を定量比較するときはオフにしてください。Eitai で256 spp 描画した[形状と透過の比較](research/dragon.md#形状と透過の比較)では、デノイズ後の前景平均輝度はガラスの Dragon で2.43%、不透明な Dragon で0.42%、同じガラスのメッシュ球で0.23%低下しました。
-現在は Beauty のみを使用しています。[Dragon の補助入力](research/dragon.md#oidn-の補助入力)では輪郭のノイズは減りましたが、前景全体の輝度低下はほぼ残りました。[Standard と Metal](research/dragon.md#standard-と-metal-の補助入力)では、事前処理した Albedo と Normal で参照画像との差がわずかに縮まり、描画ごとのばらつきは増えました。
+入力は表示対象の RGB のみで、Albedo と Normal は使用しません。[Dragon の補助入力](research/dragon.md#oidn-の補助入力)では輪郭のノイズは減りましたが、前景全体の輝度低下はほぼ残りました。[Standard と Metal](research/dragon.md#standard-と-metal-の補助入力)では、事前処理した Albedo と Normal で参照画像との差がわずかに縮まり、描画ごとのばらつきは増えました。
 [通常配分での統計フィルター比較](research/dragon.md#通常配分での統計フィルター)では、900×900の Dragon でガラス・不透明材ともに OIDN の表示ノイズと参照画像との平均絶対差が最小でした。[NFOR の検証](research/dragon.md#nfor-の検証)では OIDN より前景平均輝度の変化が小さい一方、ノイズが多く残りました。統計方式と NFOR は検証用です。
 [Open Image Denoise の Windows x64 パッケージ](https://github.com/RenderKit/oidn/releases)を使う場合は、
 パッケージの `include/` と `bin/` を `build/oidn/` に配置してからビルドしてください。

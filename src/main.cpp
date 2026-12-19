@@ -2222,7 +2222,9 @@ struct Frame {
 
 std::future<std::vector<ViewportPixel>> denoiseJob;
 std::weak_ptr<const Frame> denoiseSource;
-std::vector<ViewportPixel> denoisedBeauty;
+unsigned denoiseMask = 0;
+unsigned denoiseDebug = 0;
+std::vector<ViewportPixel> denoisedImage;
 
 std::mutex renderMutex;
 std::condition_variable renderRequested;
@@ -2863,8 +2865,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             }
             if (section(Section::pathTracing, "Path Tracing", raster)) {
                 ImGui::BeginDisabled(raster);
-                ImGui::Checkbox("Denoise Beauty (OIDN)", &denoiseEnabled);
-                if (denoiseEnabled && !denoiseJob.valid() && !denoiseSource.expired() && denoisedBeauty.empty()) {
+                ImGui::Checkbox("Denoise (OIDN)", &denoiseEnabled);
+                if (denoiseEnabled && !denoiseJob.valid() && !denoiseSource.expired() && denoisedImage.empty()) {
                     ImGui::TextDisabled("OIDN unavailable");
                 }
                 if (ImGui::Checkbox("Inter-object bounces", &interObjectBounces)) {
@@ -3177,9 +3179,15 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         const unsigned debug = directSpecularDebugMask();
         const bool wantsDenoised = denoiseEnabled && !raster && !preview && displayed &&
             displayed->revision == viewRevision && displayed->samples == displayed->targetSamples &&
-            visibleComponents == allLightingComponents && debug == 7u;
+            visibleComponents != 0;
+        // A job can finish after a Debug change on the same accumulated frame.
+        const unsigned relevantDebug = (visibleComponents & 2u) ? debug : 0u;
+        const auto matchesDenoise = [&] {
+            return denoiseSource.lock() == displayed && denoiseMask == visibleComponents &&
+                   denoiseDebug == relevantDebug;
+        };
         if (denoiseJob.valid() && denoiseJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-            denoisedBeauty = denoiseJob.get();
+            denoisedImage = denoiseJob.get();
         }
         if (!raster && (upload || shownMask != visibleComponents || shownDebug != debug)) {
             composed.resize(frame->pixels.size());
@@ -3203,20 +3211,22 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             shownDebug = debug;
             upload = true;
         }
-        if (wantsDenoised && !denoiseJob.valid() && denoiseSource.lock() != displayed) {
+        if (wantsDenoised && !denoiseJob.valid() && !matchesDenoise()) {
             denoiseSource = displayed;
-            denoisedBeauty.clear();
+            denoiseMask = visibleComponents;
+            denoiseDebug = relevantDebug;
+            denoisedImage.clear();
             denoiseJob = std::async(std::launch::async, [directory, size = frame->size, pixels = composed]() mutable {
-                if (!denoiseBeauty(directory, size, pixels)) return std::vector<ViewportPixel>{};
+                if (!denoiseHdr(directory, size, pixels)) return std::vector<ViewportPixel>{};
                 for (auto& pixel : pixels) {
                     if (pixel.alpha == 0.0f) pixel = {};
                 }
                 return pixels;
             });
         }
-        const bool showDenoised = wantsDenoised && denoiseSource.lock() == displayed && !denoisedBeauty.empty();
+        const bool showDenoised = wantsDenoised && matchesDenoise() && !denoisedImage.empty();
         upload |= showDenoised != showingDenoised;
-        const auto& foreground = showDenoised ? denoisedBeauty : composed;
+        const auto& foreground = showDenoised ? denoisedImage : composed;
         if (!raster) {
             upload |= tracedSkybox != showingTracedSkybox;
             if (upload && tracedSkybox) {
@@ -3234,11 +3244,14 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             showingTracedSkybox = tracedSkybox;
         }
         const bool automationReady = automationRequest && !automationWaitingForEnvironment &&
+            (automationImagePath.empty() || !wantsDenoised || !denoiseJob.valid()) &&
             (!automationCapture || raster || (!preview &&
                 static_cast<unsigned>(frame->samples) >= automationMinSamples &&
                 (!wantsDenoised || !denoiseJob.valid())));
         const auto& image = tracedSkybox ? composedWithSkybox : foreground;
-        const auto& imagePath = !pendingImagePath.empty() ? pendingImagePath : automationImagePath;
+        const std::filesystem::path noImage;
+        const auto& imagePath = wantsDenoised && denoiseJob.valid() ? noImage :
+            !pendingImagePath.empty() ? pendingImagePath : automationImagePath;
         bool imageSaved = false;
         viewport.selfReflection = raster && selfReflection && supportsReflection() && (visibleComponents & 8u);
         const bool presented = viewport.draw(client.right, client.bottom, view,
@@ -3297,7 +3310,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
 
         EndPaint(window, &paint);
-        if (!pendingImagePath.empty()) {
+        if (!pendingImagePath.empty() && !imagePath.empty()) {
             const auto path = std::exchange(pendingImagePath, std::filesystem::path{});
             if (!imageSaved) {
                 const auto saveResult = L"Could not save image:\n" + path.wstring();

@@ -284,7 +284,7 @@ int wmain(int argc, wchar_t** argv) {
             using Clock = std::chrono::steady_clock;
             auto oidn = raw;
             auto tic = Clock::now();
-            if (!denoiseBeauty(std::filesystem::current_path(),renderSize,oidn)) return 5;
+            if (!denoiseHdr(std::filesystem::current_path(),renderSize,oidn)) return 5;
             auto mid = Clock::now();
             auto filtered = statistical(pixels,raw,size,regular ? count/4 : count,false);
             auto end = Clock::now();

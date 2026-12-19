@@ -4,7 +4,7 @@
 #include <OpenImageDenoise/oidn.h>
 #include <memory>
 
-bool denoiseBeauty(const std::filesystem::path& directory, ImageSize size,
+bool denoiseHdr(const std::filesystem::path& directory, ImageSize size,
                    std::vector<ViewportPixel>& pixels)
 {
     const auto path = directory / L"oidn" / L"bin" / L"OpenImageDenoise.dll";
@@ -49,7 +49,7 @@ bool denoiseBeauty(const std::filesystem::path& directory, ImageSize size,
     return oidnGetDeviceError(device, nullptr) == OIDN_ERROR_NONE;
 }
 #else
-bool denoiseBeauty(const std::filesystem::path&, ImageSize, std::vector<ViewportPixel>&)
+bool denoiseHdr(const std::filesystem::path&, ImageSize, std::vector<ViewportPixel>&)
 {
     return false;
 }
