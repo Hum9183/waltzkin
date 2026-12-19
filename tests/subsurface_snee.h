@@ -1,0 +1,91 @@
+// Test-only top-down subdivision estimator for a convex homogeneous sphere.
+// Koerner et al. (2016), sections 4-5. The terminal event is one GGX facet.
+namespace snee {
+using V = waltzkin::Vec3;
+V sub(V a,V b) { return {a.x-b.x,a.y-b.y,a.z-b.z}; }
+V advance(V a,V b,float t) { return {a.x+t*b.x,a.y+t*b.y,a.z+t*b.z}; }
+thread_local float rate=0;
+thread_local std::uint32_t stream;
+struct Segment {
+    V previous{},last{};
+    unsigned hits=0;
+    float flight=0;
+};
+thread_local Segment path;
+thread_local V added,removed;
+constexpr double uniform=1.0/(4*pi);
+
+double probability(const Sphere& s,V i,float m)
+{
+    const V v=sub(i,s.center);
+    const double depth=std::max(0.f,s.radius-std::sqrt(dot(v,v)));
+    return rate*std::exp(-depth/m);
+}
+
+// Compare densities in dV(j) dA(k). The light and height samples are shared.
+// Common t^-2 cancels. v points from k towards j, n is the outward normal.
+double forwardWeight(const Sphere& s,V i,V k,V n,V v,V l,double r,double t,
+                     float m,float alpha)
+{
+    const V delta=sub(i,k);
+    const double d2=dot(delta,delta);
+    const double cv=-dot(n,v), ck=-dot(n,delta);
+    if (d2<=0 || cv<=0 || ck<=0 || r<=0 || t<=0 || dot(n,l)<=0) return 1;
+    const double eta=s.material.ior;
+    const V h=unitVector(advance(l,v,float(eta)));
+    const double ch=-dot(n,h), vh=dot(v,h), lh=dot(l,h);
+    if (ch<=0 || vh<=0 || lh>=0) return 1;
+    const V tangent=cross(n,h);
+    const double a2=double(alpha)*alpha;
+    const double denom=dot(tangent,tangent)+a2*ch*ch;
+    const double jac=eta*eta*vh/((lh+eta*vh)*(lh+eta*vh));
+    const double pdfV=ch*a2/(pi*denom*denom)*jac;
+    // Distance is exponential from k, rejected beyond the opposite wall.
+    // Cancel exp(-t/m)/m and one uniform direction from both techniques.
+    const double f=uniform*cv*std::exp(-r/m)/(r*r);
+    const double b=probability(s,i,m)*ck/(d2*std::sqrt(d2))*pdfV;
+    return b>0 ? f/(f+b) : 1;
+}
+
+void connect(const Sphere& s,V i,V attenuation,float m,float alpha,float throughput,
+             const DirectLight& light,const std::vector<Sphere>& scene,V& out)
+{
+    auto u=[] {return random01(stream);};
+    if (u()>=probability(s,i,m)) return;
+    const float z=2*u()-1, phi=2*pi*u(), radial=std::sqrt(std::max(0.f,1-z*z));
+    const V probe{radial*std::cos(phi),radial*std::sin(phi),z};
+    const V p=sub(i,s.center);
+    const float b=dot(p,probe);
+    const float d=std::sqrt(std::max(0.f,b*b+s.radius*s.radius-dot(p,p)))-b;
+    if (!(d>0)) return;
+    const V k=advance(i,probe,d), n=unitVector(sub(k,s.center));
+    float axial;
+    const float x=u(), y=u();
+    const V l=light.sample(x,y,axial);
+    if (dot(n,l)<=0) return;
+    const V axis=std::abs(n.y)<.99f ? V{0,1,0} : V{1,0,0};
+    const V a=unitVector(cross(axis,n)), c=cross(n,a);
+    const float q=u(), slope=alpha*std::sqrt(q/(1-q)), az=2*pi*u();
+    const V h=unitVector(advance(advance(n,a,slope*std::cos(az)),c,slope*std::sin(az)));
+    const float cosL=dot(l,h), inv=1/s.material.ior;
+    if (cosL<=0) return;
+    const float scale=inv*cosL-std::sqrt(1-inv*inv*(1-cosL*cosL));
+    const V v=unitVector({scale*h.x-inv*l.x,scale*h.y-inv*l.y,scale*h.z-inv*l.z});
+    const float cv=-dot(n,v);
+    const float t=-m*std::log1p(-u());
+    if (t<=0 || t>=2*s.radius*cv) return;
+    const V j=advance(k,v,t), delta=sub(j,i);
+    const double r=std::sqrt(dot(delta,delta));
+    const double w=forwardWeight(s,i,k,n,v,l,r,t,m,alpha);
+    if (w<=0) return;
+    const double height=std::pow(std::max(1.e-12,double(u())),
+        2.*cv/(cv+std::sqrt(cv*cv+alpha*alpha*std::max(0.f,1-cv*cv))));
+    const auto local=[&](V dir) {return V{dot(a,dir),-dot(c,dir),-dot(n,dir)};};
+    const double density=dielectricEscapeDensity(local(v),local(l),alpha,inv,height);
+    const V vis=shadowTransmission(scene,advance(k,n,.0001f),l);
+    const auto rgb=product(product(attenuation,s.material.scatteringAlbedo),product(vis,light.illuminanceLux));
+    const float factor=float(throughput*w*density/(inv*inv*sceneUnitLuminance*axial));
+    out=advance(out,rgb,factor);
+    added=advance(added,rgb,factor);
+}
+} // namespace snee

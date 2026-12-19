@@ -2034,12 +2034,24 @@ Lighting traceThinSheet(const EnvironmentLighting& lighting, const std::vector<S
     return result;
 }
 
+#ifdef WALTZKIN_SSS_EXIT_TEST
+#include "../tests/subsurface_snee.h"
+#endif
+
 // Walk a closed homogeneous medium until the next boundary. Sampling the
 // extinction distance already accounts for transmittance on each segment.
 bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p, waltzkin::Vec3& n,
                     waltzkin::Vec3& wi, waltzkin::Vec3& weight, unsigned& term,
-                    unsigned active, std::uint32_t& rng)
+                    unsigned active, std::uint32_t& rng
+#ifdef WALTZKIN_SSS_EXIT_TEST
+                    , float alpha,float throughput,const DirectLight& light,const std::vector<Sphere>& scene,
+                    waltzkin::Vec3& out
+#endif
+                    )
 {
+#ifdef WALTZKIN_SSS_EXIT_TEST
+    snee::path={};
+#endif
     const auto& m = object.material;
     const float bias = object.radius * 1.e-6f;
     if (object.mesh) {
@@ -2074,6 +2086,9 @@ bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p,
         const float t = std::min(flight,distance);
         p = {p.x + t*wi.x, p.y + t*wi.y, p.z + t*wi.z};
         if (flight >= distance) {
+#ifdef WALTZKIN_SSS_EXIT_TEST
+            snee::path.flight=distance;
+#endif
             if (!object.mesh)
                 n = unitVector({object.center.x-p.x,object.center.y-p.y,object.center.z-p.z});
             return true;
@@ -2098,6 +2113,14 @@ bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p,
             if (random01(rng) >= peak) return false;
             weight = {weight.x/peak,weight.y/peak,weight.z/peak};
         }
+#ifdef WALTZKIN_SSS_EXIT_TEST
+        if (snee::rate>0) {
+            ++snee::path.hits;
+            snee::path.previous=snee::path.last;
+            snee::path.last=p;
+            snee::connect(object,p,weight,meanFreePath,alpha,throughput,light,scene,out);
+        }
+#endif
         const float z = 2.f*random01(rng)-1.f;
         const float radius = std::sqrt(std::max(0.f,1.f-z*z));
         const float phi = 2.f*pi*random01(rng);
@@ -2213,6 +2236,20 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
                                                        exitLight ? &*exitLight : nullptr);
         auto& result = color.terms[term];
         if (exitLight) {
+#ifdef WALTZKIN_SSS_EXIT_TEST
+            if (snee::rate>0 && term==subsurfaceTerm && snee::path.hits>=2) {
+                const auto& path=snee::path;
+                const auto delta=snee::sub(path.last,path.previous);
+                const auto w=snee::forwardWeight(sphere,path.previous,position,
+                    {-normal.x,-normal.y,-normal.z},wo,exitLight->direction,
+                    std::sqrt(dot(delta,delta)),path.flight,meanFreePath,alpha);
+                const double reduction=(1-w)*exitLight->firstDensity;
+                exitLight->escapeDensity-=reduction;
+                const auto rgb=product(attenuation,product(light.illuminanceLux,exitTransmission));
+                snee::removed=snee::advance(snee::removed,rgb,float(throughput*reduction/
+                    (relativeIor*relativeIor*sceneUnitLuminance*axialCosine)));
+            }
+#endif
             const auto weight = static_cast<float>(throughput * exitLight->escapeDensity /
                 (relativeIor * relativeIor * sceneUnitLuminance * axialCosine));
             result.x += light.illuminanceLux.x * weight * attenuation.x * exitTransmission.x;
@@ -2261,7 +2298,11 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
 #ifdef WALTZKIN_SSS_EXIT_TEST
             segmentHits=spherePath.volumeHits;
 #endif
-            if (!walkSubsurface(sphere,meanFreePath,position,normal,wi,attenuation,term,active,rng)) return;
+            if (!walkSubsurface(sphere,meanFreePath,position,normal,wi,attenuation,term,active,rng
+#ifdef WALTZKIN_SSS_EXIT_TEST
+                                ,alpha,throughput,light,spheres,color.terms[subsurfaceTerm]
+#endif
+                                )) return;
             wo = {-wi.x,-wi.y,-wi.z};
             continue;
         }

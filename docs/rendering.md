@@ -107,6 +107,15 @@ python tests/subsurface_exit.py build/exit.log
 
 [散乱回数の内訳](research/subsurface.md#内部散乱から光源への接続)は、入射から対象の直接光評価までに体積散乱が1回だけの寄与（single）と、直前の境界から連続2回以上の寄与（consecutive）を示します。Mean は直接光の平均 Y に占める比、Share は直接光の分散に対する共分散の比です。計測データを1画素22から28個の float に変更したので、旧データは再生成してください。
 
+[解析球での SNEE 試験](research/subsurface.md#解析球でのsnee試験)にも指向性ライトが必要です。集計には4系列以上が必要です。偶数を推奨します。系列数の後に開始シードのオフセット（既定0）を指定できます。
+
+```powershell
+cmd /c "tests\glass_furnace.cmd --sss-snee ID 480 12 > build\snee.log"
+python tests/subsurface_snee.py build/snee.log
+```
+
+再実行すると同名の `snee-系列番号-方式.bin` と `delta-系列番号.bin` を上書きします。次の実行前に集計してください。PNG は左が通常、右が SNEE 併用です。`-budget.png` は通常側の系列数を右の2倍にします。Y0、Y1、added、removed は線形 SSS 平均輝度と加減した寄与、diff と SE は対応ありの輝度差と標準誤差です。sd0 と sd1 は線形 SSS の RGB 標準偏差、ratio と equalTime は同一 spp 比と時間換算比です。最後の4列は表示 Beauty の標準偏差で、前半は各32 spp、後半は通常64 spp と SNEE 32 spp です。
+
 ## 調査記録
 
 - [Stanford Dragon の検証](research/dragon.md) — 形状検査、白色炉、解析球との比較、Cycles・Mitsuba との Glass、Green Glass、Rough Glass の比較。モデルは同梱していません。旧 Arnold 保存画像は[Dragon の向き](research/dragon.md#maya-の形状の向き)が異なるため材質比較から除外しました。[Kick での比較](research/dragon.md#kick-での比較)では、Chromium の輝度差を光路別に測り、導体フレネル式の影響を調べました。

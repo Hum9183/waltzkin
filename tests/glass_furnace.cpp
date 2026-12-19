@@ -331,7 +331,9 @@ bool checkSubsurface(const EnvironmentLighting& env)
         auto p=n;
         waltzkin::Vec3 inward{0,0,-1}, wi=inward, w{1,1,1};
         unsigned term = transmissionTerm;
-        if (!walkSubsurface(s,m.meanFreePath.x,p,inward,wi,w,term,allLightingComponents,rng) ||
+        waltzkin::Vec3 unused{};
+        if (!walkSubsurface(s,m.meanFreePath.x,p,inward,wi,w,term,allLightingComponents,rng,
+                            0,1,env.direct,{},unused) ||
             std::abs(dot(p,p)-1) > 1.e-5f || dot(inward,wi) >= 0) return false;
         if (term == subsurfaceTerm && p.x*p.x+p.y*p.y > .01f) ++displaced;
     }
@@ -510,6 +512,9 @@ bool checkReciprocity(float ior, float rough)
 int main(int argc, char** argv)
 {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
+    if ((argc==5 || argc==6) && std::string(argv[1])=="--sss-snee")
+        return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,false,true,
+                                       argc==6 ? std::strtoul(argv[5],nullptr,10) : 0) ? 0 : 1;
     if (argc==5 && std::string(argv[1])=="--sss-exit")
         return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,true) ? 0 : 1;
     if ((argc==5 || (argc==6 && std::string(argv[5])=="sky-only")) && std::string(argv[1])=="--sss-images")
