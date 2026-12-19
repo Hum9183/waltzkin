@@ -96,6 +96,15 @@ python tests/subsurface_images.py build/walk.log
 
 引数は Lighting ID、正方形の辺長、系列数です。次の描画で同名の `build/walk-系列番号-方式.bin` が上書きされるため、毎回集計します。ログと同じ場所に左右比較の PNG を出力します。集計行は成分、色空間、対象、画素数、通常と候補の RGB 標準偏差、同一 spp 比、等時間換算比、通常と候補の平均 Y、Y の変化率（%）の順です。display の Y は表示 RGB の加重平均です。
 
+[SSS の出口での直接光](research/subsurface.md#出口での直接光)を調べるには指向性ライトが有効な Lighting ID を指定します。
+
+```powershell
+cmd /c "tests\glass_furnace.cmd --sss-exit ID 480 10 > build\exit.log"
+python tests/subsurface_exit.py build/exit.log
+```
+
+ログと同じ場所にある `exit-系列番号-0.bin` を集計します。出力 PNG の左は通常の Beauty、右は SSS の出口だけを円盤4方向の平均に置換した Beauty です。計測専用の経路再生と記録を含むため、ログの時間を通常描画の性能比較には使えません。
+
 ## 調査記録
 
 - [Stanford Dragon の検証](research/dragon.md) — 形状検査、白色炉、解析球との比較、Cycles・Mitsuba との Glass、Green Glass、Rough Glass の比較。モデルは同梱していません。旧 Arnold 保存画像は[Dragon の向き](research/dragon.md#maya-の形状の向き)が異なるため材質比較から除外しました。[Kick での比較](research/dragon.md#kick-での比較)では、Chromium の輝度差を光路別に測り、導体フレネル式の影響を調べました。

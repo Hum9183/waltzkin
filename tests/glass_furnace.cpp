@@ -1,3 +1,4 @@
+#define WALTZKIN_SSS_EXIT_TEST
 // Exercise the actual CPU sphere integrator without starting the desktop UI.
 #define WALTZKIN_COMPARE_SPHERES
 #include "../src/main.cpp"
@@ -509,6 +510,8 @@ bool checkReciprocity(float ior, float rough)
 int main(int argc, char** argv)
 {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
+    if (argc==5 && std::string(argv[1])=="--sss-exit")
+        return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,true) ? 0 : 1;
     if ((argc==5 || (argc==6 && std::string(argv[5])=="sky-only")) && std::string(argv[1])=="--sss-images")
         return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),argc==5) ? 0 : 1;
     EnvironmentLighting env{};

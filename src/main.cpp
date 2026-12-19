@@ -1817,6 +1817,9 @@ double dielectricEscapeDensity(waltzkin::Vec3 view, waltzkin::Vec3 target, float
 struct DielectricLightSample {
     waltzkin::Vec3 direction;
     double escapeDensity = 0.0;
+#ifdef WALTZKIN_SSS_EXIT_TEST
+    double firstDensity = 0.0;
+#endif
 };
 
 std::optional<DielectricScatter> sampleDielectricBoundary(waltzkin::Vec3 normal, waltzkin::Vec3 view,
@@ -1866,6 +1869,9 @@ std::optional<DielectricScatter> sampleDielectricBoundary(waltzkin::Vec3 normal,
         if (lightSample) {
             lightSample->escapeDensity += dielectricEscapeDensity({-ray.x, -ray.y, -ray.z},
                 {localLight.x, localLight.y, side*localLight.z}, alpha, relativeIor, heightCdf);
+#ifdef WALTZKIN_SSS_EXIT_TEST
+            if (!hits) lightSample->firstDensity=lightSample->escapeDensity;
+#endif
         }
 
         // Dupuy and Benyoub 2023. The spherical cap also covers views below
@@ -2099,6 +2105,13 @@ bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p,
     }
 }
 
+#ifdef WALTZKIN_SSS_EXIT_TEST
+struct ExitProbe {
+    waltzkin::Vec3 direct{}, firstFacet{}, firstBoundary{}, extra{}, aligned{};
+};
+thread_local ExitProbe* exitProbe = nullptr;
+#endif
+
 void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
                          const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
                                      waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
@@ -2166,6 +2179,31 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
                     exitLight = DielectricLightSample{direction};
             }
         }
+#ifdef WALTZKIN_SSS_EXIT_TEST
+        if (exitProbe && sampleExitLight && term==subsurfaceTerm) {
+            // Replay identical microfacet decisions. Only the disk direction changes.
+            auto diskRng=rng ^ 0x784da5b7u;
+            for (int k=0;k<3;++k) {
+                const float u=random01(diskRng), v=random01(diskRng);
+                float cosine;
+                const auto dir=light.sample(u,v,cosine);
+                if (dot(normal,dir)>=0) continue;
+                const waltzkin::Vec3 start{position.x-offset*normal.x,position.y-offset*normal.y,
+                                           position.z-offset*normal.z};
+                const auto visibility=shadowTransmission(spheres,start,dir);
+                if (!hasEnergy(visibility)) continue;
+                auto replay=rng;
+                DielectricLightSample test{dir};
+                sampleDielectricBoundary(normal,wo,alpha,relativeIor,replay,&test);
+                const auto w=float(throughput*test.escapeDensity/
+                    (relativeIor*relativeIor*sceneUnitLuminance*cosine));
+                auto& a=exitProbe->extra;
+                a.x+=light.illuminanceLux.x*w*attenuation.x*visibility.x;
+                a.y+=light.illuminanceLux.y*w*attenuation.y*visibility.y;
+                a.z+=light.illuminanceLux.z*w*attenuation.z*visibility.z;
+            }
+        }
+#endif
         const auto scatter = sampleDielectricBoundary(normal, wo, alpha, relativeIor, rng,
                                                        exitLight ? &*exitLight : nullptr);
         auto& result = color.terms[term];
@@ -2175,6 +2213,27 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
             result.x += light.illuminanceLux.x * weight * attenuation.x * exitTransmission.x;
             result.y += light.illuminanceLux.y * weight * attenuation.y * exitTransmission.y;
             result.z += light.illuminanceLux.z * weight * attenuation.z * exitTransmission.z;
+#ifdef WALTZKIN_SSS_EXIT_TEST
+            if (exitProbe && term==subsurfaceTerm) {
+                const auto record=[&](waltzkin::Vec3& a,float w) {
+                    a.x+=light.illuminanceLux.x*w*attenuation.x*exitTransmission.x;
+                    a.y+=light.illuminanceLux.y*w*attenuation.y*exitTransmission.y;
+                    a.z+=light.illuminanceLux.z*w*attenuation.z*exitTransmission.z;
+                };
+                record(exitProbe->direct,weight);
+                if (boundary==1) record(exitProbe->firstBoundary,weight);
+                const auto first=float(throughput*exitLight->firstDensity/
+                    (relativeIor*relativeIor*sceneUnitLuminance*axialCosine));
+                record(exitProbe->firstFacet,first);
+                // Refraction half-vector relative to the inward geometric normal.
+                const auto l=exitLight->direction;
+                const waltzkin::Vec3 h{wo.x+relativeIor*l.x,wo.y+relativeIor*l.y,wo.z+relativeIor*l.z};
+                const auto tangent=cross(normal,h);
+                const float axial=dot(normal,h);
+                if (dot(tangent,tangent)<=alpha*alpha*axial*axial)
+                    record(exitProbe->aligned,first);
+            }
+#endif
         }
         if (!scatter) return;
         const bool transmit = scatter->transmitted;
