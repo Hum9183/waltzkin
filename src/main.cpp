@@ -1265,7 +1265,7 @@ waltzkin::Material readMaterial(const jsonApi::JsonObject& definition, double ro
     material.ior = static_cast<float>(ior);
     material.transmission = static_cast<float>(transmission);
     material.thinWalled = definition.HasKey(L"thinWalled") && definition.GetNamedBoolean(L"thinWalled");
-    if (material.thinWalled && (roughness != 0 || transmission != 1 ||
+    if (material.thinWalled && (transmission != 1 ||
         definition.HasKey(L"transmissionColor") || definition.HasKey(L"transmissionDepth")))
         throw winrt::hresult_invalid_argument();
     if (definition.HasKey(L"transmissionColor") || definition.HasKey(L"transmissionDepth")) {
@@ -1917,6 +1917,11 @@ float thinReflectance(float cosine, float ior)
     return 2.f * f / (1.f + f);
 }
 
+bool roughDielectric(const waltzkin::Material& material)
+{
+    return material.roughness > 0.01f && material.ior != 1.f;
+}
+
 // Straight visibility to the directional light, including transmission through sheets.
 float shadowTransmission(const std::vector<Sphere>& spheres, waltzkin::Vec3 origin, waltzkin::Vec3 direction)
 {
@@ -1925,7 +1930,9 @@ float shadowTransmission(const std::vector<Sphere>& spheres, waltzkin::Vec3 orig
     for (int layer = 0; layer <= 8; ++layer) {
         const auto* hit = intersectScene(spheres, origin, direction, normal, position);
         if (!hit) return weight;
-        if (!hit->material.thinWalled) return 0;
+        // Rough transmission has no straight delta. Its scattered paths
+        // sample the disk at the sheet instead.
+        if (!hit->material.thinWalled || roughDielectric(hit->material)) return 0;
         weight *= 1 - thinReflectance(-dot(direction, normal), hit->material.ior);
         const float bias = hit->radius * 1.e-6f;
         origin = {position.x - bias*normal.x, position.y - bias*normal.y, position.z - bias*normal.z};
@@ -1961,18 +1968,19 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
                                      const Sphere& sphere, int depth, std::uint32_t& rng,
                                      bool allowBounces, bool castShadows, MetalScattering scattering, unsigned active, Lighting& color)
 {
-    constexpr float offset = 0.0001f;
+    const bool sheet = sphere.material.thinWalled;
+    const float offset = sheet ? sphere.radius * 1.e-6f : 0.0001f;
 #ifdef WALTZKIN_MESH_FURNACE
     ++meshVisits;
 #endif
     const float ior = sphere.material.ior;
     const float roughness = sphere.material.roughness;
-    const bool rough = roughness > 0.01f && ior != 1.0f;
+    const bool rough = roughDielectric(sphere.material);
     const float clampedRoughness = std::max(0.045f, roughness);
     const float alpha = rough ? clampedRoughness * clampedRoughness : 0.0f;
     const waltzkin::Vec3 outward{position.x - sphere.center.x, position.y - sphere.center.y,
                                  position.z - sphere.center.z};
-    bool inside = !sphere.mesh && dot(outward, wo) < 0.0f;
+    bool inside = !sheet && !sphere.mesh && dot(outward, wo) < 0.0f;
     float throughput = 1.0f;
     waltzkin::Vec3 attenuation{1, 1, 1};
     const auto sigma = sphere.material.absorption;
@@ -1995,7 +2003,11 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
         }
         const float relativeIor = inside ? 1.0f / ior : ior;
         const auto& light = lighting.direct;
-        const bool sampleExitLight = rough && inside && boundary > 0 && light.enabled();
+        // For parallel sheets odd boundaries face the far side, even ones
+        // the incident side. Route both exit NEE and escaped rays by side.
+        if (sheet && inside) term = (boundary % 2) ? transmissionTerm : 3;
+        const bool sampleExitLight = rough && inside && boundary > 0 && light.enabled() &&
+                                     (active & (1u << term));
         float axialCosine = 1.0f;
         float exitTransmission = 1.f;
         std::optional<DielectricLightSample> exitLight;
@@ -2025,7 +2037,7 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
         const bool transmit = scatter->transmitted;
         if (boundary == 0) {
             term = transmit ? transmissionTerm : 3;
-            if ((active & (1u << term)) == 0) return;
+            if ((!sheet || !transmit) && !(active & (1u << term))) return;
         }
         if (transmit) {
             // Only the net change of medium carries the radiance eta factor.
@@ -2033,6 +2045,13 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
             inside = !inside;
         }
         const auto wi = scatter->direction;
+        if (inside && sheet) {
+            // Independent GGX interfaces. Ignore lateral travel and reuse
+            // the hit position. After a reflection the next face is opposite.
+            if (!transmit) normal = {-normal.x, -normal.y, -normal.z};
+            wo = {-wi.x, -wi.y, -wi.z};
+            continue;
+        }
         if (inside) {
             float t;
             if (sphere.mesh) {
@@ -2080,6 +2099,7 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
 #ifdef WALTZKIN_COMPARE_SPHERES
         spherePath.exit = wi;
 #endif
+        if (!(active & (1u << term))) return;
         const float side = transmit ? -offset : offset;
         const waltzkin::Vec3 origin{position.x + side*normal.x, position.y + side*normal.y,
                                     position.z + side*normal.z};
@@ -2102,7 +2122,7 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
                       const IndirectSample* indirectSample, bool includeDisk)
 {
     const auto& material = sphere.material;
-    if (material.thinWalled)
+    if (material.thinWalled && !roughDielectric(material))
         return traceThinSheet(lighting, spheres, sphere, position, geometric, wo, depth, rng,
                               allowBounces, castShadows, scattering, active, includeDisk);
     const bool dielectricPath = material.transmission > 0.0f &&
@@ -2111,7 +2131,7 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
     const auto normal = dielectricPath ? geometric : shading;
     if (dielectricPath) {
         active &= ~5u;
-        if (material.roughness <= 0.01f || material.ior == 1.0f) active &= ~2u;
+        if (!roughDielectric(material)) active &= ~2u;
     }
     const auto& directLight = lighting.direct;
 

@@ -46,7 +46,7 @@
 
 CPU パストレーサーでは球内を進む各区間の弦長を直接求め、自己交差回避用のずれが吸収距離に入らないようにしています。Colored Glass は透過材質の吸収を比較するパストレ用のセットです。緑、琥珀、青、赤の順に並び、IOR は 1.5 です。色は比較用の例で、実測値ではありません。
 
-[Sheet](../assets/builtin/models/sheet.json) は1枚の面に `glass.thin-0` を割り当てます。CPU パストレで薄板を指定するには `"thinWalled": true`（既定は false）、`roughness` 0、`transmission` 1、`metallic` 0 を使います。吸収パラメーターは指定できません。表裏を別々にモデリングすると板2枚として計算されます。
+[Sheet](../assets/builtin/models/sheet.json) は1枚の面に `glass.thin-0`、`glass.thin-25`、`glass.thin-50` をプリセットで割り当てます。CPU パストレで薄板を指定するには `"thinWalled": true`（既定は false）、`roughness` 0〜1、`transmission` 1、`metallic` 0 を使います。吸収パラメーターは指定できません。表裏を別々にモデリングすると板2枚として計算されます。
 
 厚みのある透過材質ではリニア RGB の透過率 `transmissionColor`（各成分 0〜1）と基準距離 `transmissionDepth`（シーン単位で 0.0001〜10000）を対で指定できます。内部を距離 d だけ通ると、各成分に `transmissionColor ^ (d / transmissionDepth)` を掛けます。両方省略すると吸収はありません。
 

@@ -1,11 +1,16 @@
 {
   "name": "Sheet",
+  "defaultMaterialPreset": "smooth",
+  "materialPresets": {
+    "smooth": {"name": "Thin Glass (Roughness 0)", "assignments": {"Default": "glass.thin-0"}},
+    "rough25": {"name": "Thin Glass (Roughness 0.25)", "assignments": {"Default": "glass.thin-25"}},
+    "rough50": {"name": "Thin Glass (Roughness 0.5)", "assignments": {"Default": "glass.thin-50"}}
+  },
   "meshes": [
     {
       "file": "../meshes/sheet.ply",
       "center": [0, 0, 0],
-      "radius": 3.6,
-      "material": "glass.thin-0"
+      "radius": 3.6
     }
   ]
 }

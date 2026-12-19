@@ -1,4 +1,5 @@
 // Exercise the actual CPU sphere integrator without starting the desktop UI.
+#define WALTZKIN_COMPARE_SPHERES
 #include "../src/main.cpp"
 
 namespace {
@@ -88,6 +89,82 @@ bool checkThinSheet(EnvironmentLighting& env)
     env.direct = {};
     std::printf("Sheet direct diffuse ratio %.7f\n", ratio);
     return close(ratio, 12.f/13);
+}
+
+bool checkRoughSheet(EnvironmentLighting& env)
+{
+    auto model = readAssetSet("../assets/builtin/models/sheet.json");
+    if (!model) return false;
+    double previousSpread = 0;
+    for (const auto preset : {"rough25", "rough50"}) {
+        if (!selectPreset(*model, preset)) return false;
+        const auto& sheets = *model->spheres;
+        const auto& sheet = sheets.front();
+        if (!sheet.material.thinWalled || !roughDielectric(sheet.material) ||
+            shadowTransmission(sheets,{0,0,1},{0,0,-1}) != 0) return false;
+        std::uint32_t rng = 197;
+        for (float c : {1.f, .5f}) {
+            double reference = 0;
+            for (float side : {1.f,-1.f}) {
+                const waltzkin::Vec3 n{0,0,side}, wo{std::sqrt(1-c*c),0,side*c};
+                double r = 0, t = 0, spread = 0, squares = 0;
+                constexpr int count = 262144;
+                for (int i=0; i<count; ++i) {
+                    spherePath = {};
+                    const auto sample = traceSurface(env,sheets,{},n,n,wo,sheet,false,2,rng,false,true,
+                                                     MetalScattering::KullaConty);
+                    const auto reflected = sample.terms[3].x, transmitted = sample.terms[4].x;
+                    if ((reflected > 0 && dot(n,spherePath.exit) <= 0) ||
+                        (transmitted > 0 && dot(n,spherePath.exit) >= 0)) return false;
+                    squares += (reflected+transmitted)*(reflected+transmitted);
+                    r += reflected;
+                    t += transmitted;
+                    spread += transmitted * (1.0 + dot(wo,spherePath.exit));
+                }
+                std::printf("%s cosine %.1f side %.0f R %.6f T %.6f spread %.6f\n",
+                            preset,c,side,r/count,t/count,spread/t);
+                const double mean = (r+t)/count;
+                const double se = std::sqrt(std::max(0.,squares/count-mean*mean)/count);
+                std::printf("sum %.6f SE %.6f\n",mean,se);
+                if (!(r>0 && t>0 && std::abs(mean-1)<.005 && std::abs(mean-1)<.001+5*se)) return false;
+                if (side>0) reference = t/count;
+                else if (std::abs(reference-t/count)>.01) return false;
+                if (c==1 && side>0) {
+                    if (!(spread/t > previousSpread)) return false;
+                    previousSpread = spread/t;
+                }
+            }
+        }
+        // Cross-check grazing incidence with roulette effectively disabled.
+        // An unabsorbed path should then exit with unit weight.
+        comparisonRouletteStart = 10000;
+        std::uint32_t seed = 9137;
+        double energy = 0;
+        for (int i=0; i<65536; ++i) {
+            const waltzkin::Vec3 n{0,0,1}, wo{std::sqrt(.75f),0,.5f};
+            const auto sample = traceSurface(env,sheets,{},n,n,wo,sheet,false,2,seed,false,true,
+                                             MetalScattering::KullaConty);
+            energy += sample.sum(allLightingComponents).x;
+        }
+        comparisonRouletteStart = 8;
+        std::printf("%s delayed roulette sum %.7f\n",preset,energy/65536);
+        if (!(std::abs(energy/65536-1)<.0001)) return false;
+        // A disk behind the sheet contributes through exit sampling, even
+        // when only transmission is still accumulating.
+        const waltzkin::Vec3 front{0,0,1};
+        env.direct = {{0,0,-1},{1,0,0},{0,1,0},{1000,0,0}};
+        double red = 0, green = 0;
+        for (int i=0; i<4096; ++i) {
+            const auto sample = traceSurface(env,sheets,{},front,front,front,sheet,false,2,rng,
+                false,true,MetalScattering::KullaConty,false,transmissionComponent);
+            if (sample.terms[3].x != 0) return false;
+            red += sample.terms[4].x;
+            green += sample.terms[4].y;
+        }
+        env.direct = {};
+        if (!(std::isfinite(red) && red>green && green>0)) return false;
+    }
+    return true;
 }
 
 bool checkAbsorption(const EnvironmentLighting& env)
@@ -238,7 +315,7 @@ int main()
         std::puts("Colored Glass absorption failed");
         return 1;
     }
-    if (!checkThinSheet(env)) {
+    if (!checkThinSheet(env) || !checkRoughSheet(env)) {
         std::puts("Thin Glass failed");
         return 1;
     }
