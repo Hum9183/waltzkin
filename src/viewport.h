@@ -110,7 +110,7 @@ class Viewport
     } importedMesh;
     struct Reflections {
         Resource maps[4], depth;
-        ImageSize size{};
+        ImageSize size{}, primary{};
         ImageSize grid{};
     } reflections;
     bool prepareReflections(ImageSize);

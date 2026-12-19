@@ -63,6 +63,7 @@ HDRIの変換結果、ラスタ用の事前積分済み環境光、BRDF LUTは `
 - ラスタ表示中は **Rasterization** の **Specular IBL** で **Split-Sum**、**Filtered**、**Precomputed** を選べます。既定は **Split-Sum** です。Filtered の **Samples** は4・8・16・32・64から選べ、**Mip Bias** の初期値は −1.0 です。Precomputed の **Lobes** では、起動時に求めた1・2・4・8ローブの近似を切り替えられます。Precomputed 選択時の初期値は4ローブです。
 - **Camera → Resolution (W, H)** は各辺16〜4096 px。表示倍率や自己反射 の探索解像度とは独立です。高解像度ではパストレの集積バッファやラスタの深度・法線などのメモリ使用量が増えます。
 - **Rasterization → Self Reflection (Expensive)** は既定オフです。単一スロットの金属メッシュ（metallic = 1）、Split-Sum、指向性ライトあり、Direct Specular の各項が通常設定のときに使えます。一次面をラスタ描画し、Indirect Specular は GPU でメッシュの BVH を最大8回たどります。画面外の面や反射先の影も対象です。探索解像度は縦横各1/2、上限960×540です。
+- Expensive が適用中は、出力が2560×1440相当の総画素数以下なら一次面と直接光を縦横2倍で描きます。それを超える場合はメモリ使用量を抑えるため等倍です。背景と反射を含め、表示変換前に周辺4×4点を中心寄りに重み付けして合成します。Direct 単独表示では Expensive が適用されないため、この処理も無効です。
 - **Metal → Fresnel** が Schlick のとき、一次面の Direct Specular は Schlick、反射経路は複素 IOR の厳密式です。Belcour のときは両方に Belcour を使います。
 - 移動中も静止中も各探索点から16経路を追い、同じフレーム内で深度・法線・粗さに応じて平滑化します。反射が環境へ抜けるときは、最後の反射方向の確率密度と粗さ、HDRI 上の緯度からミップを選びます。前フレームの反射や停止後の集積は使いません。
 - `control.ps1 expensive 1` で有効、`expensive 0` で無効にします。`status` の `expensive` は適用状態、`reflectionGrid` は探索解像度を示します。

@@ -695,12 +695,15 @@ bool Viewport::prepareReflections(ImageSize size)
     if (!waitIdle()) return false;
     Reflections next;
     next.size = size;
-    if (!gpuDevice.texture(next.depth, size.width, size.height, DXGI_FORMAT_D32_FLOAT,
+    // Supersample primary visibility and direct lighting without multiplying BVH rays.
+    const int scale = size.width * size.height <= 2560 * 1440 ? 2 : 1;
+    next.primary = {size.width * scale, size.height * scale};
+    if (!gpuDevice.texture(next.depth, next.primary.width, next.primary.height, DXGI_FORMAT_D32_FLOAT,
                             D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return false;
     const auto capacity = traceGrid(size);
     for (UINT i = 0; i < std::size(next.maps); ++i) {
-        const UINT width = i < 2 ? size.width : capacity.width;
-        const UINT height = i < 2 ? size.height : capacity.height;
+        const UINT width = i < 2 ? next.primary.width : capacity.width;
+        const UINT height = i < 2 ? next.primary.height : capacity.height;
         if (!gpuDevice.texture(next.maps[i], width, height, i == 1 ? lightFormat : halfFormat,
                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
             return false;
@@ -800,8 +803,10 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         cmd->ClearRenderTargetView(color, black, 0, nullptr);
         cmd->OMSetRenderTargets(1, &color, FALSE, nullptr);
         area(cmd, vp, size);
-        cmd->SetPipelineState(background.Get());
-        cmd->DrawInstanced(3, 1, 0, 0);
+        if (pass != Pass::Reflection) {
+            cmd->SetPipelineState(background.Get());
+            cmd->DrawInstanced(3, 1, 0, 0);
+        }
         afterBackground();
         if (raster) {
             auto z = dsv.cpu(pass == Pass::Reflection ? 3 : depthSlot);
@@ -813,9 +818,10 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                 const auto grid = traceGrid(renderSize);
                 reflections.grid = grid;
                 cmd->SetGraphicsRootDescriptorTable(6, srv.gpu(traceStart));
-                const float constants[]{float(renderSize.width), float(renderSize.height), float(grid.width), float(grid.height)};
+                const auto primary = reflections.primary;
+                const float constants[]{float(primary.width), float(primary.height), float(grid.width), float(grid.height)};
                 cmd->SetGraphicsRoot32BitConstants(7, 4, constants, 0);
-                area(cmd, {0, 0, float(renderSize.width), float(renderSize.height), 0, 1}, renderSize);
+                area(cmd, {0, 0, float(primary.width), float(primary.height), 0, 1}, primary);
                 for (UINT i = 0; i < 2; ++i)
                     transition(cmd, maps[i].Get(), read, rt);
                 auto first = target(0);

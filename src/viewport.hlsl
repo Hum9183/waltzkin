@@ -750,13 +750,21 @@ float4 filterPS(Vertex input) : SV_Target0 {
     return total / max(sum, .0001);
 }
 float4 resolvePS(Vertex input) : SV_TARGET {
-    int3 coord = int3(int2(input.uv * screenSize), 0);
-    if (geom.Load(coord).w == 0)
-        discard;
-    uint width, height;
-    filtered.GetDimensions(width, height);
-    float2 gridCoord = clamp(input.uv * gridSize, .5, gridSize - .5);
-    float4 r = filtered.SampleLevel(lutSampler, gridCoord / float2(width, height), 0);
-    // Background cells carry zero coverage. Avoid darkening thin silhouettes.
-    return display(baseColorBuffer.Load(coord) + r.xyz / max(r.w, 1e-5));
+    // Integrate coverage, lighting and sky in linear space before display mapping.
+    float2 dx = ddx(input.uv), dy = ddy(input.uv);
+    float3 sum = 0;
+    // Separable tent reconstruction over the 2x primary grid.
+    [loop] for (int y = 0; y < 4; ++y) [loop] for (int x = 0; x < 4; ++x) {
+        float2 delta = (float2(x, y) - 1.5) * .5;
+        float weight = (1 - abs(delta.x)) * (1 - abs(delta.y));
+        float2 uv = input.uv + delta.x * dx + delta.y * dy;
+        int3 coord = int3(clamp(uv * screenSize, 0, screenSize - 1), 0);
+        if (geom.Load(coord).w > 0) {
+            float4 r = filtered.SampleLevel(lutSampler, uv, 0);
+            sum += weight * (baseColorBuffer.Load(coord) + r.xyz / max(r.w, 1e-5));
+        } else if (showSkybox != 0) {
+            sum += weight * sampleSky(viewRay(uv));
+        }
+    }
+    return display(sum * .25);
 }
