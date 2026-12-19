@@ -291,11 +291,11 @@ bool checkSubsurface(const EnvironmentLighting& env)
     auto model = readAssetSet("../assets/builtin/models/spheres.json");
     if (!model || !selectPreset(*model,"subsurface")) return false;
     for (const auto& obj : *model->spheres)
-        if (!(obj.material.meanFreePath > 0) || obj.material.thinWalled) return false;
+        if (!(obj.material.meanFreePath.x > 0) || obj.material.thinWalled) return false;
 
     Sphere s{{},1,{}};
     auto& m = s.material;
-    m.meanFreePath = 1;
+    m.meanFreePath = {1,1,1};
     m.ior = 1;
     m.scatteringAlbedo = {1,1,1};
     const waltzkin::Vec3 n{0,0,1};
@@ -319,7 +319,7 @@ bool checkSubsurface(const EnvironmentLighting& env)
         auto p=n;
         waltzkin::Vec3 inward{0,0,-1}, wi=inward, w{1,1,1};
         unsigned term = transmissionTerm;
-        if (!walkSubsurface(s,p,inward,wi,w,term,allLightingComponents,rng) ||
+        if (!walkSubsurface(s,m.meanFreePath.x,p,inward,wi,w,term,allLightingComponents,rng) ||
             std::abs(dot(p,p)-1) > 1.e-5f || dot(inward,wi) >= 0) return false;
         if (term == subsurfaceTerm && p.x*p.x+p.y*p.y > .01f) ++displaced;
     }
@@ -337,9 +337,24 @@ bool checkSubsurface(const EnvironmentLighting& env)
         green += rgb.y;
     }
     if (!(green>0 && green<scattered)) return false;
+    m = readMaterial(jsonApi::JsonObject::Parse(
+        LR"({"baseColor":[1,1,1],"ior":1,"subsurface":{"meanFreePath":[2,1,0.5]}})"),.5);
+    double rgbStraight[3]{};
+    for (int i=0;i<count;++i) {
+        const auto l = eval(allLightingComponents);
+        const auto v = l.terms[transmissionTerm];
+        const auto total = l.sum(allLightingComponents);
+        for (float e : {total.x,total.y,total.z}) if (!(std::abs(e-1)<1.e-5f)) return false;
+        rgbStraight[0]+=v.x;
+        rgbStraight[1]+=v.y;
+        rgbStraight[2]+=v.z;
+    }
+    std::printf("SSS RGB straight %.6f %.6f %.6f\n",rgbStraight[0]/count,rgbStraight[1]/count,rgbStraight[2]/count);
+    for (int i=0;i<3;++i)
+        if (std::abs(rgbStraight[i]/count-std::exp(-double(1<<i)))>.005) return false;
     m.ior = 1.4f;
     m.scatteringAlbedo = {1,1,1};
-    m.meanFreePath = .25f;
+    m.meanFreePath = {.25f,.25f,.25f};
     double sum = 0, squares = 0;
     for (int i=0; i<count; ++i) {
         const double energy = eval(allLightingComponents).sum(allLightingComponents).x;

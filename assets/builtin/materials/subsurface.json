@@ -1,16 +1,16 @@
 {
   "materials": {
-    "neutral-06-50": {"name": "Neutral MFP 0.06", "baseColor": [0.96, 0.96, 0.96], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.06, "albedo": [0.96, 0.96, 0.96]}},
-    "warm-06-50": {"name": "Warm MFP 0.06", "baseColor": [0.985, 0.91, 0.77], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.06, "albedo": [0.985, 0.91, 0.77]}},
-    "green-06-50": {"name": "Green MFP 0.06", "baseColor": [0.75, 0.98, 0.82], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.06, "albedo": [0.75, 0.98, 0.82]}},
-    "blue-06-50": {"name": "Blue MFP 0.06", "baseColor": [0.72, 0.88, 0.985], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.06, "albedo": [0.72, 0.88, 0.985]}},
-    "neutral-18-50": {"name": "Neutral MFP 0.18", "baseColor": [0.96, 0.96, 0.96], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.18, "albedo": [0.96, 0.96, 0.96]}},
-    "warm-18-50": {"name": "Warm MFP 0.18", "baseColor": [0.985, 0.91, 0.77], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.18, "albedo": [0.985, 0.91, 0.77]}},
-    "green-18-50": {"name": "Green MFP 0.18", "baseColor": [0.75, 0.98, 0.82], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.18, "albedo": [0.75, 0.98, 0.82]}},
-    "blue-18-50": {"name": "Blue MFP 0.18", "baseColor": [0.72, 0.88, 0.985], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.18, "albedo": [0.72, 0.88, 0.985]}},
-    "neutral-54-50": {"name": "Neutral MFP 0.54", "baseColor": [0.96, 0.96, 0.96], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.54, "albedo": [0.96, 0.96, 0.96]}},
-    "warm-54-50": {"name": "Warm MFP 0.54", "baseColor": [0.985, 0.91, 0.77], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.54, "albedo": [0.985, 0.91, 0.77]}},
-    "green-54-50": {"name": "Green MFP 0.54", "baseColor": [0.75, 0.98, 0.82], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.54, "albedo": [0.75, 0.98, 0.82]}},
-    "blue-54-50": {"name": "Blue MFP 0.54", "baseColor": [0.72, 0.88, 0.985], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.54, "albedo": [0.72, 0.88, 0.985]}}
+    "marble-10": {"name": "Marble", "baseColor": [0.83, 0.79, 0.75], "roughness": 0.1, "ior": 1.5, "subsurface": {"meanFreePath": [0.045618357, 0.038108304, 0.033254631], "albedo": [0.999042015, 0.99843756, 0.997638921]}},
+    "apple-10": {"name": "Apple", "baseColor": [0.85, 0.84, 0.53], "roughness": 0.1, "ior": 1.3, "subsurface": {"meanFreePath": [0.04361099, 0.041781566, 0.049603175], "albedo": [0.99869167, 0.998579427, 0.97718254]}},
+    "potato-10": {"name": "Potato", "baseColor": [0.77, 0.62, 0.21], "roughness": 0.1, "ior": 1.3, "subsurface": {"meanFreePath": [0.146541618, 0.141043724, 0.149253731], "albedo": [0.996483001, 0.987306065, 0.820895522]}},
+    "skin-10": {"name": "Skin 1", "baseColor": [0.44, 0.22, 0.13], "roughness": 0.1, "ior": 1.3, "subsurface": {"meanFreePath": [0.129533679, 0.095238095, 0.067114094], "albedo": [0.958549223, 0.838095238, 0.677852349]}},
+    "marble-50": {"name": "Marble", "baseColor": [0.83, 0.79, 0.75], "roughness": 0.5, "ior": 1.5, "subsurface": {"meanFreePath": [0.045618357, 0.038108304, 0.033254631], "albedo": [0.999042015, 0.99843756, 0.997638921]}},
+    "apple-50": {"name": "Apple", "baseColor": [0.85, 0.84, 0.53], "roughness": 0.5, "ior": 1.3, "subsurface": {"meanFreePath": [0.04361099, 0.041781566, 0.049603175], "albedo": [0.99869167, 0.998579427, 0.97718254]}},
+    "potato-50": {"name": "Potato", "baseColor": [0.77, 0.62, 0.21], "roughness": 0.5, "ior": 1.3, "subsurface": {"meanFreePath": [0.146541618, 0.141043724, 0.149253731], "albedo": [0.996483001, 0.987306065, 0.820895522]}},
+    "skin-50": {"name": "Skin 1", "baseColor": [0.44, 0.22, 0.13], "roughness": 0.5, "ior": 1.3, "subsurface": {"meanFreePath": [0.129533679, 0.095238095, 0.067114094], "albedo": [0.958549223, 0.838095238, 0.677852349]}},
+    "marble-90": {"name": "Marble", "baseColor": [0.83, 0.79, 0.75], "roughness": 0.9, "ior": 1.5, "subsurface": {"meanFreePath": [0.045618357, 0.038108304, 0.033254631], "albedo": [0.999042015, 0.99843756, 0.997638921]}},
+    "apple-90": {"name": "Apple", "baseColor": [0.85, 0.84, 0.53], "roughness": 0.9, "ior": 1.3, "subsurface": {"meanFreePath": [0.04361099, 0.041781566, 0.049603175], "albedo": [0.99869167, 0.998579427, 0.97718254]}},
+    "potato-90": {"name": "Potato", "baseColor": [0.77, 0.62, 0.21], "roughness": 0.9, "ior": 1.3, "subsurface": {"meanFreePath": [0.146541618, 0.141043724, 0.149253731], "albedo": [0.996483001, 0.987306065, 0.820895522]}},
+    "skin-90": {"name": "Skin 1", "baseColor": [0.44, 0.22, 0.13], "roughness": 0.9, "ior": 1.3, "subsurface": {"meanFreePath": [0.129533679, 0.095238095, 0.067114094], "albedo": [0.958549223, 0.838095238, 0.677852349]}}
   }
 }

@@ -1286,9 +1286,15 @@ waltzkin::Material readMaterial(const jsonApi::JsonObject& definition, double ro
         if (material.thinWalled || transmission != 0 || metallic != 0)
             throw winrt::hresult_invalid_argument();
         const auto medium = definition.GetNamedObject(L"subsurface");
-        const double distance = medium.GetNamedNumber(L"meanFreePath");
-        if (!(distance >= 0.0001 && distance <= 10000)) throw winrt::hresult_invalid_argument();
-        material.meanFreePath = static_cast<float>(distance);
+        const auto distance = medium.GetNamedValue(L"meanFreePath");
+        if (distance.ValueType() == jsonApi::JsonValueType::Array) {
+            material.meanFreePath = readVector(distance.GetArray(), .0001f, 10000.f);
+        } else {
+            const double value = distance.GetNumber();
+            if (!(value >= .0001 && value <= 10000)) throw winrt::hresult_invalid_argument();
+            const float m = static_cast<float>(value);
+            material.meanFreePath = {m,m,m};
+        }
         material.scatteringAlbedo = medium.HasKey(L"albedo")
             ? readVector(medium.GetNamedArray(L"albedo"), 0, 1)
             : waltzkin::vanDeHulstAlbedo(material.baseColor);
@@ -2020,7 +2026,7 @@ Lighting traceThinSheet(const EnvironmentLighting& lighting, const std::vector<S
 
 // Walk a closed homogeneous medium until the next boundary. Sampling the
 // extinction distance already accounts for transmittance on each segment.
-bool walkSubsurface(const Sphere& object, waltzkin::Vec3& p, waltzkin::Vec3& n,
+bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p, waltzkin::Vec3& n,
                     waltzkin::Vec3& wi, waltzkin::Vec3& weight, unsigned& term,
                     unsigned active, std::uint32_t& rng)
 {
@@ -2046,7 +2052,7 @@ bool walkSubsurface(const Sphere& object, waltzkin::Vec3& p, waltzkin::Vec3& n,
             distance = -b + std::sqrt(std::max(0.f,b*b + object.radius*object.radius - dot(v,v)));
             if (distance <= 0) return false;
         }
-        const float flight = -m.meanFreePath * std::log(1.f - random01(rng));
+        const float flight = -meanFreePath * std::log(1.f - random01(rng));
         const float t = std::min(flight,distance);
         p = {p.x + t*wi.x, p.y + t*wi.y, p.z + t*wi.z};
         if (flight >= distance) {
@@ -2069,12 +2075,13 @@ bool walkSubsurface(const Sphere& object, waltzkin::Vec3& p, waltzkin::Vec3& n,
     }
 }
 
-void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
+void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
+                         const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
                                      waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
                                      const Sphere& sphere, int depth, std::uint32_t& rng,
                                      bool allowBounces, bool castShadows, MetalScattering scattering, unsigned active, Lighting& color)
 {
-    const bool medium = sphere.material.meanFreePath > 0;
+    const bool medium = meanFreePath > 0;
     const bool sheet = sphere.material.thinWalled;
     const float offset = sheet ? sphere.radius * 1.e-6f : 0.0001f;
 #ifdef WALTZKIN_MESH_FURNACE
@@ -2089,7 +2096,6 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
                                  position.z - sphere.center.z};
     bool inside = !sheet && !sphere.mesh && dot(outward, wo) < 0.0f;
     float throughput = 1.0f;
-    waltzkin::Vec3 attenuation{1, 1, 1};
     const auto sigma = sphere.material.absorption;
     unsigned term = 3;
 #ifdef WALTZKIN_COMPARE_SPHERES
@@ -2156,7 +2162,7 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
         if (inside && medium) {
             // Orient the normal into the medium for the initial offset.
             if (transmit) normal = {-normal.x,-normal.y,-normal.z};
-            if (!walkSubsurface(sphere,position,normal,wi,attenuation,term,active,rng)) return;
+            if (!walkSubsurface(sphere,meanFreePath,position,normal,wi,attenuation,term,active,rng)) return;
             wo = {-wi.x,-wi.y,-wi.z};
             continue;
         }
@@ -2235,6 +2241,28 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
     }
 }
 
+void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
+                     waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
+                     const Sphere& sphere, int depth, std::uint32_t& rng,
+                     bool allowBounces, bool castShadows, MetalScattering scattering, unsigned active, Lighting& color)
+{
+    const auto m = sphere.material.meanFreePath;
+    const auto trace = [&](float distance, waltzkin::Vec3 channels, std::uint32_t& sequence) {
+        traceDielectricPath(distance, channels, lighting, spheres, position, normal, wo, sphere,
+                            depth, sequence, allowBounces, castShadows, scattering, active, color);
+    };
+    if (m.x == m.y && m.x == m.z) {
+        trace(m.x, {1,1,1}, rng);
+        return;
+    }
+    // Correlate the three walks without sharing a collision distance or roulette weight.
+    auto red = randomBits(rng);
+    auto green = red, blue = red;
+    trace(m.x, {1,0,0}, red);
+    trace(m.y, {0,1,0}, green);
+    trace(m.z, {0,0,1}, blue);
+}
+
 Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
                       waltzkin::Vec3 position, waltzkin::Vec3 geometric, waltzkin::Vec3 shading, waltzkin::Vec3 wo,
                       const Sphere& sphere, bool specular, int depth, std::uint32_t& rng,
@@ -2245,7 +2273,7 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
     if (material.thinWalled && !roughDielectric(material))
         return traceThinSheet(lighting, spheres, sphere, position, geometric, wo, depth, rng,
                               allowBounces, castShadows, scattering, active, includeDisk);
-    const bool dielectricPath = material.meanFreePath > 0 || (material.transmission > 0.0f &&
+    const bool dielectricPath = material.meanFreePath.x > 0 || (material.transmission > 0.0f &&
         (material.transmission == 1.0f || random01(rng) < material.transmission));
     // Keep both sides of dielectric boundaries on the actual triangle.
     const auto normal = dielectricPath ? geometric : shading;
@@ -2312,7 +2340,7 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
     }
     if (depth == 0) return color;
     if (dielectricPath) {
-        if (active & (8u | transmissionComponent | (material.meanFreePath > 0 ? subsurfaceComponent : 0u)))
+        if (active & (8u | transmissionComponent | (material.meanFreePath.x > 0 ? subsurfaceComponent : 0u)))
             traceDielectric(lighting, spheres, position, normal, wo, sphere, depth,
                             rng, allowBounces, castShadows, scattering, active, color);
         return color;
@@ -2965,7 +2993,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (!rasterSupported()) ImGui::TextWrapped("Raster preview supports up to 64 material slots.");
                 if (uploadFailure) ImGui::TextWrapped("Mesh upload failed. Using path tracing.");
                 if (raster && std::any_of(spheres.begin(), spheres.end(),
-                        [](const Sphere& s) { return s.material.transmission > 0 || s.material.meanFreePath > 0; }))
+                        [](const Sphere& s) { return s.material.transmission > 0 || s.material.meanFreePath.x > 0; }))
                     ImGui::TextWrapped("Raster preview omits transmission and subsurface scattering.");
                 bool shadows = shadowsEnabled;
                 if (ImGui::Checkbox("Shadows", &shadows)) setShadows(window, shadows);

@@ -87,18 +87,18 @@
     "subsurface": {
       "name": "Subsurface",
       "assignments": {
-        "Slot_01": "subsurface.neutral-06-50",
-        "Slot_02": "subsurface.warm-06-50",
-        "Slot_03": "subsurface.green-06-50",
-        "Slot_04": "subsurface.blue-06-50",
-        "Slot_05": "subsurface.neutral-18-50",
-        "Slot_06": "subsurface.warm-18-50",
-        "Slot_07": "subsurface.green-18-50",
-        "Slot_08": "subsurface.blue-18-50",
-        "Slot_09": "subsurface.neutral-54-50",
-        "Slot_10": "subsurface.warm-54-50",
-        "Slot_11": "subsurface.green-54-50",
-        "Slot_12": "subsurface.blue-54-50"
+        "Slot_01": "subsurface.marble-10",
+        "Slot_02": "subsurface.apple-10",
+        "Slot_03": "subsurface.potato-10",
+        "Slot_04": "subsurface.skin-10",
+        "Slot_05": "subsurface.marble-50",
+        "Slot_06": "subsurface.apple-50",
+        "Slot_07": "subsurface.potato-50",
+        "Slot_08": "subsurface.skin-50",
+        "Slot_09": "subsurface.marble-90",
+        "Slot_10": "subsurface.apple-90",
+        "Slot_11": "subsurface.potato-90",
+        "Slot_12": "subsurface.skin-90"
       }
     }
   }
