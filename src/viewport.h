@@ -113,7 +113,7 @@ class Viewport
         ImageSize size{}, primary{};
         ImageSize grid{};
     } reflections;
-    bool prepareReflections(ImageSize);
+    bool prepareReflections(ImageSize, bool glossy);
     bool prepareHierarchy();
     Resource hierarchy;
     Pipeline gbuffer[2], traceMesh[2], smooth, composite;

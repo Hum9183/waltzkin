@@ -496,6 +496,7 @@ Texture2D<float4> filtered : register(t15);
 cbuffer Trace : register(b4) {
     float2 screenSize;
     float2 gridSize;
+    float glossy;
 };
 
 int2 surfacePixel(int2 cell) {
@@ -503,6 +504,7 @@ int2 surfacePixel(int2 cell) {
 }
 
 static const uint reflectionSamples = 16;
+static const uint glossySamples = 8;
 float reflectionMipWidth(float roughness) { return lerp(.9, 2.5, roughness); }
 
 float3 eyePosition(float2 uv, float z) { return float3((uv * float2(2, -2) + float2(-1, 1)) * rayScale, 1) * z; }
@@ -637,7 +639,8 @@ float3 reflectionEnvironment(float3 dir, float inversePdf, float roughness) {
     float3 d = toEnvironment(dir);
     float latitude = max(.02, sqrt(saturate(1 - d.y * d.y)));
     float texel = 2 * pi * pi * latitude / (float(w) * h);
-    // Approximate the effective sample count of the normalized spatial Gaussian.
+    // Keep the same LOD calibration for both paths. On glossy surfaces this
+    // is a sharpness heuristic, not the number of paths in a pixel.
     float width = reflectionMipWidth(roughness);
     float area = inversePdf / (reflectionSamples * 4 * pi * width * width);
     float lod = .5 * log2(max(area / texel, 1e-8));
@@ -688,32 +691,39 @@ float3 traceReflection(float3 origin, float3 n, float3 wo, float nv, float rough
 }
 
 float4 tracePS(Vertex input) : SV_TARGET {
-    int2 pixel = surfacePixel(int2(input.position.xy));
-    float4 g = geom.Load(int3(pixel, 0));
-    if (g.w <= 0)
-        return 0;
-    float2 uv = (pixel + .5) / screenSize;
-    float3 wo = -viewRay(uv), n = normalize(g.xyz);
-    float nv = saturate(dot(wo, n));
-    float roughness = sphereRoughness[0].x;
-    float3 color = sphereMaterial[0].rgb;
-    if (nv <= 0)
-        return 0;
-    float3 p = eyePosition(uv, g.w);
-    float3 surface = cameraPosition.xyz - wo * length(p);
-    // Cover half-precision depth error at the rasterized point. Subsequent
-    // intersections use full precision and an oriented geometric normal.
-    float3 origin = surface + n * (0.0001 + length(p) * nv * 0.0005);
-    // Shift a stratified Hammersley set across neighboring cells, never across frames.
     uint2 cell = uint2(input.position.xy);
-    float2 shift = frac(float2(.754877666, .569840296) * cell.x + float2(.569840296, -.754877666) * cell.y);
+    float roughness = sphereRoughness[0].x;
+    // Spread glossy paths over the covered primary subsamples of this output pixel.
+    uint strata = glossy && all(screenSize == 2 * gridSize) ? 4 : 1;
+    uint count = glossy ? glossySamples / strata : reflectionSamples;
     float3 sum = 0;
-    [loop] for (uint i = 0; i < reflectionSamples; ++i) {
-        float2 u = frac(shift + float2((i + .5) / reflectionSamples, reversebits(i) * exp2(-32.0)));
-        uint index = (cell.x + cell.y * uint(gridSize.x)) * reflectionSamples + i;
-        sum += traceReflection(origin, n, wo, nv, roughness, color, u, index);
+    uint covered = 0;
+    [loop] for (uint j = 0; j < strata; ++j) {
+        int2 pixel = strata == 4 ? int2(cell * 2 + uint2(j & 1, j >> 1)) : surfacePixel(cell);
+        float4 g = geom.Load(int3(pixel, 0));
+        if (g.w <= 0) continue;
+        ++covered;
+        float2 uv = (pixel + .5) / screenSize;
+        float3 wo = -viewRay(uv), n = normalize(g.xyz);
+        float nv = saturate(dot(wo, n));
+        float3 color = sphereMaterial[0].rgb;
+        if (nv <= 0) continue;
+        float3 p = eyePosition(uv, g.w);
+        float3 surface = cameraPosition.xyz - wo * length(p);
+        // Cover half-precision depth error at the rasterized point. Subsequent
+        // intersections use full precision and an oriented geometric normal.
+        float3 origin = surface + n * (0.0001 + length(p) * nv * 0.0005);
+        float2 shift = frac(float2(.754877666, .569840296) * cell.x + float2(.569840296, -.754877666) * cell.y);
+        [loop] for (uint i = 0; i < count; ++i) {
+            uint sampleId = i * strata + j;
+            float2 u = frac(shift + float2((sampleId + .5) / (count * strata), reversebits(sampleId) * exp2(-32.0)));
+            uint index = (cell.x + cell.y * uint(gridSize.x)) * reflectionSamples + sampleId;
+            sum += traceReflection(origin, n, wo, nv, roughness, color, u, index);
+        }
     }
-    return float4(min(sum / reflectionSamples, 65504), 1);
+    // resolvePS applies coverage when it composites the primary samples.
+    if (!covered) return 0;
+    return float4(min(sum / (count * covered), 65504), 1);
 }
 #endif
 float4 filterPS(Vertex input) : SV_Target0 {
@@ -727,8 +737,7 @@ float4 filterPS(Vertex input) : SV_Target0 {
     // Broader lobes tolerate a wider footprint. Reject samples across the
     // tangent plane rather than penalizing depth slope on grazing surfaces.
     float roughness = sphereRoughness[0].x;
-    // Widen reconstruction on rough metals only. Keep the HDRI footprint
-    // independent so additional neighbors do not sharpen the sampled light.
+    // Extra neighbors on rough metals do not sharpen the sampled light.
     float broad = smoothstep(.35, .85, roughness);
     float width = reflectionMipWidth(roughness) + 2 * roughness * broad;
     int radius = 5 + int(round(4 * broad));
@@ -765,7 +774,9 @@ float4 resolvePS(Vertex input) : SV_TARGET {
         float2 uv = input.uv + delta.x * dx + delta.y * dy;
         int3 coord = int3(clamp(uv * screenSize, 0, screenSize - 1), 0);
         if (geom.Load(coord).w > 0) {
-            float4 r = filtered.SampleLevel(lutSampler, uv, 0);
+            float4 r = glossy
+                ? traced.Load(int3(int2((coord.xy + .5) * gridSize / screenSize), 0))
+                : filtered.SampleLevel(lutSampler, uv, 0);
             sum += weight * (baseColorBuffer.Load(coord) + r.xyz / max(r.w, 1e-5));
         } else if (showSkybox != 0) {
             sum += weight * sampleSky(viewRay(uv));

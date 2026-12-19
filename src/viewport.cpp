@@ -150,7 +150,7 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
     params[6].DescriptorTable = {1, &reflectionRange};
     params[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     params[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[7].Constants = {4, 0, 4};
+    params[7].Constants = {4, 0, 5};
     for (UINT i = 0; i < 3; ++i) {
         params[8 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
         params[8 + i].Descriptor.ShaderRegister = 19 + i;
@@ -666,15 +666,6 @@ bool Readback::save(ImageSize desc, const std::filesystem::path &path) const
     out.close();
     return static_cast<bool>(out);
 }
-// Keep the target aspect ratio, including for portrait and ultrawide output.
-static ImageSize traceGrid(ImageSize size)
-{
-    constexpr int step = 2;
-    const ImageSize limit{1920 / step, 1080 / step};
-    if (size.width > 1920 || size.height > 1080) return fitImage(size, limit);
-    return {(size.width + step - 1) / step, (size.height + step - 1) / step};
-}
-
 bool Viewport::prepareHierarchy()
 {
     if (hierarchy) return true;
@@ -689,21 +680,27 @@ bool Viewport::prepareHierarchy()
     return true;
 }
 
-bool Viewport::prepareReflections(ImageSize size)
+bool Viewport::prepareReflections(ImageSize size, bool glossy)
 {
-    if (size == reflections.size) return true;
+    const ImageSize limit{960, 540};
+    ImageSize grid = size;
+    if (!glossy) {
+        grid = size.width > 1920 || size.height > 1080 ? fitImage(size, limit)
+                                                       : ImageSize{(size.width + 1) / 2, (size.height + 1) / 2};
+    }
+    if (size == reflections.size && grid == reflections.grid) return true;
     if (!waitIdle()) return false;
     Reflections next;
     next.size = size;
-    // Supersample primary visibility and direct lighting without multiplying BVH rays.
+    // Primary supersampling shares the per-pixel ray budget.
     const int scale = size.width * size.height <= 2560 * 1440 ? 2 : 1;
     next.primary = {size.width * scale, size.height * scale};
     if (!gpuDevice.texture(next.depth, next.primary.width, next.primary.height, DXGI_FORMAT_D32_FLOAT,
                             D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return false;
-    const auto capacity = traceGrid(size);
+    next.grid = grid;
     for (UINT i = 0; i < std::size(next.maps); ++i) {
-        const UINT width = i < 2 ? next.primary.width : capacity.width;
-        const UINT height = i < 2 ? next.primary.height : capacity.height;
+        const UINT width = i < 2 ? next.primary.width : grid.width;
+        const UINT height = i < 2 ? next.primary.height : grid.height;
         if (!gpuDevice.texture(next.maps[i], width, height, i == 1 ? lightFormat : halfFormat,
                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
             return false;
@@ -789,7 +786,9 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         float((w - fitted.width) / 2), float((h - fitted.height) / 2), float(fitted.width), float(fitted.height), 0, 1};
     enum class Pass { Schlick, Belcour, Depth, Solid, Reflection };
     auto &maps = reflections.maps;
-    if (selfReflection && !benchmarkRequested && !prepareReflections(renderSize)) selfReflection = false;
+    // Single-slot metal only. Preserve narrow highlights at native resolution.
+    const bool glossy = selfReflection && scene[3 + 2 * maxSpheres][0] < .35f;
+    if (selfReflection && !benchmarkRequested && !prepareReflections(renderSize, glossy)) selfReflection = false;
     if (selfReflection && !benchmarkRequested && !prepareHierarchy()) selfReflection = false;
     const bool liveReflection = selfReflection && !benchmarkRequested;
     enum class Stream { Original, Expanded, Indexed, Clustered };
@@ -815,12 +814,12 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                 const auto rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
                 const auto read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
                 auto target = [&](UINT i) { return rtv.cpu(outputSlot + 1 + i); };
-                const auto grid = traceGrid(renderSize);
-                reflections.grid = grid;
+                const auto grid = reflections.grid;
                 cmd->SetGraphicsRootDescriptorTable(6, srv.gpu(traceStart));
                 const auto primary = reflections.primary;
-                const float constants[]{float(primary.width), float(primary.height), float(grid.width), float(grid.height)};
-                cmd->SetGraphicsRoot32BitConstants(7, 4, constants, 0);
+                const float constants[]{float(primary.width), float(primary.height), float(grid.width), float(grid.height),
+                                        glossy ? 1.0f : 0.0f};
+                cmd->SetGraphicsRoot32BitConstants(7, 5, constants, 0);
                 area(cmd, {0, 0, float(primary.width), float(primary.height), 0, 1}, primary);
                 for (UINT i = 0; i < 2; ++i)
                     transition(cmd, maps[i].Get(), read, rt);
@@ -842,12 +841,14 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                 cmd->SetPipelineState(traceMesh[fits != nullptr].Get());
                 cmd->DrawInstanced(3, 1, 0, 0);
                 transition(cmd, maps[2].Get(), rt, read);
-                transition(cmd, maps[3].Get(), read, rt);
-                dest = target(3);
-                cmd->OMSetRenderTargets(1, &dest, TRUE, nullptr);
-                cmd->SetPipelineState(smooth.Get());
-                cmd->DrawInstanced(3, 1, 0, 0);
-                transition(cmd, maps[3].Get(), rt, read);
+                if (!glossy) {
+                    transition(cmd, maps[3].Get(), read, rt);
+                    dest = target(3);
+                    cmd->OMSetRenderTargets(1, &dest, TRUE, nullptr);
+                    cmd->SetPipelineState(smooth.Get());
+                    cmd->DrawInstanced(3, 1, 0, 0);
+                    transition(cmd, maps[3].Get(), rt, read);
+                }
                 area(cmd, vp, size);
                 cmd->OMSetRenderTargets(1, &color, FALSE, nullptr);
                 cmd->SetPipelineState(composite.Get());
