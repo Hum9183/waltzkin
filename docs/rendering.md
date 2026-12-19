@@ -73,11 +73,14 @@ CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています�
 .\run.cmd --build-only
 .\tests\glass_furnace.cmd
 .\tests\glass_furnace.cmd --sss-lut
+.\tests\glass_furnace.cmd --sss-high
 ```
 
 [ガラスのテスト](../tests/glass_furnace.cpp) は Fresnel の正面反射と全反射、半球平均と角度帯別の透過の相反性、白色炉での球のエネルギー収支、出口の光源サンプリングを検証します。[Colored Glass](../assets/builtin/materials/glass.json) の4色についても、内部反射を含む吸収と RGB 間の光路長の整合性を調べます。終了コード 0 が合格です。[測定条件と限界](research/arnold-transmission.md)を参照してください。
 
 `--sss-lut` は[逆変換の比較](research/subsurface.md#逆変換lutの検証)だけを実行します。各 LUT 行は IOR、粗さ、目標色、LUT・内部反射補正・Hyperion の戻り率、LUT の推定標準誤差、側面と底面への流出、LUT の単一散乱アルベドの順です。
+
+`--sss-high` は[高反射率の比較](research/subsurface.md#高反射率と屈折率の検証)を実行します。先頭3列は IOR、粗さ、目標色です。HIGH 行は平方根で保持した場合・単一散乱アルベドに丸めた場合・Hyperion の戻り率、丸めた単一散乱アルベドと続きます。WALK 行は8192衝突までの戻り率、131072衝突時の下限と上限、下限の推定標準誤差、仮想の箱内だけを通って戻った寄与です。
 
 ## 調査記録
 
