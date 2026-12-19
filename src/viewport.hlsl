@@ -502,6 +502,9 @@ int2 surfacePixel(int2 cell) {
     return int2((cell + .5) * (screenSize / gridSize));
 }
 
+static const uint reflectionSamples = 16;
+float reflectionWidth(float roughness) { return lerp(.9, 2.5, roughness); }
+
 float3 eyePosition(float2 uv, float z) { return float3((uv * float2(2, -2) + float2(-1, 1)) * rayScale, 1) * z; }
 #ifdef TRACE_MESH
 struct MeshNode { float3 low, high; uint start, count, right; };
@@ -570,7 +573,8 @@ float3 reflectionFresnel(float3 color, float cosine) {
 
 // Projected GGX visible normals. Return BRDF * cosine / directional PDF.
 float3 sampleReflection(float3 n, float3 wo, float nv, float alpha, float alphaSquared,
-                        float3 color, float2 u, out float3 dir) {
+                        float3 color, float2 u, out float3 dir, out float inversePdf) {
+    inversePdf = 0;
     dir = 0;
     const float3 tangent = normalize(cross(abs(n.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0), n));
     const float3 bitangent = cross(n, tangent);
@@ -601,7 +605,7 @@ float3 sampleReflection(float3 n, float3 wo, float nv, float alpha, float alphaS
     float4 outgoing = brdfLut.SampleLevel(lutSampler, float2(nv, sqrt(alpha)), 0);
     float2 incident = brdfLut.SampleLevel(lutSampler, float2(nl, sqrt(alpha)), 0).xy;
     float ms = multiscatterBrdf(saturate(incident.x + incident.y), saturate(outgoing.x + outgoing.y), outgoing.w);
-    float inversePdf = 2 * (nv + smithView) / ggxDistribution(saturate(h.z), alphaSquared);
+    inversePdf = 2 * (nv + smithView) / ggxDistribution(saturate(h.z), alphaSquared);
     weight += multiscatterTint(color, outgoing.w, 0) * ms * nl * inversePdf;
     return weight;
 }
@@ -626,6 +630,21 @@ float3 reflectedDirect(float3 hn, float3 dir, float3 color, float roughness) {
     return l;
 }
 
+
+float3 reflectionEnvironment(float3 dir, float inversePdf, float roughness) {
+    uint w, h;
+    environmentMips.GetDimensions(w, h);
+    float3 d = toEnvironment(dir);
+    float latitude = max(.02, sqrt(saturate(1 - d.y * d.y)));
+    float texel = 2 * pi * pi * latitude / (float(w) * h);
+    // Approximate the effective sample count of the normalized spatial Gaussian.
+    float width = reflectionWidth(roughness);
+    float area = inversePdf / (reflectionSamples * 4 * pi * width * width);
+    float lod = .5 * log2(max(area / texel, 1e-8));
+    float3 light = environmentMips.SampleLevel(environmentMipSampler, skyUV(d), max(lod, 0)).rgb;
+    return lerp(sampleSky(dir), light, saturate(lod));
+}
+
 float3 traceReflection(float3 origin, float3 n, float3 wo, float nv, float roughness, float3 color, float2 u, uint index) {
     const float clampedRoughness = clamp(roughness, 0.045, 1.0);
     const float alpha = clampedRoughness * clampedRoughness;
@@ -635,11 +654,12 @@ float3 traceReflection(float3 origin, float3 n, float3 wo, float nv, float rough
     float3 radiance = 0, throughput = 1;
     [loop] for (uint bounce = 0; bounce < 8; ++bounce) {
         float3 dir;
-        throughput *= sampleReflection(n, wo, nv, alpha, alphaSquared, color, u, dir);
+        float inversePdf;
+        throughput *= sampleReflection(n, wo, nv, alpha, alphaSquared, color, u, dir, inversePdf);
         if (dot(dir, face) <= 0) break;
         float distance;
         if (!intersectMesh(origin, dir, distance, hn, face)) {
-            radiance += throughput * sampleSky(dir);
+            radiance += throughput * reflectionEnvironment(dir, inversePdf, roughness);
             break;
         }
         origin += distance * dir + face * 0.0001;
@@ -687,14 +707,13 @@ float4 tracePS(Vertex input) : SV_TARGET {
     // Shift a stratified Hammersley set across neighboring cells, never across frames.
     uint2 cell = uint2(input.position.xy);
     float2 shift = frac(float2(.754877666, .569840296) * cell.x + float2(.569840296, -.754877666) * cell.y);
-    const uint count = 16;
     float3 sum = 0;
-    [loop] for (uint i = 0; i < count; ++i) {
-        float2 u = frac(shift + float2((i + .5) / count, reversebits(i) * exp2(-32.0)));
-        uint index = (cell.x + cell.y * uint(gridSize.x)) * count + i;
+    [loop] for (uint i = 0; i < reflectionSamples; ++i) {
+        float2 u = frac(shift + float2((i + .5) / reflectionSamples, reversebits(i) * exp2(-32.0)));
+        uint index = (cell.x + cell.y * uint(gridSize.x)) * reflectionSamples + i;
         sum += traceReflection(origin, n, wo, nv, roughness, color, u, index);
     }
-    return float4(min(sum / count, 65504), 1);
+    return float4(min(sum / reflectionSamples, 65504), 1);
 }
 #endif
 float4 filterPS(Vertex input) : SV_Target0 {
@@ -708,7 +727,7 @@ float4 filterPS(Vertex input) : SV_Target0 {
     // Broader lobes tolerate a wider footprint. Reject samples across the
     // tangent plane rather than penalizing depth slope on grazing surfaces.
     float roughness = sphereRoughness[0].x;
-    float width = lerp(.9, 2.5, roughness);
+    float width = reflectionWidth(roughness);
     float2 uv = (center + .5) / screenSize;
     float3 p = eyePosition(uv, g.w);
     float sy = rotation.x, cy = rotation.y, sp = rotation.z, cp = rotation.w;
