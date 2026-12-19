@@ -1893,12 +1893,14 @@ float meshBiasScale = 1.f;
 #endif
 #ifdef WALTZKIN_COMPARE_SPHERES
 struct SpherePath {
+    unsigned volumeHits = 0;
     waltzkin::Vec3 exitPosition{};
     int segments = 0;
     double length = 0;
     waltzkin::Vec3 exit{};
 };
 thread_local SpherePath spherePath;
+thread_local bool countUnweightedWalk = false;
 int comparisonRouletteStart = 8;
 #endif
 
@@ -2038,7 +2040,11 @@ bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p,
     for (unsigned step = 0; ; ++step) {
         // Keep very optically thick, nearly conservative media interruptible
         // in practice. Compensate surviving paths rather than truncating them.
-        if (step >= 128 && step % 64 == 0) {
+        if (step >= 128 && step % 64 == 0
+#ifdef WALTZKIN_COMPARE_SPHERES
+            && !countUnweightedWalk
+#endif
+        ) {
             if (random01(rng) >= .9f) return false;
             weight = {weight.x/.9f, weight.y/.9f, weight.z/.9f};
         }
@@ -2053,6 +2059,7 @@ bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p,
             if (distance <= 0) return false;
         }
         const float flight = -meanFreePath * std::log(1.f - random01(rng));
+        const auto start = p;
         const float t = std::min(flight,distance);
         p = {p.x + t*wi.x, p.y + t*wi.y, p.z + t*wi.z};
         if (flight >= distance) {
@@ -2061,7 +2068,19 @@ bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p,
             return true;
         }
         if (!(active & subsurfaceComponent)) return false;
+        // A collision strictly before the surface can round onto it. Keep
+        // the next ray inside when the rounded point reaches the hit plane.
+        if (object.mesh && distance-flight < bias) {
+            const waltzkin::Vec3 gap{p.x-(start.x+distance*wi.x),
+                                     p.y-(start.y+distance*wi.y),
+                                     p.z-(start.z+distance*wi.z)};
+            if (dot(gap,n)<=0)
+                p = {std::nextafter(p.x,start.x),std::nextafter(p.y,start.y),std::nextafter(p.z,start.z)};
+        }
         term = subsurfaceTerm;
+#ifdef WALTZKIN_COMPARE_SPHERES
+        ++spherePath.volumeHits;
+#endif
         weight = product(weight,m.scatteringAlbedo);
         const float peak = std::max({weight.x,weight.y,weight.z});
         if (peak < .2f) {
@@ -2099,7 +2118,7 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
     const auto sigma = sphere.material.absorption;
     unsigned term = 3;
 #ifdef WALTZKIN_COMPARE_SPHERES
-    const int rouletteStart = comparisonRouletteStart;
+    const int rouletteStart = countUnweightedWalk ? INT_MAX : comparisonRouletteStart;
 #else
     constexpr int rouletteStart = 8;
 #endif

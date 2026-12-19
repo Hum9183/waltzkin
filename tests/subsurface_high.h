@@ -1,9 +1,9 @@
 // Normal-view half-space experiment. All distances are in extinction lengths.
 namespace lut {
 namespace high {
-constexpr int knots=64, levels=20;
+constexpr int knots=160, levels=100;
 using Curve=std::array<double,levels+1>;
-constexpr double target(int k) { return .8+.01*k; }
+constexpr double target(int k) { return .01*k; }
 
 // Discretize the isotropic half-space reflection law (d'Eon & McCormick,
 // Eqs. 66, 77, 78). Normalize each row to its directional albedo.
@@ -90,8 +90,8 @@ template<int N> struct Boundary {
     }
 };
 
-double lossAt(int j) { return .16*std::pow(double(j)/knots,2); }
-constexpr int rows=11, cols=5;
+double lossAt(int j) { return std::pow(double(j)/knots,2); }
+constexpr int rows=21, cols=5;
 using Table=std::array<Curve,rows*cols>;
 bool build(Table& table)
 {
@@ -100,7 +100,7 @@ bool build(Table& table)
     std::atomic<bool> ok{true};
     parallel(rows*cols,[&](int index) {
         Boundary<32> b;
-        if (!b.sample(1.f+.2f*(index/cols),.25f*(index%cols),5231+index*997)) {
+        if (!b.sample(1.f+.1f*(index/cols),.25f*(index%cols),5231+index*997)) {
             ok=false;
             return;
         }
@@ -124,7 +124,7 @@ bool build(Table& table)
 
 double lookupLoss(const Table& table,double eta,double rough,double c)
 {
-    const double x=(eta-1)*5,y=rough*4,z=(c-.8)*100;
+    const double x=(eta-1)*10,y=rough*4,z=c*100;
     const int i=std::clamp(int(x),0,rows-2),j=std::clamp(int(y),0,cols-2);
     const int k=std::clamp(int(z),0,levels-1);
     double result=0;
@@ -198,19 +198,91 @@ bool checkWalk(const Table& table,float eta,float rough,std::uint32_t rng)
     return ok;
 }
 
-bool compareHigh()
+// Compare the production estimator with unit-albedo walks reweighted at exit.
+// Both use the same closed mesh, so side leakage is observable separately.
+bool compareVolume(const Table& table,const EnvironmentLighting& env)
+{
+    const auto cube=furnaceCube();
+    if (!cube.mesh) return false;
+    std::atomic<bool> ok{true};
+    parallel(12,[&](int index) {
+        auto object=cube;
+        auto& m=object.material;
+        m.ior=index%2 ? 1.75f : 1.35f;
+        m.roughness=.375f;
+        const int thickness=32<<(index/2%3);
+        const float distance=2.f/thickness;
+        m.meanFreePath={distance,distance,distance};
+        countUnweightedWalk=index>=6;
+        constexpr int samples=16384;
+        std::vector<SpherePath> paths;
+        int lost=0;
+        for (double c:{.505,.805,.955,.995,.999,1.}) {
+            const float s=float(lookupLoss(table,m.ior,m.roughness,c));
+            const float a=countUnweightedWalk ? 1.f : 1-s*s;
+            m.scatteringAlbedo={a,a,a};
+            const double logA=std::log1p(-double(s)*s);
+            double sum=0,sq=0,side=0,peak=0,steps=0;
+            double rounded=0;
+            int entered=0;
+            std::uint32_t rng=197773u+index*3109u;
+            const bool reuse=!paths.empty();
+            for (int i=0;i<(reuse?int(paths.size()):samples);++i) {
+                double v=1;
+                if (reuse) {
+                    spherePath=paths[i];
+                } else {
+                    spherePath={};
+                    const auto l=traceSurface(env,{},up,up,up,up,object,false,2,rng,false,true,
+                                              MetalScattering::KullaConty,false,allLightingComponents);
+                    if (l.terms[3].x>0) continue;
+                    v=l.terms[subsurfaceTerm].x+l.terms[transmissionTerm].x;
+                    if (countUnweightedWalk) {
+                        if (v==0) {
+                            std::printf("LOST %.2f %d %d %u\n",m.ior,thickness,i,spherePath.volumeHits);
+                            ++lost;
+                        }
+                        else if (!(std::abs(v-1)<.0001)) ok=false;
+                        paths.push_back(spherePath);
+                    }
+                }
+                ++entered;
+                steps+=spherePath.volumeHits;
+                if (countUnweightedWalk) {
+                    if (dot(spherePath.exit,spherePath.exit)==0) continue;
+                    v=std::exp(logA*spherePath.volumeHits);
+                }
+                if (spherePath.exitPosition.z<.99999f) { side+=v; continue; }
+                if (countUnweightedWalk) rounded+=std::pow(double(1-s*s),double(spherePath.volumeHits));
+                peak=std::max(peak,v);
+                sum+=v;
+                sq+=v*v;
+            }
+            const double mean=sum/entered;
+            const double se=std::sqrt(std::max(0.,sq/entered-mean*mean)/entered);
+            if (!entered || lost!=0 || !std::isfinite(mean+se+side) ||
+                (countUnweightedWalk && (peak>1.0001 || (c==1 && std::abs(mean+side/entered-1)>.0001)))) ok=false;
+            std::printf("VOLUME %s %.2f %d %.3f %.7f %.7f %.7f %.4f %.2f %d %.9f\n",
+                        countUnweightedWalk?"reference":"normal",m.ior,thickness,c,
+                        mean,side/entered,se,peak,steps/entered,lost,countUnweightedWalk?rounded/entered-mean:0);
+            if (countUnweightedWalk && thickness==128 && c==.505 && std::abs(mean-c)>.02) ok=false;
+        }
+        countUnweightedWalk=false;
+    });
+    return ok;
+}
+
+bool compareHigh(const EnvironmentLighting& env)
 {
     Table table{};
     if (!build(table)) return false;
     std::atomic<bool> ok{true};
     parallel((rows-1)*(cols-1),[&](int index) {
-        const float eta=1.1f+.2f*(index/4),rough=.125f+.25f*(index%4);
-        if ((index/4==1 || index/4==3 || index/4==9) && index%4==1 &&
-            !checkWalk(table,eta,rough,231178+index*331)) ok=false;
+        const float eta=1.05f+.1f*(index/4),rough=.125f+.25f*(index%4);
         Boundary<64> b;
         if (!b.sample(eta,rough,412801+index*1223)) { ok=false; return; }
         Medium<64> m;
-        for (double c : {.805,.855,.905,.955,.985,.995,.999,1.}) {
+        for (double c : {0.,.005,.015,.055,.185,.355,.505,.705,.795,.805,.855,.905,.955,.985,.995,.999,1.}) {
             const float s=float(lookupLoss(table,eta,rough,c));
             m.build(s);
             const double ref=b.evaluate(m);
@@ -223,7 +295,10 @@ bool compareHigh()
             std::printf("HIGH %.2f %.3f %.3f %.9f %.9f %.9f %.9f\n",eta,rough,c,ref,stored,disney,a);
         }
     });
-    return ok;
+    for (int i : {5,13,37}) {
+        if (!checkWalk(table,1.1f+.2f*(i/4),.375f,231178+331*i)) ok=false;
+    }
+    return ok && compareVolume(table,env);
 }
 } // namespace high
 } // namespace lut
