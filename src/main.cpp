@@ -1901,6 +1901,8 @@ struct SpherePath {
 };
 thread_local SpherePath spherePath;
 thread_local bool countUnweightedWalk = false;
+enum class WalkPolicy { Fixed, Weight, Sparse, Early };
+thread_local WalkPolicy walkPolicy = WalkPolicy::Fixed;
 int comparisonRouletteStart = 8;
 #endif
 
@@ -2040,11 +2042,14 @@ bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p,
     for (unsigned step = 0; ; ++step) {
         // Keep very optically thick, nearly conservative media interruptible
         // in practice. Compensate surviving paths rather than truncating them.
-        if (step >= 128 && step % 64 == 0
+        bool checkLength = step >= 128 && step % 64 == 0;
 #ifdef WALTZKIN_COMPARE_SPHERES
-            && !countUnweightedWalk
+        if (walkPolicy != WalkPolicy::Fixed)
+            checkLength = walkPolicy != WalkPolicy::Weight &&
+                          step >= (walkPolicy == WalkPolicy::Early ? 512u : 4096u) && !(step & (step-1));
+        if (countUnweightedWalk) checkLength = false;
 #endif
-        ) {
+        if (checkLength) {
             if (random01(rng) >= .9f) return false;
             weight = {weight.x/.9f, weight.y/.9f, weight.z/.9f};
         }
@@ -2124,7 +2129,13 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
 #endif
     constexpr float survival = 0.9f;
     for (int boundary = 0; ; ++boundary) {
-        if (boundary >= rouletteStart) {
+        bool checkBoundary = boundary >= rouletteStart;
+#ifdef WALTZKIN_COMPARE_SPHERES
+        if (medium && walkPolicy != WalkPolicy::Fixed && !countUnweightedWalk)
+            checkBoundary = walkPolicy != WalkPolicy::Weight &&
+                            boundary >= (walkPolicy == WalkPolicy::Early ? 16 : 64) && !(boundary & (boundary-1));
+#endif
+        if (checkBoundary) {
             if (random01(rng) >= survival) {
 #ifdef WALTZKIN_MESH_FURNACE
                 ++meshRoulette;

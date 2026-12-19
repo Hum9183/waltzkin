@@ -74,6 +74,7 @@ CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています�
 .\tests\glass_furnace.cmd
 .\tests\glass_furnace.cmd --sss-lut
 .\tests\glass_furnace.cmd --sss-high
+.\tests\glass_furnace.cmd --sss-roulette
 ```
 
 [ガラスのテスト](../tests/glass_furnace.cpp) は Fresnel の正面反射と全反射、半球平均と角度帯別の透過の相反性、白色炉での球のエネルギー収支、出口の光源サンプリングを検証します。[Colored Glass](../assets/builtin/materials/glass.json) の4色についても、内部反射を含む吸収と RGB 間の光路長の整合性を調べます。終了コード 0 が合格です。[測定条件と限界](research/arnold-transmission.md)を参照してください。
@@ -83,6 +84,8 @@ CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています�
 `--sss-high` は[全域の色変換と経路の分散](research/subsurface.md#全域lutと経路の分散)を検証します。HIGH と WALK の先頭3列は IOR、粗さ、目標色です。HIGH 行は平方根で保持した場合・単一散乱アルベドに丸めた場合・Hyperion の戻り率、丸めた単一散乱アルベドと続きます。WALK 行は8192衝突までの戻り率、131072衝突時の下限と上限、下限の推定標準誤差、仮想の箱内だけを通って戻った寄与です。
 
 VOLUME 行は通常の追跡（normal）と終了確率を使わない対照（reference）を比較します。列は方式、IOR、辺長（平均自由行程単位）、目標色、正面への戻り率、側面と背面からの出射率、正面の推定標準誤差、正面の最大寄与、平均体積衝突数、未出射数、α の丸めによる正面の差です。最後の2列は対照専用です。
+
+`--sss-roulette` は[体積経路の終了条件](research/subsurface.md#体積経路の終了条件)を比較します。RR 行の列は条件名、方式（0 通常、1 重みのみ、2 遅い開始、3 早い開始）、系列番号、入口透過数、正面への戻り率、全出射率、全出口での最大寄与、平均体積衝突数、系列の所要時間（ms）、正面寄与の二乗平均です。終了コードは数値の健全性と方式1の無吸収時の収支を検査します。速度やノイズに合否のしきい値は設けていません。
 
 ## 調査記録
 

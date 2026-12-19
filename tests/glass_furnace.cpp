@@ -240,6 +240,7 @@ Sphere furnaceCube()
 
 #include "subsurface_lut.h"
 #include "subsurface_high.h"
+#include "subsurface_roulette.h"
 
 bool checkSubsurfaceReflectance(const EnvironmentLighting& env)
 {
@@ -520,6 +521,7 @@ int main(int argc, char** argv)
     const bool loaded = env.sky.load(path, {}, 1);
     std::filesystem::remove(path);
     if (!loaded) return 2;
+    if (argc==2 && std::string(argv[1])=="--sss-roulette") return lut::compareRoulette(env) ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-high") return lut::high::compareHigh(env) ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-lut") {
         for (unsigned offset : {0u,1000000u,2000000u}) {
