@@ -2,6 +2,7 @@
 // Exercise the actual CPU sphere integrator without starting the desktop UI.
 #define WALTZKIN_COMPARE_SPHERES
 #include "../src/main.cpp"
+#include <random>
 
 namespace {
 constexpr int bands = 4;
@@ -243,6 +244,7 @@ Sphere furnaceCube()
 #include "subsurface_high.h"
 #include "subsurface_roulette.h"
 #include "subsurface_images.h"
+#include "subsurface_integral.h"
 
 bool checkSubsurfaceReflectance(const EnvironmentLighting& env)
 {
@@ -512,6 +514,7 @@ bool checkReciprocity(float ior, float rough)
 int main(int argc, char** argv)
 {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
+    if (argc==2 && std::string(argv[1])=="--sss-integral") return integral::check() ? 0 : 1;
     if ((argc==5 || argc==6) && std::string(argv[1])=="--sss-snee")
         return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,false,true,
                                        argc==6 ? std::strtoul(argv[5],nullptr,10) : 0) ? 0 : 1;

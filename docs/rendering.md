@@ -116,6 +116,16 @@ python tests/subsurface_snee.py build/snee.log
 
 再実行すると同名の `snee-系列番号-方式.bin` と `delta-系列番号.bin` を上書きします。次の実行前に集計してください。PNG は左が通常、右が SNEE 併用です。`-budget.png` は通常側の系列数を右の2倍にします。Y0、Y1、added、removed は線形 SSS 平均輝度と加減した寄与、diff と SE は対応ありの輝度差と標準誤差です。sd0 と sd1 は線形 SSS の RGB 標準偏差、ratio と equalTime は同一 spp 比と時間換算比です。最後の4列は表示 Beauty の標準偏差で、前半は各32 spp、後半は通常64 spp と SNEE 32 spp です。
 
+### SNEEの検算
+
+[SNEE の独立積分](research/subsurface.md#sneeの独立積分)は照明ファイル不要です。単位球内の散乱点からもう1回散乱して最初の微小面で透過する寄与を比較します。
+
+```powershell
+cmd /c "tests\glass_furnace.cmd --sss-integral"
+```
+
+`integral` は各軸64、128、256点の求積値、`ordinary` は通常追跡、`combined` は SNEE 併用です。error と SE は256点の基準値に対する相対差と標準誤差、z は差を標準誤差で割った値です。additional term は併用のうち追加接続だけの平均を基準値で割った値です。128点と256点の相対差が0.1%以上、または各方式の絶対差が5標準誤差と求積値の変化量の和を超えると失敗します。
+
 ## 調査記録
 
 - [Stanford Dragon の検証](research/dragon.md) — 形状検査、白色炉、解析球との比較、Cycles・Mitsuba との Glass、Green Glass、Rough Glass の比較。モデルは同梱していません。旧 Arnold 保存画像は[Dragon の向き](research/dragon.md#maya-の形状の向き)が異なるため材質比較から除外しました。[Kick での比較](research/dragon.md#kick-での比較)では、Chromium の輝度差を光路別に測り、導体フレネル式の影響を調べました。

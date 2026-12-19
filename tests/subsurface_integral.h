@@ -1,0 +1,204 @@
+// Independent single-exit integral and a comparison with the two MIS terms.
+namespace integral {
+constexpr double circlePi = 3.14159265358979323846;
+struct Case {
+    float eta, roughness, m;
+    bool volume;
+};
+
+struct Node { double x, weight; };
+using Rule = std::vector<Node>;
+
+// Gauss-Legendre on [0,1].
+Rule quadrature(int n)
+{
+    Rule nodes;
+    for (int i=0;i<n;++i) {
+        double z=std::cos(circlePi*(i+.75)/(n+.5));
+        for (int pass=0;pass<20;++pass) {
+            double p=1, prev=0;
+            for (int k=1;k<=n;++k) {
+                const double next=((2*k-1)*z*p-(k-1)*prev)/k;
+                prev=p;
+                p=next;
+            }
+            const double derivative=n*(prev-z*p)/(1-z*z);
+            if (std::abs(p/derivative)<1e-15) {
+                nodes.push_back({(1+z)/2,1/((1-z*z)*derivative*derivative)});
+                break;
+            }
+            z-=p/derivative;
+        }
+    }
+    if (int(nodes.size())!=n) throw std::runtime_error("Invalid quadrature");
+    return nodes;
+}
+
+// Total probability of leaving through the first facet. Integrate facet
+// angles directly, without a refraction Jacobian or light-direction PDF.
+double escape(const Rule& nodes, double angle, double eta, double alpha)
+{
+    const double c=std::cos(angle), critical=std::sqrt(1-1/(eta*eta));
+    const auto shape=[alpha](double cosine) {
+        return .5*(1+std::sqrt(1+alpha*alpha*(1/(cosine*cosine)-1)));
+    };
+    const double a=shape(c), logA=std::lgamma(a);
+    double total=0;
+    for (auto [x,wx]:nodes) {
+        // Stretch the polar angle to resolve the narrow GGX peak.
+        const double u=x*circlePi/2, slope=alpha*std::tan(u);
+        const double z=1/std::sqrt(1+slope*slope), sine=slope*z;
+        const double dBeta=alpha*z*z/(std::cos(u)*std::cos(u))*circlePi/2;
+        const double denom=sine*sine+alpha*alpha*z*z;
+        const double D=alpha*alpha/(circlePi*denom*denom);
+        // Bound facet azimuth by total internal reflection and the horizon.
+        const double limit=c/z;
+        const double minQ=limit>=critical ? critical : .5*(limit+critical*critical/limit);
+        const double span=std::sin(angle)*sine;
+        const double phiMax=std::acos(std::clamp((minQ-c*z)/span,-1.,1.));
+        if (phiMax==0) continue;
+        double sum=0;
+        for (auto [v,wv]:nodes) {
+            const double q=c*z+span*std::cos(phiMax*(1-v*v));
+            if (q<=critical) continue;
+            const double b=std::sqrt(std::max(0.,1-eta*eta*(1-q*q)));
+            const double y=eta*c+(b-eta*q)*z;
+            if (y<=0) continue;
+            const double rs=(eta*q-b)/(eta*q+b), rp=(q-eta*b)/(q+eta*b);
+            const double h=shape(y);
+            const double beta=std::exp(logA+std::lgamma(h)-std::lgamma(a+h));
+            sum+=wv*4*v*phiMax*q*(1-.5*(rs*rs+rp*rp))*beta;
+        }
+        total+=wx*dBeta*sine*D*sum/c;
+    }
+    return total;
+}
+
+// Radial density of j. For uniform volume starts, integrate the first
+// exponential flight backwards from j until reaching the sphere.
+double radial(const Rule& nodes, Case test, double r)
+{
+    if (!test.volume) return std::exp(-r/test.m)/test.m;
+    double mass=0;
+    for (auto [x,w]:nodes) {
+        const double s=r*(2*x-1);
+        mass+=w*(-std::expm1(-(std::sqrt(1-r*r+s*s)-s)/test.m));
+    }
+    return 3*r*r*mass;
+}
+
+double reference(Case test, int order)
+{
+    const Rule nodes=quadrature(order);
+    const double split=std::asin(1./test.eta);
+    double total=0;
+    for (int part=0;part<2;++part) {
+        const double lo=part ? split : 0, hi=part ? circlePi/2 : split;
+        for (auto [x,wx]:nodes) {
+            const double angle=lo+x*(hi-lo), c=std::cos(angle), impact=std::sin(angle);
+            double flight=0;
+            // mu=sin(theta), impact=r*cos(theta), dr dmu=dImpact dTheta.
+            for (auto [v,wv]:nodes) {
+                const double theta=(2*v-1)*(circlePi/2-angle);
+                const double r=impact/std::cos(theta), t=c-r*std::sin(theta);
+                flight+=wv*radial(nodes,test,r)*std::exp(-t/test.m);
+            }
+            total+=wx*(hi-lo)*c*(circlePi/2-angle)*flight*
+                escape(nodes,angle,test.eta,double(test.roughness)*test.roughness);
+        }
+    }
+    // Rotational symmetry gives a uniform exit direction. Normalize the
+    // disk solid angle by its projected solid angle.
+    return total/(4*circlePi)*2/(1+std::cos(.265*circlePi/180));
+}
+
+using V=waltzkin::Vec3;
+V direction(std::uint32_t& rng)
+{
+    const float z=2*random01(rng)-1, phi=2*pi*random01(rng);
+    const float r=std::sqrt(1-z*z);
+    return {r*std::cos(phi),r*std::sin(phi),z};
+}
+
+struct Batch { double ordinary=0, combined=0, extra=0; };
+constexpr int count=1<<17;
+
+Batch sample(Case test, unsigned seed)
+{
+    Sphere sphere{{},1,{}};
+    sphere.material.ior=test.eta;
+    sphere.material.scatteringAlbedo={1,1,1};
+    DirectLight light{{0,0,1},{1,0,0},{0,1,0},{1000,1000,1000}};
+    const float inv=1/test.eta, alpha=test.roughness*test.roughness;
+    std::mt19937 seeds(seed);
+    snee::rate=1;
+    Batch result;
+    for (int trial=0;trial<count;++trial) {
+        std::uint32_t rng=seeds();
+        snee::stream=seeds();
+        V i{};
+        if (test.volume) {
+            const float radius=std::cbrt(random01(rng));
+            i=snee::advance({},direction(rng),radius);
+        }
+        V out{};
+        snee::added={};
+        snee::connect(sphere,i,{1,1,1},test.m,alpha,inv*inv,light,{},out);
+        result.extra+=out.x/count;
+        result.combined+=out.x/count;
+
+        const float r=-test.m*std::log1p(-random01(rng));
+        const V j=snee::advance(i,direction(rng),r);
+        if (dot(j,j)>=1) continue;
+        const V v=direction(rng);
+        const float b=dot(j,v), t=b+std::sqrt(b*b+(1-dot(j,j)));
+        if (random01(rng)>=std::exp(-t/test.m)) continue;
+        const V k=snee::advance(j,v,-t), n=unitVector(k);
+        const float u=random01(rng), az=random01(rng);
+        float axial;
+        const V l=light.sample(u,az,axial);
+        if (dot(n,l)<=0) continue;
+        DielectricLightSample ls{l};
+        sampleDielectricBoundary({-n.x,-n.y,-n.z},v,alpha,inv,rng,&ls);
+        const double value=ls.firstDensity/axial/count;
+        result.ordinary+=value;
+        result.combined+=value*snee::forwardWeight(sphere,i,k,n,v,l,r,t,test.m,alpha);
+    }
+    return result;
+}
+
+bool check()
+{
+    bool ok=true;
+    for (Case test: {Case{1.3f,.1f,1,false},Case{1.3f,.5f,1,false},Case{1.3f,.9f,1,false},
+                     Case{1.5f,.1f,.25f,true},Case{1.5f,.5f,.25f,true},Case{1.5f,.9f,.25f,true}}) {
+        std::array<double,3> refs{};
+        lut::parallel(3,[&](int index){refs[index]=reference(test,64<<index);});
+        const double ref=refs.back();
+        printf("%s eta %.2f rough %.2f m %.2f integral %.9g %.9g %.9g\n",
+            test.volume?"volume":"center",test.eta,test.roughness,test.m,refs[0],refs[1],ref);
+        const double drift=std::abs(ref-refs[1]);
+        ok &= ref>0 && drift<.001*ref;
+        const int batches=test.roughness<.2f ? 1024 : 256;
+        std::vector<Batch> results(batches);
+        lut::parallel(batches,[&](int i){results[i]=sample(test,49201+i);});
+        auto report=[&](const char* name, double Batch::*field) {
+            double mean=0, variance=0;
+            for (auto b:results) mean+=(b.*field)/batches;
+            for (auto b:results) variance+=std::pow((b.*field)-mean,2);
+            const double se=std::sqrt(variance/(batches*(batches-1)));
+            printf("  %s %.9g error %+.4f%% SE %.4f%% z %+.3f\n",
+                name,mean,100*(mean/ref-1),100*se/ref,(mean-ref)/se);
+            ok &= se>0 && std::isfinite(se) && std::abs(mean-ref)<=5*se+drift;
+        };
+        report("ordinary",&Batch::ordinary);
+        report("combined",&Batch::combined);
+        double extra=0;
+        for (auto b:results) extra+=b.extra/batches;
+        printf("  additional term %.2f%% of reference\n",100*extra/ref);
+        ok &= extra>0;
+        fflush(stdout);
+    }
+    return ok;
+}
+} // namespace integral
