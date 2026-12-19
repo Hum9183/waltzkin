@@ -70,7 +70,7 @@ class Viewport
     Benchmark benchmarkMode = Benchmark::Settings;
     bool selfReflection = false;
     ImageSize reflectionGrid() const { return selfReflection ? reflections.grid : ImageSize{}; }
-    bool accumulatingReflections() const { return selfReflection && reflections.stableFrames < 48; }
+
     bool benchmarkRequested = false;
     bool benchmarkSaved = false;
 
@@ -109,13 +109,9 @@ class Viewport
         void draw(gpu::List *) const;
     } importedMesh;
     struct Reflections {
-        Resource maps[7], depth;
+        Resource maps[4], depth;
         ImageSize size{};
-        UINT sample{}, lighting{}, stableFrames{};
-        float lastView[14]{};
         ImageSize grid{};
-        float material[20]{};
-        bool shadows{}, belcour{};
     } reflections;
     bool prepareReflections(ImageSize);
     bool prepareHierarchy();

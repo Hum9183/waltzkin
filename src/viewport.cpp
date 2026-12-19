@@ -25,7 +25,7 @@ using SharedVertex = waltzkin::Mesh::SharedVertex;
 constexpr UINT textureCount = 11;
 constexpr UINT outputSlot = 2 * frameCount;
 constexpr UINT traceStart = frameCount * textureCount;
-constexpr UINT imguiStart = traceStart + 12;
+constexpr UINT imguiStart = traceStart + 4;
 constexpr DXGI_FORMAT halfFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 constexpr DXGI_FORMAT lightFormat = DXGI_FORMAT_R11G11B10_FLOAT;
 constexpr UINT srvCount = imguiStart + 64;
@@ -145,12 +145,12 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
     params[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
     params[5].Descriptor.ShaderRegister = textureCount;
     params[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    D3D12_DESCRIPTOR_RANGE reflectionRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 6, 12, 0, 0};
+    D3D12_DESCRIPTOR_RANGE reflectionRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 12, 0, 0};
     params[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[6].DescriptorTable = {1, &reflectionRange};
     params[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     params[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[7].Constants = {4, 0, 14};
+    params[7].Constants = {4, 0, 4};
     for (UINT i = 0; i < 3; ++i) {
         params[8 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
         params[8 + i].Descriptor.ShaderRegister = 19 + i;
@@ -209,10 +209,6 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
                 desc.RTVFormats[0] = halfFormat;
                 desc.RTVFormats[1] = lightFormat;
             }
-            if (pixel.Get() == f.Get()) {
-                desc.NumRenderTargets = 2;
-                desc.RTVFormats[1] = halfFormat;
-            }
             if (pixel.Get() == bm.Get() || pixel.Get() == b.Get() || pixel.Get() == f.Get()) desc.RTVFormats[0] = halfFormat;
         }
         desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
@@ -250,7 +246,7 @@ bool Viewport::initialize(HWND window, HWND controls, const std::filesystem::pat
     if (GetEnvironmentVariableW(L"WALTZKIN_D3D12_DEBUG", nullptr, 0))
         debugLog = shader.parent_path() / L"d3d12.log";
     auto *device = gpuDevice.device.Get();
-    if (!rtv.init(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, outputSlot + 8) ||
+    if (!rtv.init(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, outputSlot + 5) ||
         !dsv.init(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 4) ||
         !srv.init(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, srvCount) || !initPipelines(shader))
         return false;
@@ -505,7 +501,6 @@ bool Viewport::setMeshes(const MeshList &sources)
     cachedMeshes = sources;
     hierarchy.Reset();
     importedMesh = std::move(next);
-    reflections.sample = 0;
     return true;
 }
 
@@ -714,13 +709,8 @@ bool Viewport::prepareReflections(ImageSize size)
     device->CreateDepthStencilView(next.depth.Get(), nullptr, dsv.cpu(3));
     for (UINT i = 0; i < std::size(next.maps); ++i)
         device->CreateRenderTargetView(next.maps[i].Get(), nullptr, rtv.cpu(outputSlot + 1 + i));
-    // Two descriptor tables swap the current and previous reflection/geometry pair.
-    for (UINT phase = 0; phase < 2; ++phase) {
-        const UINT now = 3 + phase * 2, old = 5 - phase * 2;
-        const UINT slots[]{0, 1, 2, now, old, old + 1};
-        for (UINT i = 0; i < std::size(slots); ++i)
-            device->CreateShaderResourceView(next.maps[slots[i]].Get(), nullptr, srv.cpu(traceStart + 6 * phase + i));
-    }
+    for (UINT i = 0; i < std::size(next.maps); ++i)
+        device->CreateShaderResourceView(next.maps[i].Get(), nullptr, srv.cpu(traceStart + i));
     reflections = std::move(next);
     return true;
 }
@@ -799,28 +789,6 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
     if (selfReflection && !benchmarkRequested && !prepareReflections(renderSize)) selfReflection = false;
     if (selfReflection && !benchmarkRequested && !prepareHierarchy()) selfReflection = false;
     const bool liveReflection = selfReflection && !benchmarkRequested;
-    if (!liveReflection) reflections.sample = 0;
-    if (liveReflection) {
-        float material[20];
-        memcpy(material, scene[3 + maxSpheres], 16);
-        memcpy(material + 4, scene[3 + 2 * maxSpheres], 16);
-        memcpy(material + 8, scene[sceneConstantCount - 5], 3 * 16);
-        const bool shadows = (UINT(scene[2][3]) & 32u) != 0;
-        if (reflections.belcour != (fits != nullptr) || reflections.lighting != lightingVersion || shadows != reflections.shadows ||
-            memcmp(material, reflections.material, sizeof(material))) reflections.sample = 0;
-        memcpy(reflections.material, material, sizeof(material));
-        reflections.lighting = lightingVersion;
-        reflections.belcour = fits != nullptr;
-        reflections.shadows = shadows;
-        const auto *last = reflections.lastView;
-        if (!reflections.sample || memcmp(last + 1, scene[0], 12) || memcmp(last + 4, view, 16) ||
-            memcmp(last + 8, view + 13, 8))
-            reflections.stableFrames = 0;
-        else if (reflections.stableFrames < 48)
-            ++reflections.stableFrames;
-    }
-    const float *currentView = view;
-    const float *currentEye = scene ? scene[0] : nullptr;
     enum class Stream { Original, Expanded, Indexed, Clustered };
     IndexedMesh clustered;
     const Stream standard = importedMesh.count ? Stream::Indexed : Stream::Original;
@@ -844,19 +812,9 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                 auto target = [&](UINT i) { return rtv.cpu(outputSlot + 1 + i); };
                 const auto grid = traceGrid(renderSize);
                 reflections.grid = grid;
-                const UINT phase = reflections.sample & 1;
-                cmd->SetGraphicsRootDescriptorTable(6, srv.gpu(traceStart + 6 * phase));
-                auto *constants = reflections.lastView;
-                memcpy(constants, &reflections.sample, sizeof(UINT));
-                constants[10] = float(renderSize.width);
-                constants[11] = float(renderSize.height);
-                constants[12] = float(grid.width);
-                constants[13] = float(grid.height);
-                cmd->SetGraphicsRoot32BitConstants(7, 14, constants, 0);
-                memcpy(constants + 1, currentEye, 12);
-                memcpy(constants + 4, currentView, 16);
-                memcpy(constants + 8, currentView + 13, 8);
-                ++reflections.sample;
+                cmd->SetGraphicsRootDescriptorTable(6, srv.gpu(traceStart));
+                const float constants[]{float(renderSize.width), float(renderSize.height), float(grid.width), float(grid.height)};
+                cmd->SetGraphicsRoot32BitConstants(7, 4, constants, 0);
                 area(cmd, {0, 0, float(renderSize.width), float(renderSize.height), 0, 1}, renderSize);
                 for (UINT i = 0; i < 2; ++i)
                     transition(cmd, maps[i].Get(), read, rt);
@@ -869,7 +827,6 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                 for (UINT i = 0; i < 2; ++i)
                     transition(cmd, maps[i].Get(), rt, read);
                 area(cmd, {0, 0, float(grid.width), float(grid.height), 0, 1}, grid);
-                const UINT now = 3 + phase * 2;
                 transition(cmd, maps[2].Get(), read, rt);
                 auto dest = target(2);
                 cmd->OMSetRenderTargets(1, &dest, FALSE, nullptr);
@@ -879,14 +836,12 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                 cmd->SetPipelineState(traceMesh[fits != nullptr].Get());
                 cmd->DrawInstanced(3, 1, 0, 0);
                 transition(cmd, maps[2].Get(), rt, read);
-                transition(cmd, maps[now].Get(), read, rt);
-                transition(cmd, maps[now + 1].Get(), read, rt);
-                dest = target(now);
-                cmd->OMSetRenderTargets(2, &dest, TRUE, nullptr);
+                transition(cmd, maps[3].Get(), read, rt);
+                dest = target(3);
+                cmd->OMSetRenderTargets(1, &dest, TRUE, nullptr);
                 cmd->SetPipelineState(smooth.Get());
                 cmd->DrawInstanced(3, 1, 0, 0);
-                transition(cmd, maps[now].Get(), rt, read);
-                transition(cmd, maps[now + 1].Get(), rt, read);
+                transition(cmd, maps[3].Get(), rt, read);
                 area(cmd, vp, size);
                 cmd->OMSetRenderTargets(1, &color, FALSE, nullptr);
                 cmd->SetPipelineState(composite.Get());
@@ -1122,7 +1077,6 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
             }
             benchmarkSaved = (reorder || !changed) && csv &&
                 gpu::benchmark(gpuDevice, csv, pair.mode, draw, importedMesh.unique, changed, maxError, targets);
-            reflections.sample = reflections.stableFrames = 0;
             csv.close();
             benchmarkSaved = benchmarkSaved && !csv.fail();
         }

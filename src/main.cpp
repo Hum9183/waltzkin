@@ -206,6 +206,8 @@ bool automationWaitingForEnvironment = false;
 bool automationCapture = false;
 std::filesystem::path automationImagePath;
 unsigned automationMinSamples = 0;
+unsigned orbitFrames = 0, orbitIndex = 0;
+float orbitStep = 0;
 
 constexpr float pi = 3.14159265358979323846f;
 constexpr double sceneUnitLuminance = 1000.0;
@@ -519,6 +521,12 @@ void drawProfiler(HWND window)
     ImGui::TextWrapped("Excludes CPU, Settings and Present");
 }
 
+void advanceOrbit()
+{
+    yaw = std::remainder(yaw + orbitStep, 2.0f * pi);
+    automationImagePath = buildDirectory / (L"orbit-" + std::to_wstring(++orbitIndex) + L".png");
+}
+
 void pollAutomation(HWND window)
 {
     if (automationRequest) return;
@@ -689,9 +697,20 @@ void pollAutomation(HWND window)
                     std::ofstream(directory / L"control.reply") << "error expected raster orbit degrees [png]\n";
                     return;
                 }
-                automationImagePath = directory / L"render.png";
+                args >> std::ws;
+                if (!args.eof()) {
+                    unsigned count;
+                    if (!(args >> count) || count == 0 || count > 120) {
+                        std::ofstream(directory / L"control.reply") << "error expected 1-120 frames\n";
+                        return;
+                    }
+                    orbitFrames = count;
+                    orbitIndex = 0;
+                    orbitStep = std::remainder(degrees, 360.0f) * pi / 180.0f;
+                } else automationImagePath = directory / L"render.png";
             }
-            yaw = std::remainder(yaw + std::remainder(degrees, 360.0f) * pi / 180.0f, 2.0f * pi);
+            if (orbitFrames) advanceOrbit();
+            else yaw = std::remainder(yaw + std::remainder(degrees, 360.0f) * pi / 180.0f, 2.0f * pi);
             redrawView(window);
         } else valid = false;
     } else if (action == "mask") {
@@ -3297,6 +3316,13 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             automationReady && automationCapture ? &capture : nullptr, captured,
             imagePath.empty() ? nullptr : &imagePath, imageSaved, fits);
         if (automationReady && (automationImagePath.empty() || pendingImagePath.empty())) {
+            if (orbitFrames && --orbitFrames && imageSaved && presented && raster) {
+                advanceOrbit();
+                EndPaint(window, &paint);
+                redrawView(window);
+                return 0;
+            }
+            orbitFrames = 0;
             std::ofstream reply(directory / L"control.reply");
             reply << (presented && (!viewport.benchmarkRequested || viewport.benchmarkSaved) &&
                       !(requestedRaster && uploadFailure) && (!automationCapture || captured) &&
@@ -3318,7 +3344,6 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                   << " exposure=" << exposureEV << " exposureenabled=" << exposureEnabled << " knee=" << knee
                   << " softclip=" << softClip << " selected=" << selectedSphere << " bounces=" << interObjectBounces
                   << " expensive=" << viewport.selfReflection
-                  << " reflectionAccumulating=" << viewport.accumulatingReflections()
                   << " reflectionGrid=" << viewport.reflectionGrid().width << 'x' << viewport.reflectionGrid().height
                   << " rasterfresnel=" << (rasterBelcour ? "belcour" : "schlick")
                   << " metalms=" << metalScatteringIds[static_cast<int>(metalScattering)]
@@ -3354,8 +3379,6 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 MessageBoxW(controlWindow, saveResult.c_str(), L"Save Image", MB_OK | MB_ICONERROR);
             }
         }
-        if (presented && viewport.accumulatingReflections() && !IsIconic(window))
-            InvalidateRect(window, nullptr, FALSE);
         if (!presented) PostMessageW(window, WM_CLOSE, 0, 0);
         return 0;
     }
