@@ -21,12 +21,14 @@ public:
     void appendIndexed(IndexedGeometry& out, unsigned firstSlot) const;
     void appendRasterVertices(std::vector<RasterVertex>& vertices, unsigned firstSlot) const;
     size_t triangleCount() const { return triangles.size(); }
-private:
-    struct Triangle { Vec3 a, b, c, normal; unsigned slot; Vec3 normals[3]{}; };
+    // Preorder nodes address triangles in appendIndexed order.
     struct Node {
         Vec3 low, high;
         unsigned start, count, right;
     };
+    const std::vector<Node>& hierarchy() const { return nodes; }
+private:
+    struct Triangle { Vec3 a, b, c, normal; unsigned slot; Vec3 normals[3]{}; };
     std::vector<std::string> names;
     std::vector<Triangle> triangles;
     std::vector<Node> nodes;

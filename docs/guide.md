@@ -63,6 +63,8 @@ HDRIの変換結果、ラスタ用の事前積分済み環境光、BRDF LUTは `
 - ラスタ表示中は **Rasterization** の **Specular IBL** で **Split-Sum**、**Filtered**、**Precomputed** を選べます。既定は **Split-Sum** です。Filtered の **Samples** は4・8・16・32・64から選べ、**Mip Bias** の初期値は −1.0 です。Precomputed の **Lobes** では、起動時に求めた1・2・4・8ローブの近似を切り替えられます。Precomputed 選択時の初期値は4ローブです。
 - **Camera → Resolution (W, H)** は各辺16〜4096 px。表示倍率や SSR の探索解像度とは独立です。高解像度ではパストレの集積バッファやラスタの深度・法線などのメモリ使用量が増えます。
 - **Rasterization → Self Reflection (SSR)** は既定でオフです。単一スロットの金属メッシュ（metallic = 1）、Schlick ＋ Split-Sum、指向性ライトあり、Direct Specular の各項が通常設定のときに使えます。反射は Indirect Specular に含まれます。反射先では指向性ライトと環境光を反射元の方向に評価します。そこからさらにメッシュを追跡する処理はありません。探索は原則として縦横各1/2、接写では各1/4です。上限は通常960×540、接写480×270で、上限を超える場合は縦横比を保って縮小します。画面外や遮蔽された面は再現できません。
+- **Rasterization → Self Reflection (Expensive)** は既定オフです。SSR と同じ材質・照明条件で、一次面をラスタ描画し、反射レイは GPU でメッシュの BVH をたどります。画面外や裏側の三角形も対象です。接写でも最大960×540を維持します。SSR と排他で、片方をオンにするともう片方はオフになります。どちらも反射先は1回です。
+- `control.ps1 expensive 1` で Expensive を有効、`expensive 0` で無効にします。`status` の `expensive` が適用状態です。以下の `ssrAccumulating` と `ssrGrid` は両方式で共通です。
 - `control.ps1 ssr 1` で有効、`ssr 0` で無効にします。`status` の `ssr` は適用状態、`ssrAccumulating` は履歴の更新中、`ssrGrid` は探索解像度（無効時は0x0）を示します。
 - **Path Tracing** の **Sample limits** で **Camera AA** を4・16・64本から選べます。既定は4本です。ピクセルを格子状に分け、集積パスごとに各区画内のカメラレイの位置を変えます。総 spp の既定値は Direct Diffuse が16、Direct Specular が32、Indirect Diffuse・Indirect Specular・Transmission が各256です。16〜4096 sppを2倍刻みで選べます。総 spp をカメラレイに分配するため、64本を選ぶと各成分の下限は64 sppになります。**Inter-object bounces** は既定でオフです。
 - パストレ中に視点を動かすと、新しい視点の低解像度プレビューが表示されます。Skybox は操作中も GPU で表示領域の解像度で描画します。操作を止めると、球を外れたカメラレイの方向から Skybox の色を読み、球と同じカメラ AA で集積します。Skybox の表示切り替えには既存の集積を使います。

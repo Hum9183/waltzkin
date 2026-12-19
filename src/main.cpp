@@ -235,7 +235,7 @@ enum class SpecularIblMode {
 constexpr SpecularIblMode filteredSpecularModes[]{SpecularIblMode::Filtered4, SpecularIblMode::Filtered8,
     SpecularIblMode::Filtered16, SpecularIblMode::Filtered32, SpecularIblMode::Filtered64};
 bool rasterBelcour = false;
-bool selfReflection = false;
+bool selfReflection = false, expensiveReflection = false;
 SpecularIblMode specularIblMode = SpecularIblMode::SplitSum;
 int specularLobeCount = 4;
 float specularMipBias = -1.0f;
@@ -727,9 +727,13 @@ void pollAutomation(HWND window)
         if ((args >> value) && (value == 0 || value == 1)) {
             setShadows(window, value != 0);
         } else valid = false;
-    } else if (action == "ssr") {
+    } else if (action == "ssr" || action == "expensive") {
         int enabled;
-        if ((args >> enabled) && (enabled == 0 || enabled == 1)) selfReflection = enabled != 0;
+        if ((args >> enabled) && (enabled == 0 || enabled == 1)) {
+            bool& selected = action == "ssr" ? selfReflection : expensiveReflection;
+            selected = enabled != 0;
+            if (selected) (action == "ssr" ? expensiveReflection : selfReflection) = false;
+        }
         else valid = false;
     } else if (action == "rasterfresnel") {
         std::string mode;
@@ -2945,9 +2949,13 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             if (section(Section::rasterization, "Rasterization", !raster)) {
                 ImGui::BeginDisabled(!raster);
                     ImGui::BeginDisabled(!supportsReflection());
-                    ImGui::Checkbox("Self Reflection (SSR)", &selfReflection);
+                    if (ImGui::Checkbox("Self Reflection (SSR)", &selfReflection) && selfReflection) expensiveReflection = false;
                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                         ImGui::SetTooltip("Single-slot metal mesh, Schlick, Split-Sum, directional light, default BRDF.");
+                    if (ImGui::Checkbox("Self Reflection (Expensive)", &expensiveReflection) && expensiveReflection)
+                        selfReflection = false;
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                        ImGui::SetTooltip("Trace the mesh BVH instead of screen depth. One reflection bounce.\nRequires the same material and lighting as SSR.");
                     ImGui::EndDisabled();
                     if (lookdevTreeNode(Section::rasterMetal, "Metal")) {
                         int fresnel = rasterBelcour ? 1 : 0;
@@ -3140,7 +3148,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             scene[2][1] = directLight.illuminanceLux.y / static_cast<float>(sceneUnitLuminance);
             scene[2][2] = directLight.illuminanceLux.z / static_cast<float>(sceneUnitLuminance);
             const unsigned componentMask = visibleComponents & (directLight.enabled() ? 15u : 12u);
-            const bool reflectDirect = selfReflection && supportsReflection() && (componentMask & 8u);
+            const bool reflectDirect = (selfReflection || expensiveReflection) && supportsReflection() && (componentMask & 8u);
             const unsigned shadowMode = shadowsEnabled && ((componentMask & 3u) || reflectDirect)
                 ? (imported ? 32u : 16u) : 0u;
             scene[2][3] = static_cast<float>(componentMask | shadowMode);
@@ -3253,7 +3261,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         const auto& imagePath = wantsDenoised && denoiseJob.valid() ? noImage :
             !pendingImagePath.empty() ? pendingImagePath : automationImagePath;
         bool imageSaved = false;
-        viewport.selfReflection = raster && selfReflection && supportsReflection() && (visibleComponents & 8u);
+        viewport.expensive = expensiveReflection;
+        viewport.selfReflection = raster && (selfReflection || expensiveReflection) && supportsReflection() && (visibleComponents & 8u);
         const bool presented = viewport.draw(client.right, client.bottom, view,
             raster || selectedSphere >= 0 ? scene : nullptr, raster,
             renderSize, actualSize, raster ? nullptr : image.data(), frame->size, upload,
@@ -3281,7 +3290,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                   << " mask=" << std::hex << visibleComponents << std::dec
                   << " exposure=" << exposureEV << " exposureenabled=" << exposureEnabled << " knee=" << knee
                   << " softclip=" << softClip << " selected=" << selectedSphere << " bounces=" << interObjectBounces
-                  << " ssr=" << viewport.selfReflection << " ssrAccumulating=" << viewport.accumulatingReflections()
+                  << " expensive=" << (viewport.selfReflection && viewport.expensive)
+                  << " ssr=" << (viewport.selfReflection && !viewport.expensive) << " ssrAccumulating=" << viewport.accumulatingReflections()
                   << " ssrGrid=" << viewport.reflectionGrid().width << 'x' << viewport.reflectionGrid().height
                   << " rasterfresnel=" << (rasterBelcour ? "belcour" : "schlick")
                   << " metalms=" << metalScatteringIds[static_cast<int>(metalScattering)]

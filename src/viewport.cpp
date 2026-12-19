@@ -134,7 +134,7 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
         s.MaxLOD = D3D12_FLOAT32_MAX;
     }
     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, textureCount, 0, 0, 0};
-    D3D12_ROOT_PARAMETER params[8]{};
+    D3D12_ROOT_PARAMETER params[11]{};
     for (UINT i = 0; i < 4; i++) {
         params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[i].Descriptor.ShaderRegister = i;
@@ -151,7 +151,12 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
     params[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     params[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[7].Constants = {4, 0, 14};
-    D3D12_ROOT_SIGNATURE_DESC signature{8, params, 4, samplers,
+    for (UINT i = 0; i < 3; ++i) {
+        params[8 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        params[8 + i].Descriptor.ShaderRegister = 19 + i;
+        params[8 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    }
+    D3D12_ROOT_SIGNATURE_DESC signature{11, params, 4, samplers,
                                         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
     Ptr<ID3DBlob> blob;
     if (FAILED(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)) ||
@@ -184,7 +189,9 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
         !compile("solidPS", "ps_5_0", solidPS) || !compile("outlinePS", "ps_5_0", outlinePS))
         return false;
     const D3D_SHADER_MACRO reflection[]{{"FACE_BUFFER","1"},{"REFLECTION","1"},{nullptr,nullptr}};
-    Ptr<ID3DBlob> g, t, f, c;
+    const D3D_SHADER_MACRO bvh[]{{"TRACE_MESH","1"},{nullptr,nullptr}};
+    Ptr<ID3DBlob> g, t, b, f, c;
+    if (!compile("tracePS","ps_5_0",b,bvh)) return false;
     if (!compile("spherePS","ps_5_0",g,reflection) || !compile("tracePS","ps_5_0",t) ||
         !compile("filterPS","ps_5_0",f) || !compile("resolvePS","ps_5_0",c)) return false;
     auto make = [&](Pipeline &result, const Ptr<ID3DBlob> &vertex, const Ptr<ID3DBlob> &pixel, UINT inputs) {
@@ -204,7 +211,7 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
                 desc.NumRenderTargets = 2;
                 desc.RTVFormats[1] = halfFormat;
             }
-            if (pixel.Get() == t.Get() || pixel.Get() == f.Get()) desc.RTVFormats[0] = halfFormat;
+            if (pixel.Get() == t.Get() || pixel.Get() == b.Get() || pixel.Get() == f.Get()) desc.RTVFormats[0] = halfFormat;
         }
         desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
         desc.SampleMask = UINT_MAX;
@@ -222,7 +229,7 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
         desc.SampleDesc.Count = 1;
         return SUCCEEDED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&result)));
     };
-    return make(gbuffer, sharedVS, g, 3) && make(trace, vs, t, 0) && make(smooth, vs, f, 0) &&
+    return make(gbuffer, sharedVS, g, 3) && make(trace, vs, t, 0) && make(traceMesh, vs, b, 0) && make(smooth, vs, f, 0) &&
            make(composite, vs, c, 0) && make(background, vs, ps, 0) && make(outline, vs, outlinePS, 0) && make(shadow, shadowVS, {}, 1) &&
            make(sharedLit[0], sharedVS, facePS, 3) && make(sharedLit[1], sharedVS, faceMetalPS, 3) &&
            make(sharedDepth, sharedVS, {}, 3) && make(sharedSolid, sharedVS, solidPS, 3) &&
@@ -474,8 +481,8 @@ bool Viewport::setMeshes(const MeshList &sources)
         auto upload = [&](Resource &target, const auto &values, D3D12_RESOURCE_STATES state) {
             return gpuDevice.uploadBuffer(target, values.data(), static_cast<UINT>(values.size() * sizeof(values[0])), state);
         };
-        if (!upload(next.vertices, data.vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) ||
-            !upload(next.indices, data.indices, D3D12_RESOURCE_STATE_INDEX_BUFFER) ||
+        if (!upload(next.vertices, data.vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) ||
+            !upload(next.indices, data.indices, D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) ||
             !upload(next.faces, data.faces, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) return false;
         next.count = static_cast<UINT>(count);
         next.unique = static_cast<UINT>(data.vertices.size());
@@ -493,6 +500,7 @@ bool Viewport::setMeshes(const MeshList &sources)
     shadowValid = false;
     if (profiler.enabled()) profiler.reset();
     cachedMeshes = sources;
+    hierarchy.Reset();
     importedMesh = std::move(next);
     reflections.sample = 0;
     return true;
@@ -669,6 +677,20 @@ static ImageSize traceGrid(ImageSize size, bool close)
     return {(size.width + step - 1) / step, (size.height + step - 1) / step};
 }
 
+bool Viewport::prepareHierarchy()
+{
+    if (hierarchy) return true;
+    if (cachedMeshes.size() != 1) return false;
+    const auto &nodes = cachedMeshes.front()->hierarchy();
+    static_assert(sizeof(waltzkin::Mesh::Node) == 36);
+    if (nodes.empty() || nodes.size() > UINT_MAX / sizeof(nodes[0])) return false;
+    Resource buffer;
+    if (!gpuDevice.uploadBuffer(buffer, nodes.data(), UINT(nodes.size() * sizeof(nodes[0])),
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) return false;
+    hierarchy = std::move(buffer);
+    return true;
+}
+
 bool Viewport::prepareReflections(ImageSize size)
 {
     if (size == reflections.size) return true;
@@ -716,7 +738,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         const Profiler::Config config{
             fitted.width, fitted.height, std::min(fitted.width, w), std::min(fitted.height, h), w, h,
             raster, fits != nullptr, view[12] != 0, lightingVersion,
-            raster ? static_cast<unsigned>(scene[2][3]) | (selfReflection ? 64u : 0u) : 0u, spec ? static_cast<unsigned>(spec[0]) : 0u,
+            raster ? static_cast<unsigned>(scene[2][3]) | (selfReflection ? (expensive ? 128u : 64u) : 0u) : 0u, spec ? static_cast<unsigned>(spec[0]) : 0u,
             spec ? static_cast<unsigned>(spec[3]) : 0u, importedMesh.unique, spec ? spec[2] : 0.f};
         profiler.begin(list, display.index, config, capture || imagePath);
     }
@@ -772,6 +794,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
     enum class Pass { Schlick, Belcour, Depth, Solid, Ssr };
     auto &maps = reflections.maps;
     if (selfReflection && !benchmarkRequested && !prepareReflections(renderSize)) selfReflection = false;
+    if (selfReflection && expensive && !benchmarkRequested && !prepareHierarchy()) selfReflection = false;
     const bool liveSSR = selfReflection && !benchmarkRequested;
     if (!liveSSR) reflections.sample = 0;
     if (liveSSR) {
@@ -779,10 +802,11 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         memcpy(material, scene[3 + maxSpheres], 16);
         memcpy(material + 4, scene[3 + 2 * maxSpheres], 16);
         const bool shadows = (UINT(scene[2][3]) & 32u) != 0;
-        if (reflections.lighting != lightingVersion || shadows != reflections.shadows ||
+        if (reflections.expensive != expensive || reflections.lighting != lightingVersion || shadows != reflections.shadows ||
             memcmp(material, reflections.material, sizeof(material))) reflections.sample = 0;
         memcpy(reflections.material, material, sizeof(material));
         reflections.lighting = lightingVersion;
+        reflections.expensive = expensive;
         reflections.shadows = shadows;
         const auto *last = reflections.lastView;
         if (!reflections.sample || memcmp(last + 1, scene[0], 12) || memcmp(last + 4, view, 16) ||
@@ -820,7 +844,8 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                             dz = currentEye[2] - bounds[2];
                 const float coverage =
                     bounds[3] / std::max(.0001f, currentView[14] * std::sqrt(dx * dx + dy * dy + dz * dz));
-                const auto grid = traceGrid(renderSize, coverage > 1.2f);
+                const bool meshTrace = expensive && liveSSR;
+                const auto grid = traceGrid(renderSize, !meshTrace && coverage > 1.2f);
                 if (grid != reflections.grid) reflections.sample = 0;
                 reflections.grid = grid;
                 const UINT phase = reflections.sample & 1;
@@ -852,7 +877,12 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                 transition(cmd, maps[3].Get(), read, rt);
                 auto dest = target(3);
                 cmd->OMSetRenderTargets(1, &dest, FALSE, nullptr);
-                cmd->SetPipelineState(trace.Get());
+                if (meshTrace) {
+                    cmd->SetGraphicsRootShaderResourceView(8, hierarchy->GetGPUVirtualAddress());
+                    cmd->SetGraphicsRootShaderResourceView(9, importedMesh.indices->GetGPUVirtualAddress());
+                    cmd->SetGraphicsRootShaderResourceView(10, importedMesh.vertices->GetGPUVirtualAddress());
+                }
+                cmd->SetPipelineState(meshTrace ? traceMesh.Get() : trace.Get());
                 cmd->DrawInstanced(3, 1, 0, 0);
                 transition(cmd, maps[3].Get(), rt, read);
                 transition(cmd, maps[now].Get(), read, rt);
