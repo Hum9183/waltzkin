@@ -503,7 +503,7 @@ int2 surfacePixel(int2 cell) {
 }
 
 static const uint reflectionSamples = 16;
-float reflectionWidth(float roughness) { return lerp(.9, 2.5, roughness); }
+float reflectionMipWidth(float roughness) { return lerp(.9, 2.5, roughness); }
 
 float3 eyePosition(float2 uv, float z) { return float3((uv * float2(2, -2) + float2(-1, 1)) * rayScale, 1) * z; }
 #ifdef TRACE_MESH
@@ -638,7 +638,7 @@ float3 reflectionEnvironment(float3 dir, float inversePdf, float roughness) {
     float latitude = max(.02, sqrt(saturate(1 - d.y * d.y)));
     float texel = 2 * pi * pi * latitude / (float(w) * h);
     // Approximate the effective sample count of the normalized spatial Gaussian.
-    float width = reflectionWidth(roughness);
+    float width = reflectionMipWidth(roughness);
     float area = inversePdf / (reflectionSamples * 4 * pi * width * width);
     float lod = .5 * log2(max(area / texel, 1e-8));
     float3 light = environmentMips.SampleLevel(environmentMipSampler, skyUV(d), max(lod, 0)).rgb;
@@ -727,21 +727,26 @@ float4 filterPS(Vertex input) : SV_Target0 {
     // Broader lobes tolerate a wider footprint. Reject samples across the
     // tangent plane rather than penalizing depth slope on grazing surfaces.
     float roughness = sphereRoughness[0].x;
-    float width = reflectionWidth(roughness);
+    // Widen reconstruction on rough metals only. Keep the HDRI footprint
+    // independent so additional neighbors do not sharpen the sampled light.
+    float broad = smoothstep(.35, .85, roughness);
+    float width = reflectionMipWidth(roughness) + 2 * roughness * broad;
+    int radius = 5 + int(round(4 * broad));
     float2 uv = (center + .5) / screenSize;
     float3 p = eyePosition(uv, g.w);
     float sy = rotation.x, cy = rotation.y, sp = rotation.z, cp = rotation.w;
     float3 n = float3(dot(g.xyz, float3(cy, 0, -sy)), dot(g.xyz, float3(-sy * sp, cp, -cy * sp)),
                       dot(g.xyz, float3(sy * cp, sp, cy * cp)));
     float footprint = g.w * 2 * rayScale.y / gridSize.y;
-    [loop] for (int y = -5; y <= 5; y++) [loop] for (int x = -5; x <= 5; x++) {
+    float planeWidth = footprint * (1 + 1.5 * roughness * roughness * broad);
+    [loop] for (int y = -radius; y <= radius; y++) [loop] for (int x = -radius; x <= radius; x++) {
         int2 at = xy + int2(x, y);
         if (any(at < 0) || any(at >= int2(gridSize)))
             continue;
         float4 other = geom.Load(int3(surfacePixel(at), 0));
         if (other.w <= 0) continue;
         float3 delta = eyePosition((surfacePixel(at) + .5) / screenSize, other.w) - p;
-        float plane = abs(dot(n, delta)) / footprint;
+        float plane = abs(dot(n, delta)) / planeWidth;
         float w = exp2(-.72 * (x * x + y * y) / (width * width) - plane * plane
                        - lerp(60, 12, roughness) * saturate(1 - dot(g.xyz, other.xyz)));
         total += w * traced.Load(int3(at, 0));
