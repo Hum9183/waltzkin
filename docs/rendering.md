@@ -72,9 +72,12 @@ CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています�
 ```powershell
 .\run.cmd --build-only
 .\tests\glass_furnace.cmd
+.\tests\glass_furnace.cmd --sss-lut
 ```
 
-[ガラスのテスト](../tests/glass_furnace.cpp) は Fresnel の正面反射と全反射、半球平均と角度帯別の透過の相反性、白色炉での球のエネルギー収支、出口の光源サンプリングを検証します。[Colored Glass](../assets/builtin/models/spheres.json) の4色についても、内部反射を含む吸収と RGB 間の光路長の整合性を調べます。終了コード 0 が合格です。[測定条件と限界](research/arnold-transmission.md)を参照してください。
+[ガラスのテスト](../tests/glass_furnace.cpp) は Fresnel の正面反射と全反射、半球平均と角度帯別の透過の相反性、白色炉での球のエネルギー収支、出口の光源サンプリングを検証します。[Colored Glass](../assets/builtin/materials/glass.json) の4色についても、内部反射を含む吸収と RGB 間の光路長の整合性を調べます。終了コード 0 が合格です。[測定条件と限界](research/arnold-transmission.md)を参照してください。
+
+`--sss-lut` は[逆変換の比較](research/subsurface.md#逆変換lutの検証)だけを実行します。各 LUT 行は IOR、粗さ、目標色、LUT・内部反射補正・Hyperion の戻り率、LUT の推定標準誤差、側面と底面への流出、LUT の単一散乱アルベドの順です。
 
 ## 調査記録
 

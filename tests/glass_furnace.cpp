@@ -221,14 +221,8 @@ bool checkTintedSheet(EnvironmentLighting& env)
     return true;
 }
 
-bool checkSubsurfaceReflectance(const EnvironmentLighting& env)
+Sphere furnaceCube()
 {
-    const auto limits = waltzkin::vanDeHulstAlbedo({0,1,.72f});
-    if (limits.x != 0 || limits.y != 1 || std::abs(limits.z-.979625f)>1.e-6f) return false;
-    const auto explicitMedium = jsonApi::JsonObject::Parse(
-        LR"({"baseColor":[1,1,1],"subsurface":{"meanFreePath":1,"albedo":[0,0.5,1]}})");
-    const auto direct = readMaterial(explicitMedium,.5).scatteringAlbedo;
-    if (direct.x != 0 || direct.y != .5f || direct.z != 1) return false;
     // The center of the top face approximates a half-space. Record leakage separately.
     const auto path = std::filesystem::temp_directory_path() /
         ("waltzkin-sss-" + std::to_string(GetCurrentProcessId()) + ".obj");
@@ -241,6 +235,20 @@ bool checkSubsurfaceReflectance(const EnvironmentLighting& env)
     Sphere cube{{},std::sqrt(3.f),{}};
     cube.mesh = waltzkin::Mesh::load(path,{},cube.radius);
     std::filesystem::remove(path);
+    return cube;
+}
+
+#include "subsurface_lut.h"
+
+bool checkSubsurfaceReflectance(const EnvironmentLighting& env)
+{
+    const auto limits = waltzkin::vanDeHulstAlbedo({0,1,.72f});
+    if (limits.x != 0 || limits.y != 1 || std::abs(limits.z-.979625f)>1.e-6f) return false;
+    const auto explicitMedium = jsonApi::JsonObject::Parse(
+        LR"({"baseColor":[1,1,1],"subsurface":{"meanFreePath":1,"albedo":[0,0.5,1]}})");
+    const auto direct = readMaterial(explicitMedium,.5).scatteringAlbedo;
+    if (direct.x != 0 || direct.y != .5f || direct.z != 1) return false;
+    auto cube = furnaceCube();
     if (!cube.mesh) return false;
     const waltzkin::Vec3 n{0,0,1};
     constexpr int count = 131072;
@@ -495,7 +503,7 @@ bool checkReciprocity(float ior, float rough)
 }
 }
 
-int main()
+int main(int argc, char** argv)
 {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     EnvironmentLighting env{};
@@ -511,6 +519,14 @@ int main()
     const bool loaded = env.sky.load(path, {}, 1);
     std::filesystem::remove(path);
     if (!loaded) return 2;
+    if (argc==2 && std::string(argv[1])=="--sss-lut") {
+        for (unsigned offset : {0u,1000000u,2000000u}) {
+            std::printf("Seed offset %u\n",offset);
+            if (!lut::compare(env,offset,false)) return 1;
+        }
+        std::puts("Finite cube");
+        return lut::compare(env,0,true) ? 0 : 1;
+    }
     if (!checkAbsorption(env)) {
         std::puts("Colored Glass absorption failed");
         return 1;

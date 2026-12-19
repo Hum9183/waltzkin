@@ -14,4 +14,4 @@ cl /nologo /I"%WALTZKIN_IMGUI%" /I"%WALTZKIN_IMGUI%\backends" ^
     /Fe:glass_furnace.exe importer\lib\Release\assimp-vc143-mt.lib importer\contrib\zlib\Release\zlibstatic.lib user32.lib gdi32.lib advapi32.lib d3d12.lib dxgi.lib d3dcompiler.lib ^
     windowsapp.lib ole32.lib shell32.lib windowscodecs.lib /link /SUBSYSTEM:CONSOLE
 if errorlevel 1 exit /b 1
-glass_furnace.exe
+glass_furnace.exe %*
