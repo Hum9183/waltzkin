@@ -221,6 +221,71 @@ bool checkTintedSheet(EnvironmentLighting& env)
     return true;
 }
 
+bool checkSubsurfaceReflectance(const EnvironmentLighting& env)
+{
+    const auto limits = waltzkin::vanDeHulstAlbedo({0,1,.72f});
+    if (limits.x != 0 || limits.y != 1 || std::abs(limits.z-.979625f)>1.e-6f) return false;
+    const auto explicitMedium = jsonApi::JsonObject::Parse(
+        LR"({"baseColor":[1,1,1],"subsurface":{"meanFreePath":1,"albedo":[0,0.5,1]}})");
+    const auto direct = readMaterial(explicitMedium,.5).scatteringAlbedo;
+    if (direct.x != 0 || direct.y != .5f || direct.z != 1) return false;
+    // The center of the top face approximates a half-space. Record leakage separately.
+    const auto path = std::filesystem::temp_directory_path() /
+        ("waltzkin-sss-" + std::to_string(GetCurrentProcessId()) + ".obj");
+    {
+        std::ofstream file(path);
+        file << "v -1 -1 -1\nv 1 -1 -1\nv 1 1 -1\nv -1 1 -1\n"
+                "v -1 -1 1\nv 1 -1 1\nv 1 1 1\nv -1 1 1\n"
+                "f 4 3 2 1\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n";
+    }
+    Sphere cube{{},std::sqrt(3.f),{}};
+    cube.mesh = waltzkin::Mesh::load(path,{},cube.radius);
+    std::filesystem::remove(path);
+    if (!cube.mesh) return false;
+    const waltzkin::Vec3 n{0,0,1};
+    constexpr int count = 131072;
+    std::uint32_t rng = 32451;
+    for (const auto [eta,roughness] : {std::pair{1.f,.5f},std::pair{1.4f,0.f},std::pair{1.4f,.5f}}) {
+        for (float c : {.05f,.18f,.5f,.72f,.8f}) {
+            jsonApi::JsonArray rgb;
+            for (int k=0;k<3;++k) rgb.Append(jsonApi::JsonValue::CreateNumberValue(c));
+            auto def = jsonApi::JsonObject::Parse(LR"({"subsurface":{"meanFreePath":0.015625}})");
+            def.SetNamedValue(L"baseColor",rgb);
+            def.SetNamedValue(L"ior",jsonApi::JsonValue::CreateNumberValue(eta));
+            cube.material = readMaterial(def,roughness);
+            const double a = cube.material.scatteringAlbedo.x;
+            const double s = std::sqrt(1-a);
+            if (std::abs((1-s)*(1-.139*s)/(1+1.17*s)-c)>1.e-6) return false;
+            double total=0, squares=0, spec=0, leak=0;
+            for (int i=0;i<count;++i) {
+                const float u=random01(rng);
+                const float phi=2*pi*random01(rng);
+                const waltzkin::Vec3 wo{std::sqrt(u)*std::cos(phi),std::sqrt(u)*std::sin(phi),std::sqrt(1-u)};
+                spherePath = {};
+                const auto l=traceSurface(env,{},n,n,n,wo,cube,false,2,rng,false,true,
+                                          MetalScattering::KullaConty,false,allLightingComponents);
+                const double energy=l.sum(allLightingComponents).x;
+                if (!(energy>=0 && std::isfinite(energy))) return false;
+                if (spherePath.exitPosition.z < .99999f) {
+                    leak+=energy;
+                    continue;
+                }
+                total+=energy;
+                squares+=energy*energy;
+                spec+=l.terms[3].x;
+            }
+            const double mean=total/count;
+            const double se=std::sqrt(std::max(0.,squares/count-mean*mean)/count);
+            std::printf("SSS eta %.1f rough %.1f C %.2f alpha %.6f front %.6f SE %.6f spec %.6f leak %.6f\n",
+                        eta,roughness,c,a,mean,se,spec/count,leak/count);
+            if (leak/count>.001 || mean>1+5*se || mean<=spec/count ||
+                (eta>1 && (spec==0 || (c==.5f && std::abs(mean-.34)>.015))) ||
+                (eta==1 && std::abs(mean-c)>.005+5*se)) return false;
+        }
+    }
+    return true;
+}
+
 bool checkSubsurface(const EnvironmentLighting& env)
 {
     auto model = readAssetSet("../assets/builtin/models/spheres.json");
@@ -435,7 +500,7 @@ int main()
         std::puts("Colored Glass absorption failed");
         return 1;
     }
-    if (!checkSubsurface(env)) {
+    if (!checkSubsurface(env) || !checkSubsurfaceReflectance(env)) {
         std::puts("Subsurface failed");
         return 1;
     }

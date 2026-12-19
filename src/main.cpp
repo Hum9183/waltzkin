@@ -1281,6 +1281,7 @@ waltzkin::Material readMaterial(const jsonApi::JsonObject& definition, double ro
         };
         material.absorption = {absorption(color.x), absorption(color.y), absorption(color.z)};
     }
+    material.baseColor = readVector(definition.GetNamedArray(L"baseColor"), 0, 1);
     if (definition.HasKey(L"subsurface")) {
         if (material.thinWalled || transmission != 0 || metallic != 0)
             throw winrt::hresult_invalid_argument();
@@ -1288,9 +1289,10 @@ waltzkin::Material readMaterial(const jsonApi::JsonObject& definition, double ro
         const double distance = medium.GetNamedNumber(L"meanFreePath");
         if (!(distance >= 0.0001 && distance <= 10000)) throw winrt::hresult_invalid_argument();
         material.meanFreePath = static_cast<float>(distance);
-        material.scatteringAlbedo = readVector(medium.GetNamedArray(L"albedo"), 0, 1);
+        material.scatteringAlbedo = medium.HasKey(L"albedo")
+            ? readVector(medium.GetNamedArray(L"albedo"), 0, 1)
+            : waltzkin::vanDeHulstAlbedo(material.baseColor);
     }
-    material.baseColor = readVector(definition.GetNamedArray(L"baseColor"), 0, 1);
     if (metallic > 0) {
         const auto edgeTint = definition.HasKey(L"edgeTint")
             ? readVector(definition.GetNamedArray(L"edgeTint"), 0, 1)
@@ -1885,6 +1887,7 @@ float meshBiasScale = 1.f;
 #endif
 #ifdef WALTZKIN_COMPARE_SPHERES
 struct SpherePath {
+    waltzkin::Vec3 exitPosition{};
     int segments = 0;
     double length = 0;
     waltzkin::Vec3 exit{};
@@ -2214,6 +2217,7 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
 
 #ifdef WALTZKIN_COMPARE_SPHERES
         spherePath.exit = wi;
+        spherePath.exitPosition = position;
 #endif
         if (!(active & (1u << term))) return;
         const float side = transmit ? -offset : offset;

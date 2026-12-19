@@ -58,7 +58,9 @@ CPU パストレーサーでは球内を進む各区間の弦長を直接求め�
 }
 ```
 
-`meanFreePath` は衝突までの平均距離（シーン単位、0.0001〜10000、RGB 共通）、`albedo` は1回の衝突後に散乱として残る割合（リニア RGB、各0〜1）です。最終的な拡散反射率とは異なります。`baseColor` はラスタ代替表示に使います。`metallic`、`transmission` は0、`thinWalled` は false にします。吸収は albedo に含め、ガラスの吸収指定は併用できません。共有 JSON を読む外部ツールでの SSS 対応は未確認です。
+`meanFreePath` は衝突までの平均距離（シーン単位、0.0001〜10000、RGB 共通）です。組み込み材質と同様に `albedo` を明示すると、1回の衝突後に散乱として残る割合（リニア RGB、各0〜1）を直接指定できます。
+
+`"subsurface": {"meanFreePath": 0.18}` のように `albedo` を省くと、線形の `baseColor` から Van de Hulst 近似で単一散乱アルベドを求めます。基準は内外の屈折率が等しい半無限媒質です。[屈折率に差がある場合の測定値](research/subsurface.md#白色炉での反射率)を参照してください。どちらの方式でもラスタ代替表示には `baseColor` を使います。`metallic`、`transmission` は0、`thinWalled` は false にします。ガラスの吸収指定は併用できません。共有 JSON を読む外部ツールでの SSS 対応は未確認です。
 
 [Sheet](../assets/builtin/models/sheet.json) は1枚の面に無色と緑の薄板（例 `glass.thin-10`、`glass.thin-green-10`）をプリセットで割り当てます。CPU パストレで薄板を指定するには `"thinWalled": true`（既定は false）、`roughness` 0〜1、`transmission` 1、`metallic` 0 を使います。薄板の `transmissionColor` は表面反射を除き、内部を垂直に1回通るときのリニア RGB 透過率（各成分0〜1、省略時は白）です。板厚を単位にするので `transmissionDepth` は指定できません。表裏を別々にモデリングすると板2枚として計算されます。
 

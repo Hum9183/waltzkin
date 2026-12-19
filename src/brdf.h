@@ -32,6 +32,9 @@ struct Material {
     Vec3 absorption{};                // Beer-Lambert coefficients per scene unit, or per sheet thickness.
 };
 
+// Invert the diffuse reflectance of an isotropic half-space.
+Vec3 vanDeHulstAlbedo(Vec3 baseColor);
+
 // For metals, edgeTint corresponds to Specular Color in Arnold Standard Surface.
 ConductorIor conductorIorFromColors(Vec3 baseColor, Vec3 edgeTint = {1, 1, 1});
 float exactConductorFresnel(float cosine, float n, float k);

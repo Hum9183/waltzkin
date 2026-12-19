@@ -4,6 +4,18 @@
 #include <cmath>
 
 namespace waltzkin {
+Vec3 vanDeHulstAlbedo(Vec3 baseColor)
+{
+    const auto channel = [](double r) {
+        // Solve (1-s)(1-0.139s) = r(1+1.17s) for the smaller root.
+        // Rationalize the root and compute 1-s separately for dark colors.
+        const double b = 1.139 + 1.17*r;
+        const double s = 2*(1-r)/(b + std::sqrt(b*b - 4*.139*(1-r)));
+        return static_cast<float>(r*(1+1.17*s)*(1+s)/(1-.139*s));
+    };
+    return {channel(baseColor.x), channel(baseColor.y), channel(baseColor.z)};
+}
+
 namespace {
 
 using float3 = Vec3;
