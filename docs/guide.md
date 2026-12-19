@@ -64,6 +64,7 @@ HDRIの変換結果、ラスタ用の事前積分済み環境光、BRDF LUTは `
 - **Camera → Resolution (W, H)** は各辺16〜4096 px。表示倍率や自己反射 の探索解像度とは独立です。高解像度ではパストレの集積バッファやラスタの深度・法線などのメモリ使用量が増えます。
 - **Rasterization → Self Reflection (Expensive)** は既定オフです。単一スロットの金属メッシュ（metallic = 1）、Split-Sum、指向性ライトあり、Direct Specular の各項が通常設定のときに使えます。一次面をラスタ描画し、Indirect Specular は GPU でメッシュの BVH を最大8回たどります。画面外の面や反射先の影も対象です。探索解像度は縦横各1/2、上限960×540です。
 - **Metal → Fresnel** が Schlick のとき、一次面の Direct Specular は Schlick、反射経路は複素 IOR の厳密式です。Belcour のときは両方に Belcour を使います。切り替えると反射履歴をリセットします。
+- 視点が変わったフレームは探索点ごとに4経路を追い、前フレームの深度・法線が近い最大4点から履歴を補間します。初回と静止中は1経路ずつです。
 - `control.ps1 expensive 1` で有効、`expensive 0` で無効にします。`status` の `expensive` は適用状態、`reflectionAccumulating` は履歴の更新中、`reflectionGrid` は探索解像度を示します。
 - **Path Tracing** の **Sample limits** で **Camera AA** を4・16・64本から選べます。既定は4本です。ピクセルを格子状に分け、集積パスごとに各区画内のカメラレイの位置を変えます。総 spp の既定値は Direct Diffuse が16、Direct Specular が32、Indirect Diffuse・Indirect Specular・Transmission が各256です。16〜4096 sppを2倍刻みで選べます。総 spp をカメラレイに分配するため、64本を選ぶと各成分の下限は64 sppになります。**Inter-object bounces** は既定でオフです。
 - パストレ中に視点を動かすと、新しい視点の低解像度プレビューが表示されます。Skybox は操作中も GPU で表示領域の解像度で描画します。操作を止めると、球を外れたカメラレイの方向から Skybox の色を読み、球と同じカメラ AA で集積します。Skybox の表示切り替えには既存の集積を使います。
@@ -164,6 +165,8 @@ Waltzkinのウィンドウを開いた状態で、リポジトリのルートか
 .\control.ps1 rasterfresnel schlick
 .\control.ps1 environment studio
 .\control.ps1 mask 5
+# Raster only. Save the first frame after a 1-degree turn to build/render.png.
+.\control.ps1 orbit '1 png'
 .\control.ps1 exposure -4.5
 .\control.ps1 knee 0.8
 .\control.ps1 softclip 1

@@ -509,6 +509,11 @@ int2 surfacePixel(int2 cell) {
 }
 
 float3 eyePosition(float2 uv, float z) { return float3((uv * float2(2, -2) + float2(-1, 1)) * rayScale, 1) * z; }
+bool movingView() {
+    return frameId > 0 && (any(previousEye != cameraPosition.xyz) ||
+                           any(previousRotation != rotation) || any(previousScale != rayScale));
+}
+
 #ifdef TRACE_MESH
 struct MeshNode { float3 low, high; uint start, count, right; };
 struct MeshPoint { float3 position, normal; uint slot; };
@@ -637,29 +642,12 @@ float3 reflectedDirect(float3 hn, float3 dir, float3 color, float roughness) {
     return l;
 }
 
-float4 tracePS(Vertex input) : SV_TARGET {
-    int2 pixel = surfacePixel(int2(input.position.xy));
-    float4 g = geom.Load(int3(pixel, 0));
-    if (g.w <= 0)
-        return 0;
-    float2 uv = (pixel + .5) / screenSize;
-    float3 wo = -viewRay(uv), n = normalize(g.xyz);
-    float nv = saturate(dot(wo, n));
-    float roughness = sphereRoughness[0].x;
-    float3 color = sphereMaterial[0].rgb;
-    if (nv <= 0)
-        return 0;
+float3 traceReflection(float3 origin, float3 n, float3 wo, float nv, float roughness, float3 color, uint seed) {
     const float clampedRoughness = clamp(roughness, 0.045, 1.0);
     const float alpha = clampedRoughness * clampedRoughness;
     const float alphaSquared = alpha * alpha;
-    uint seed = (pixel.x + pixel.y * uint(screenSize.x)) ^ ((frameId + 1) * 0x9e3779b9u);
-    float3 p = eyePosition(uv, g.w);
-    float3 surface = cameraPosition.xyz - wo * length(p);
     float3 hn;
-    // Cover half-precision depth error at the rasterized point. Subsequent
-    // intersections use full precision and an oriented geometric normal.
     float3 face = n;
-    float3 origin = surface + n * (0.0001 + length(p) * nv * 0.0005);
     float3 radiance = 0, throughput = 1;
     [loop] for (uint bounce = 0; bounce < 8; ++bounce) {
         float3 dir;
@@ -684,7 +672,33 @@ float4 tracePS(Vertex input) : SV_TARGET {
         nv = saturate(dot(n, wo));
         if (nv <= 0) break;
     }
-    return float4(min(radiance, 65504), 1);
+    return radiance;
+}
+
+float4 tracePS(Vertex input) : SV_TARGET {
+    int2 pixel = surfacePixel(int2(input.position.xy));
+    float4 g = geom.Load(int3(pixel, 0));
+    if (g.w <= 0)
+        return 0;
+    float2 uv = (pixel + .5) / screenSize;
+    float3 wo = -viewRay(uv), n = normalize(g.xyz);
+    float nv = saturate(dot(wo, n));
+    float roughness = sphereRoughness[0].x;
+    float3 color = sphereMaterial[0].rgb;
+    if (nv <= 0)
+        return 0;
+    uint seed = (pixel.x + pixel.y * uint(screenSize.x)) ^ ((frameId + 1) * 0x9e3779b9u);
+    float3 p = eyePosition(uv, g.w);
+    float3 surface = cameraPosition.xyz - wo * length(p);
+    // Cover half-precision depth error at the rasterized point. Subsequent
+    // intersections use full precision and an oriented geometric normal.
+    float3 origin = surface + n * (0.0001 + length(p) * nv * 0.0005);
+    // Disoccluded surfaces have little or no useful history during motion.
+    uint count = movingView() ? 4u : 1u;
+    float3 sum = 0;
+    [loop] for (uint i = 0; i < count; ++i)
+        sum += traceReflection(origin, n, wo, nv, roughness, color, seed + i * 0xc2b2ae35u);
+    return float4(min(sum / count, 65504), 1);
 }
 #endif
 struct Result {
@@ -713,6 +727,11 @@ Result filterPS(Vertex input) {
     result.reflection = total / max(sum, .0001);
     if (frameId == 0)
         return result;
+    float keep = min(frameId / (frameId + 1.0), .94);
+    if (!movingView()) {
+        result.reflection = lerp(result.reflection, history.Load(int3(xy, 0)), keep);
+        return result;
+    }
     float2 uv = (center + .5) / screenSize;
     // Reproject the primary surface and reject disocclusions before accumulating.
     float3 world = cameraPosition.xyz + viewRay(uv) * length(eyePosition(uv, g.w));
@@ -725,13 +744,33 @@ Result filterPS(Vertex input) {
     float2 st = .5 + v.xy * float2(.5, -.5) / (previousScale * v.z);
     if (any(st <= 0) || any(st >= 1))
         return result;
-    int2 oldPixel = int2(st * gridSize);
-    float4 old = previousGeometry.Load(int3(oldPixel, 0));
-    if (abs(old.w - v.z) < .006 * v.z && dot(old.xyz, g.xyz) > .96) {
-        float4 previous = history.Load(int3(oldPixel, 0));
-        float motion = length(cameraPosition.xyz - previousEye);
-        float keep = min(frameId / (frameId + 1.0), lerp(.94, .65, saturate(motion * 6)));
-        result.reflection = lerp(result.reflection, previous, keep);
+    // The grid represents actual raster pixel centers, not the centers of
+    // downsampled cells. Interpolate only between compatible visible surfaces.
+    float2 target = st * screenSize - .5;
+    int2 cell = int2(st * gridSize);
+    int2 base = cell - int2(target < float2(surfacePixel(cell)));
+    float2 lo = surfacePixel(base);
+    float2 hi = surfacePixel(base + 1);
+    float2 fraction = saturate((target - lo) / max(hi - lo, 1));
+    float3 previous = 0;
+    float confidence = 0;
+    [unroll] for (int j = 0; j < 2; ++j) [unroll] for (int i = 0; i < 2; ++i) {
+        int2 at = base + int2(i, j);
+        if (any(at < 0) || any(at >= int2(gridSize))) continue;
+        float4 old = previousGeometry.Load(int3(at, 0));
+        float w = (i ? fraction.x : 1 - fraction.x) * (j ? fraction.y : 1 - fraction.y);
+        w *= 1 - smoothstep(.002, .006, abs(old.w - v.z) / v.z);
+        w *= smoothstep(.96, .995, dot(old.xyz, g.xyz));
+        previous += w * history.Load(int3(at, 0)).rgb;
+        confidence += w;
+    }
+    if (confidence > .001) {
+        float angle = saturate(dot(normalize(previousEye - world), -viewRay(uv)));
+        float roughness = sphereRoughness[0].x;
+        float width = max(.035, roughness * roughness);
+        float agreement = exp2(-4 * (1 - angle) / (width * width));
+        float reuse = min(keep, .86) * agreement * smoothstep(0, .55, confidence);
+        result.reflection.rgb = lerp(result.reflection.rgb, previous / confidence, reuse);
     }
     return result;
 }

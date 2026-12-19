@@ -682,6 +682,15 @@ void pollAutomation(HWND window)
     } else if (action == "orbit") {
         float degrees;
         if ((args >> degrees) && std::isfinite(degrees)) {
+            // Capture the first frame of a turn before stationary accumulation starts.
+            std::string format;
+            if (args >> format) {
+                if (format != "png" || renderMode != RenderMode::Rasterization) {
+                    std::ofstream(directory / L"control.reply") << "error expected raster orbit degrees [png]\n";
+                    return;
+                }
+                automationImagePath = directory / L"render.png";
+            }
             yaw = std::remainder(yaw + std::remainder(degrees, 360.0f) * pi / 180.0f, 2.0f * pi);
             redrawView(window);
         } else valid = false;

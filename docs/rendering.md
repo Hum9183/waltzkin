@@ -90,8 +90,9 @@ CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています�
 - [x] [Expensive で GPU BVH を使った1回反射を比較](research/dragon.md#クロームの自己反射)（2026-12-19）。交点探索だけを替えても輝度差は残った。
 - [x] [Expensive の多段反射と複素 IOR を比較](research/dragon.md#クロームの自己反射)（2026-12-19）。
 - [x] [Expensive の Belcour 対応](research/dragon.md#クロームの自己反射)（2026-12-19）。旧 SSR は本体から削除し、深度探索の追加調査は終了。
-- [ ] Expensive の局所的な画質差、遮蔽解除時の残像、GPU 負荷を評価する。PS5 実機の性能は未確認。
+- [x] [Expensive の旋回直後の変動を測定し、履歴再投影を改善](research/dragon.md#旋回直後の自己反射)（2026-12-19）。
+- [ ] Expensive の連続旋回時の局所的な画質差、遮蔽解除時の残像、GPU 負荷を評価する。PS5 実機の性能は未確認。
 - [ ] PS5 実機で他の描画処理と共存させ、上記予算とフレーム全体の安定性を確認する。
-- [x] [静的メッシュのラスタ表示と自己影](research/dragon.md#ラスタの自己影)（2026-12-18）。[不透明面の頂点法線](research/dragon.md#頂点法線)、幾何法線、材質スロットをパストレと共有。自己反射を両方オフにしたラスタの環境反射には[同一メッシュ内の再反射](research/dragon.md#金の自己反射)が含まれない。
+- [x] [静的メッシュのラスタ表示と自己影](research/dragon.md#ラスタの自己影)（2026-12-18）。[不透明面の頂点法線](research/dragon.md#頂点法線)、幾何法線、材質スロットをパストレと共有。自己反射をオフにしたラスタの環境反射には[同一メッシュ内の再反射](research/dragon.md#金の自己反射)が含まれない。
 - [x] [金属フレネルの角度比較とラスタの検証](research/metal-fresnel.md)（2026-12-18）。組み込みの金は約74°で青の反射率に最大0.199の差が残る。[軽量近似の候補](research/metal-fresnel.md#軽量近似の調査)も数値比較済み。[本体シェーダーの GPU 比較](research/metal-fresnel.md#本体シェーダーの計測)では Split-Sum、Precomputed 4、Filtered 16・64 を計測。[Dragon の試験](research/metal-fresnel.md#dragon-の試験)は専用の計測コードを使用。既定は Schlick を維持。
 - [ ] Rough Glass の直接光サンプリングを改善する。Dragon の[固定2分岐の比較](research/dragon.md#固定2分岐の照明と構図による違い)では Eitai の900×900で等時間換算の前景ノイズが約7%減った。ほかの照明で優位を確認できず、初回集積も遅くなるため既定は1本を維持する。[256 spp と OIDN 後の検証](research/dragon.md#固定2分岐の長時間集積とデノイズ)でも、所要時間の中央値が近い条件での表示ノイズ差は約0.5%だった。[EARS](research/dragon.md#最初の内面に限定した-ears)・[適応サンプリング](research/dragon.md#画素単位の適応サンプリング)・[微小面法線の誘導](research/dragon.md#面列を固定した微小面法線の誘導)の検証結果も参照。
