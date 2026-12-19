@@ -36,7 +36,8 @@ Rule quadrature(int n)
 
 // Total probability of leaving through the first facet. Integrate facet
 // angles directly, without a refraction Jacobian or light-direction PDF.
-double escape(const Rule& nodes, double angle, double eta, double alpha)
+template<class F>
+double escape(const Rule& nodes, double angle, double eta, double alpha, F record)
 {
     const double c=std::cos(angle), critical=std::sqrt(1-1/(eta*eta));
     const auto shape=[alpha](double cosine) {
@@ -67,7 +68,10 @@ double escape(const Rule& nodes, double angle, double eta, double alpha)
             const double rs=(eta*q-b)/(eta*q+b), rp=(q-eta*b)/(q+eta*b);
             const double h=shape(y);
             const double beta=std::exp(logA+std::lgamma(h)-std::lgamma(a+h));
-            sum+=wv*4*v*phiMax*q*(1-.5*(rs*rs+rp*rp))*beta;
+            const double weight=wv*4*v*phiMax*q*(1-.5*(rs*rs+rp*rp))*beta;
+            sum+=weight;
+            record(eta+(b-eta*q)*q,(b-eta*q)*(z-c*q)/std::sin(angle),
+                   wx*dBeta*sine*D*weight/c);
         }
         total+=wx*dBeta*sine*D*sum/c;
     }
@@ -104,7 +108,8 @@ double reference(Case test, int order)
                 flight+=wv*radial(nodes,test,r)*std::exp(-t/test.m);
             }
             total+=wx*(hi-lo)*c*(circlePi/2-angle)*flight*
-                escape(nodes,angle,test.eta,double(test.roughness)*test.roughness);
+                escape(nodes,angle,test.eta,double(test.roughness)*test.roughness,
+                       [](double,double,double){});
         }
     }
     // Rotational symmetry gives a uniform exit direction. Normalize the
@@ -123,12 +128,13 @@ V direction(std::uint32_t& rng)
 struct Batch { double ordinary=0, combined=0, extra=0; };
 constexpr int count=1<<17;
 
-Batch sample(Case test, unsigned seed)
+Batch sample(Case test, unsigned seed, float offset=0, double angle=0)
 {
     Sphere sphere{{},1,{}};
     sphere.material.ior=test.eta;
     sphere.material.scatteringAlbedo={1,1,1};
-    DirectLight light{{0,0,1},{1,0,0},{0,1,0},{1000,1000,1000}};
+    const float x=float(std::sin(angle)), z=float(std::cos(angle));
+    DirectLight light{{x,0,z},{z,0,-x},{0,1,0},{1000,1000,1000}};
     const float inv=1/test.eta, alpha=test.roughness*test.roughness;
     std::mt19937 seeds(seed);
     snee::rate=1;
@@ -136,7 +142,7 @@ Batch sample(Case test, unsigned seed)
     for (int trial=0;trial<count;++trial) {
         std::uint32_t rng=seeds();
         snee::stream=seeds();
-        V i{};
+        V i{0,0,offset};
         if (test.volume) {
             const float radius=std::cbrt(random01(rng));
             i=snee::advance({},direction(rng),radius);
@@ -167,6 +173,31 @@ Batch sample(Case test, unsigned seed)
     return result;
 }
 
+bool compare(Case test, double ref, double drift, int batches, unsigned seed, float offset, double angle)
+{
+    bool ok=true;
+
+    std::vector<Batch> results(batches);
+    lut::parallel(batches,[&](int i){results[i]=sample(test,seed+i,offset,angle);});
+    auto report=[&](const char* name, double Batch::*field) {
+        double mean=0, variance=0;
+        for (auto b:results) mean+=(b.*field)/batches;
+        for (auto b:results) variance+=std::pow((b.*field)-mean,2);
+        const double se=std::sqrt(variance/(batches*(batches-1)));
+        printf("  %s %.9g error %+.4f%% SE %.4f%% z %+.3f\n",
+            name,mean,100*(mean/ref-1),100*se/ref,(mean-ref)/se);
+        ok &= se>0 && std::isfinite(se) && std::abs(mean-ref)<=5*se+drift;
+    };
+    report("ordinary",&Batch::ordinary);
+    report("combined",&Batch::combined);
+    double extra=0;
+    for (auto b:results) extra+=b.extra/batches;
+    printf("  additional term %.2f%% of reference\n",100*extra/ref);
+    ok &= extra>0;
+    fflush(stdout);
+    return ok;
+}
+
 bool check()
 {
     bool ok=true;
@@ -179,25 +210,7 @@ bool check()
             test.volume?"volume":"center",test.eta,test.roughness,test.m,refs[0],refs[1],ref);
         const double drift=std::abs(ref-refs[1]);
         ok &= ref>0 && drift<.001*ref;
-        const int batches=test.roughness<.2f ? 1024 : 256;
-        std::vector<Batch> results(batches);
-        lut::parallel(batches,[&](int i){results[i]=sample(test,49201+i);});
-        auto report=[&](const char* name, double Batch::*field) {
-            double mean=0, variance=0;
-            for (auto b:results) mean+=(b.*field)/batches;
-            for (auto b:results) variance+=std::pow((b.*field)-mean,2);
-            const double se=std::sqrt(variance/(batches*(batches-1)));
-            printf("  %s %.9g error %+.4f%% SE %.4f%% z %+.3f\n",
-                name,mean,100*(mean/ref-1),100*se/ref,(mean-ref)/se);
-            ok &= se>0 && std::isfinite(se) && std::abs(mean-ref)<=5*se+drift;
-        };
-        report("ordinary",&Batch::ordinary);
-        report("combined",&Batch::combined);
-        double extra=0;
-        for (auto b:results) extra+=b.extra/batches;
-        printf("  additional term %.2f%% of reference\n",100*extra/ref);
-        ok &= extra>0;
-        fflush(stdout);
+        ok &= compare(test,ref,drift,test.roughness<.2f ? 1024 : 256,49201,0,0);
     }
     return ok;
 }

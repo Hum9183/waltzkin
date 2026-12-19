@@ -126,6 +126,14 @@ cmd /c "tests\glass_furnace.cmd --sss-integral"
 
 `integral` は各軸64、128、256点の求積値、`ordinary` は通常追跡、`combined` は SNEE 併用です。error と SE は256点の基準値に対する相対差と標準誤差、z は差を標準誤差で割った値です。additional term は併用のうち追加接続だけの平均を基準値で割った値です。128点と256点の相対差が0.1%以上、または各方式の絶対差が5標準誤差と求積値の変化量の和を超えると失敗します。
 
+[固定始点の方向別検算](research/subsurface.md#固定始点の方向別検算)では、同じ区間を半径の半分から開始し、角度5通り×粗さ3通りで測ります。
+
+```powershell
+cmd /c "tests\glass_furnace.cmd --sss-angles"
+```
+
+`reference` は48次の角度展開、`coarse` は求積点を減らした値、`truncated` は36次で打ち切った値です。基準値からの変化量の大きい方を上記の判定に使います。
+
 ## 調査記録
 
 - [Stanford Dragon の検証](research/dragon.md) — 形状検査、白色炉、解析球との比較、Cycles・Mitsuba との Glass、Green Glass、Rough Glass の比較。モデルは同梱していません。旧 Arnold 保存画像は[Dragon の向き](research/dragon.md#maya-の形状の向き)が異なるため材質比較から除外しました。[Kick での比較](research/dragon.md#kick-での比較)では、Chromium の輝度差を光路別に測り、導体フレネル式の影響を調べました。

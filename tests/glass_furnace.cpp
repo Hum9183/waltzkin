@@ -245,6 +245,7 @@ Sphere furnaceCube()
 #include "subsurface_roulette.h"
 #include "subsurface_images.h"
 #include "subsurface_integral.h"
+#include "subsurface_angles.h"
 
 bool checkSubsurfaceReflectance(const EnvironmentLighting& env)
 {
@@ -514,6 +515,7 @@ bool checkReciprocity(float ior, float rough)
 int main(int argc, char** argv)
 {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
+    if (argc==2 && std::string(argv[1])=="--sss-angles") return integral::angles() ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-integral") return integral::check() ? 0 : 1;
     if ((argc==5 || argc==6) && std::string(argv[1])=="--sss-snee")
         return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,false,true,
