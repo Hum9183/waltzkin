@@ -25,7 +25,7 @@ using SharedVertex = waltzkin::Mesh::SharedVertex;
 constexpr UINT textureCount = 11;
 constexpr UINT outputSlot = 2 * frameCount;
 constexpr UINT traceStart = frameCount * textureCount;
-constexpr UINT imguiStart = traceStart + 14;
+constexpr UINT imguiStart = traceStart + 12;
 constexpr DXGI_FORMAT halfFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 constexpr DXGI_FORMAT lightFormat = DXGI_FORMAT_R11G11B10_FLOAT;
 constexpr UINT srvCount = imguiStart + 64;
@@ -145,7 +145,7 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
     params[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
     params[5].Descriptor.ShaderRegister = textureCount;
     params[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    D3D12_DESCRIPTOR_RANGE reflectionRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 7, 12, 0, 0};
+    D3D12_DESCRIPTOR_RANGE reflectionRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 6, 12, 0, 0};
     params[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[6].DescriptorTable = {1, &reflectionRange};
     params[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -190,9 +190,11 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
         return false;
     const D3D_SHADER_MACRO reflection[]{{"FACE_BUFFER","1"},{"REFLECTION","1"},{nullptr,nullptr}};
     const D3D_SHADER_MACRO bvh[]{{"TRACE_MESH","1"},{nullptr,nullptr}};
-    Ptr<ID3DBlob> g, t, b, f, c;
-    if (!compile("tracePS","ps_5_0",b,bvh)) return false;
-    if (!compile("spherePS","ps_5_0",g,reflection) || !compile("tracePS","ps_5_0",t) ||
+    const D3D_SHADER_MACRO metalReflection[]{{"FACE_BUFFER","1"},{"REFLECTION","1"},{"BELCOUR","1"},{nullptr,nullptr}};
+    const D3D_SHADER_MACRO metalBvh[]{{"TRACE_MESH","1"},{"BELCOUR","1"},{nullptr,nullptr}};
+    Ptr<ID3DBlob> g, gm, b, bm, f, c;
+    if (!compile("tracePS","ps_5_0",b,bvh) || !compile("tracePS","ps_5_0",bm,metalBvh) ||
+        !compile("spherePS","ps_5_0",g,reflection) || !compile("spherePS","ps_5_0",gm,metalReflection) ||
         !compile("filterPS","ps_5_0",f) || !compile("resolvePS","ps_5_0",c)) return false;
     auto make = [&](Pipeline &result, const Ptr<ID3DBlob> &vertex, const Ptr<ID3DBlob> &pixel, UINT inputs) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
@@ -202,16 +204,16 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
             desc.PS = {pixel->GetBufferPointer(), pixel->GetBufferSize()};
             desc.NumRenderTargets = 1;
             desc.RTVFormats[0] = colorFormat;
-            if (pixel.Get() == g.Get()) {
-                desc.NumRenderTargets = 3;
+            if (pixel.Get() == g.Get() || pixel.Get() == gm.Get()) {
+                desc.NumRenderTargets = 2;
                 desc.RTVFormats[0] = halfFormat;
-                desc.RTVFormats[1] = desc.RTVFormats[2] = lightFormat;
+                desc.RTVFormats[1] = lightFormat;
             }
             if (pixel.Get() == f.Get()) {
                 desc.NumRenderTargets = 2;
                 desc.RTVFormats[1] = halfFormat;
             }
-            if (pixel.Get() == t.Get() || pixel.Get() == b.Get() || pixel.Get() == f.Get()) desc.RTVFormats[0] = halfFormat;
+            if (pixel.Get() == bm.Get() || pixel.Get() == b.Get() || pixel.Get() == f.Get()) desc.RTVFormats[0] = halfFormat;
         }
         desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
         desc.SampleMask = UINT_MAX;
@@ -229,7 +231,8 @@ bool Viewport::initPipelines(const std::filesystem::path &shader)
         desc.SampleDesc.Count = 1;
         return SUCCEEDED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&result)));
     };
-    return make(gbuffer, sharedVS, g, 3) && make(trace, vs, t, 0) && make(traceMesh, vs, b, 0) && make(smooth, vs, f, 0) &&
+    return make(gbuffer[0], sharedVS, g, 3) && make(gbuffer[1], sharedVS, gm, 3) &&
+           make(traceMesh[0], vs, b, 0) && make(traceMesh[1], vs, bm, 0) && make(smooth, vs, f, 0) &&
            make(composite, vs, c, 0) && make(background, vs, ps, 0) && make(outline, vs, outlinePS, 0) && make(shadow, shadowVS, {}, 1) &&
            make(sharedLit[0], sharedVS, facePS, 3) && make(sharedLit[1], sharedVS, faceMetalPS, 3) &&
            make(sharedDepth, sharedVS, {}, 3) && make(sharedSolid, sharedVS, solidPS, 3) &&
@@ -247,7 +250,7 @@ bool Viewport::initialize(HWND window, HWND controls, const std::filesystem::pat
     if (GetEnvironmentVariableW(L"WALTZKIN_D3D12_DEBUG", nullptr, 0))
         debugLog = shader.parent_path() / L"d3d12.log";
     auto *device = gpuDevice.device.Get();
-    if (!rtv.init(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, outputSlot + 9) ||
+    if (!rtv.init(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, outputSlot + 8) ||
         !dsv.init(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 4) ||
         !srv.init(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, srvCount) || !initPipelines(shader))
         return false;
@@ -669,9 +672,9 @@ bool Readback::save(ImageSize desc, const std::filesystem::path &path) const
     return static_cast<bool>(out);
 }
 // Keep the target aspect ratio, including for portrait and ultrawide output.
-static ImageSize traceGrid(ImageSize size, bool close)
+static ImageSize traceGrid(ImageSize size)
 {
-    const int step = close ? 4 : 2;
+    constexpr int step = 2;
     const ImageSize limit{1920 / step, 1080 / step};
     if (size.width > 1920 || size.height > 1080) return fitImage(size, limit);
     return {(size.width + step - 1) / step, (size.height + step - 1) / step};
@@ -699,24 +702,24 @@ bool Viewport::prepareReflections(ImageSize size)
     next.size = size;
     if (!gpuDevice.texture(next.depth, size.width, size.height, DXGI_FORMAT_D32_FLOAT,
                             D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return false;
-    const auto capacity = traceGrid(size, false);
-    for (UINT i = 0; i < 8; ++i) {
-        const UINT width = i < 3 ? size.width : capacity.width;
-        const UINT height = i < 3 ? size.height : capacity.height;
-        if (!gpuDevice.texture(next.maps[i], width, height, (i == 1 || i == 2) ? lightFormat : halfFormat,
+    const auto capacity = traceGrid(size);
+    for (UINT i = 0; i < std::size(next.maps); ++i) {
+        const UINT width = i < 2 ? size.width : capacity.width;
+        const UINT height = i < 2 ? size.height : capacity.height;
+        if (!gpuDevice.texture(next.maps[i], width, height, i == 1 ? lightFormat : halfFormat,
                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
             return false;
     }
     auto *device = gpuDevice.device.Get();
     device->CreateDepthStencilView(next.depth.Get(), nullptr, dsv.cpu(3));
-    for (UINT i = 0; i < 8; ++i)
+    for (UINT i = 0; i < std::size(next.maps); ++i)
         device->CreateRenderTargetView(next.maps[i].Get(), nullptr, rtv.cpu(outputSlot + 1 + i));
     // Two descriptor tables swap the current and previous reflection/geometry pair.
     for (UINT phase = 0; phase < 2; ++phase) {
-        const UINT now = 4 + phase * 2, old = 6 - phase * 2;
-        const UINT slots[]{0, 1, 2, 3, now, old, old + 1};
-        for (UINT i = 0; i < 7; ++i)
-            device->CreateShaderResourceView(next.maps[slots[i]].Get(), nullptr, srv.cpu(traceStart + 7 * phase + i));
+        const UINT now = 3 + phase * 2, old = 5 - phase * 2;
+        const UINT slots[]{0, 1, 2, now, old, old + 1};
+        for (UINT i = 0; i < std::size(slots); ++i)
+            device->CreateShaderResourceView(next.maps[slots[i]].Get(), nullptr, srv.cpu(traceStart + 6 * phase + i));
     }
     reflections = std::move(next);
     return true;
@@ -738,7 +741,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         const Profiler::Config config{
             fitted.width, fitted.height, std::min(fitted.width, w), std::min(fitted.height, h), w, h,
             raster, fits != nullptr, view[12] != 0, lightingVersion,
-            raster ? static_cast<unsigned>(scene[2][3]) | (selfReflection ? (expensive ? 128u : 64u) : 0u) : 0u, spec ? static_cast<unsigned>(spec[0]) : 0u,
+            raster ? static_cast<unsigned>(scene[2][3]) | (selfReflection ? 128u : 0u) : 0u, spec ? static_cast<unsigned>(spec[0]) : 0u,
             spec ? static_cast<unsigned>(spec[3]) : 0u, importedMesh.unique, spec ? spec[2] : 0.f};
         profiler.begin(list, display.index, config, capture || imagePath);
     }
@@ -791,23 +794,23 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
     list->SetGraphicsRootDescriptorTable(4, srv.gpu(display.index * textureCount));
     const D3D12_VIEWPORT viewport{
         float((w - fitted.width) / 2), float((h - fitted.height) / 2), float(fitted.width), float(fitted.height), 0, 1};
-    enum class Pass { Schlick, Belcour, Depth, Solid, Ssr };
+    enum class Pass { Schlick, Belcour, Depth, Solid, Reflection };
     auto &maps = reflections.maps;
     if (selfReflection && !benchmarkRequested && !prepareReflections(renderSize)) selfReflection = false;
-    if (selfReflection && expensive && !benchmarkRequested && !prepareHierarchy()) selfReflection = false;
-    const bool liveSSR = selfReflection && !benchmarkRequested;
-    if (!liveSSR) reflections.sample = 0;
-    if (liveSSR) {
+    if (selfReflection && !benchmarkRequested && !prepareHierarchy()) selfReflection = false;
+    const bool liveReflection = selfReflection && !benchmarkRequested;
+    if (!liveReflection) reflections.sample = 0;
+    if (liveReflection) {
         float material[20];
         memcpy(material, scene[3 + maxSpheres], 16);
         memcpy(material + 4, scene[3 + 2 * maxSpheres], 16);
         memcpy(material + 8, scene[sceneConstantCount - 5], 3 * 16);
         const bool shadows = (UINT(scene[2][3]) & 32u) != 0;
-        if (reflections.expensive != expensive || reflections.lighting != lightingVersion || shadows != reflections.shadows ||
+        if (reflections.belcour != (fits != nullptr) || reflections.lighting != lightingVersion || shadows != reflections.shadows ||
             memcmp(material, reflections.material, sizeof(material))) reflections.sample = 0;
         memcpy(reflections.material, material, sizeof(material));
         reflections.lighting = lightingVersion;
-        reflections.expensive = expensive;
+        reflections.belcour = fits != nullptr;
         reflections.shadows = shadows;
         const auto *last = reflections.lastView;
         if (!reflections.sample || memcmp(last + 1, scene[0], 12) || memcmp(last + 4, view, 16) ||
@@ -833,24 +836,16 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         cmd->DrawInstanced(3, 1, 0, 0);
         afterBackground();
         if (raster) {
-            auto z = dsv.cpu(pass == Pass::Ssr ? 3 : depthSlot);
+            auto z = dsv.cpu(pass == Pass::Reflection ? 3 : depthSlot);
             cmd->ClearDepthStencilView(z, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
-            if (pass == Pass::Ssr) {
+            if (pass == Pass::Reflection) {
                 const auto rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
                 const auto read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
                 auto target = [&](UINT i) { return rtv.cpu(outputSlot + 1 + i); };
-                // Bound the ray count on close-ups. Keep the allocation stable across changes.
-                const auto *bounds = scene[3];
-                const float dx = currentEye[0] - bounds[0], dy = currentEye[1] - bounds[1],
-                            dz = currentEye[2] - bounds[2];
-                const float coverage =
-                    bounds[3] / std::max(.0001f, currentView[14] * std::sqrt(dx * dx + dy * dy + dz * dz));
-                const bool meshTrace = expensive && liveSSR;
-                const auto grid = traceGrid(renderSize, !meshTrace && coverage > 1.2f);
-                if (grid != reflections.grid) reflections.sample = 0;
+                const auto grid = traceGrid(renderSize);
                 reflections.grid = grid;
                 const UINT phase = reflections.sample & 1;
-                cmd->SetGraphicsRootDescriptorTable(6, srv.gpu(traceStart + 7 * phase));
+                cmd->SetGraphicsRootDescriptorTable(6, srv.gpu(traceStart + 6 * phase));
                 auto *constants = reflections.lastView;
                 memcpy(constants, &reflections.sample, sizeof(UINT));
                 constants[10] = float(renderSize.width);
@@ -863,29 +858,27 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                 memcpy(constants + 8, currentView + 13, 8);
                 ++reflections.sample;
                 area(cmd, {0, 0, float(renderSize.width), float(renderSize.height), 0, 1}, renderSize);
-                for (UINT i = 0; i < 3; ++i)
+                for (UINT i = 0; i < 2; ++i)
                     transition(cmd, maps[i].Get(), read, rt);
                 auto first = target(0);
                 cmd->ClearRenderTargetView(first, black, 0, nullptr);
-                cmd->OMSetRenderTargets(3, &first, TRUE, &z);
-                cmd->SetPipelineState(gbuffer.Get());
+                cmd->OMSetRenderTargets(2, &first, TRUE, &z);
+                cmd->SetPipelineState(gbuffer[fits != nullptr].Get());
                 cmd->SetGraphicsRootShaderResourceView(5, importedMesh.faces->GetGPUVirtualAddress());
                 importedMesh.draw(cmd);
-                for (UINT i = 0; i < 3; ++i)
+                for (UINT i = 0; i < 2; ++i)
                     transition(cmd, maps[i].Get(), rt, read);
                 area(cmd, {0, 0, float(grid.width), float(grid.height), 0, 1}, grid);
-                const UINT now = 4 + phase * 2;
-                transition(cmd, maps[3].Get(), read, rt);
-                auto dest = target(3);
+                const UINT now = 3 + phase * 2;
+                transition(cmd, maps[2].Get(), read, rt);
+                auto dest = target(2);
                 cmd->OMSetRenderTargets(1, &dest, FALSE, nullptr);
-                if (meshTrace) {
-                    cmd->SetGraphicsRootShaderResourceView(8, hierarchy->GetGPUVirtualAddress());
-                    cmd->SetGraphicsRootShaderResourceView(9, importedMesh.indices->GetGPUVirtualAddress());
-                    cmd->SetGraphicsRootShaderResourceView(10, importedMesh.vertices->GetGPUVirtualAddress());
-                }
-                cmd->SetPipelineState(meshTrace ? traceMesh.Get() : trace.Get());
+                cmd->SetGraphicsRootShaderResourceView(8, hierarchy->GetGPUVirtualAddress());
+                cmd->SetGraphicsRootShaderResourceView(9, importedMesh.indices->GetGPUVirtualAddress());
+                cmd->SetGraphicsRootShaderResourceView(10, importedMesh.vertices->GetGPUVirtualAddress());
+                cmd->SetPipelineState(traceMesh[fits != nullptr].Get());
                 cmd->DrawInstanced(3, 1, 0, 0);
-                transition(cmd, maps[3].Get(), rt, read);
+                transition(cmd, maps[2].Get(), rt, read);
                 transition(cmd, maps[now].Get(), read, rt);
                 transition(cmd, maps[now + 1].Get(), read, rt);
                 dest = target(now);
@@ -942,7 +935,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
         }
     };
     auto drawScene = [&](UINT slot, UINT depthSlot, D3D12_VIEWPORT vp, ImageSize size, bool showOutline) {
-        renderScene(list, slot, depthSlot, vp, size, showOutline, liveSSR ? Pass::Ssr : fits ? Pass::Belcour : Pass::Schlick,
+        renderScene(list, slot, depthSlot, vp, size, showOutline, liveReflection ? Pass::Reflection : fits ? Pass::Belcour : Pass::Schlick,
                     standard, [&] { profiler.endPass(Profiler::Background); });
     };
     Resource output, outputDepth;
@@ -1024,8 +1017,6 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
             {"index-shared", Pass::Schlick, Pass::Schlick, Stream::Expanded, Stream::Indexed},
             {"cluster", Pass::Schlick, Pass::Schlick, Stream::Indexed, Stream::Clustered},
             {"cluster-depth", Pass::Depth, Pass::Depth, Stream::Indexed, Stream::Clustered},
-            {"ssr", Pass::Schlick, Pass::Ssr, standard, standard},
-            {"ssr-orbit", Pass::Schlick, Pass::Ssr, standard, standard},
         };
         const Pair &pair = pairs[static_cast<size_t>(benchmarkMode)];
         const bool compareIndex = pair.first != pair.second;
@@ -1074,13 +1065,6 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
             }
         }
         if (!frame.commands.wait()) return false;
-        const bool orbit = benchmarkMode == Benchmark::SsrOrbit;
-        if (pair.b == Pass::Ssr) {
-            if (!importedMesh.count || scene[sceneConstantCount-2][0] != 1 || scene[3+maxSpheres][3] != 1 ||
-                (UINT(scene[2][3]) & 15u) != 15u || scene[1][3] != 7) return true;
-            if (!prepareReflections(renderSize)) return false;
-            reflections.sample = 0;
-        }
         Resource baseline;
         if (gpuDevice.buffer(baseline, alignConstant(sceneConstantCount * 16), D3D12_HEAP_TYPE_UPLOAD) &&
             gpuDevice.texture(output, renderSize.width, renderSize.height, colorFormat, D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -1094,47 +1078,11 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
             gpuDevice.device->CreateRenderTargetView(output.Get(), nullptr, rtv.cpu(outputSlot));
             gpuDevice.device->CreateDepthStencilView(outputDepth.Get(), nullptr, dsv.cpu(2));
             std::ofstream csv(benchmarkPath);
-            // A and B follow the same sinusoidal orbit. Each pair uses its own immutable constants.
-            Resource trajectory;
-            constexpr UINT poses = 120;
-            const UINT stride = sceneOffset + alignConstant(sceneConstantCount * 16);
-            float cameras[poses][viewConstantCount + 3]{};
-            if (orbit) {
-                if (!gpuDevice.buffer(trajectory, stride * poses, D3D12_HEAP_TYPE_UPLOAD) ||
-                    FAILED(trajectory->Map(0, &empty, &mapped)))
-                    return false;
-                for (UINT i = 0; i < poses; ++i) {
-                    const float angle = .174532925f * std::sin(i * 6.2831853f / poses);
-                    const float sn = std::sin(angle), cs = std::cos(angle);
-                    auto *cam = cameras[i];
-                    memcpy(cam, view, sizeof(view));
-                    cam[0] = cs * view[0] + sn * view[1];
-                    cam[1] = cs * view[1] - sn * view[0];
-                    cam[16] = cs * scene[0][0] + sn * scene[0][2];
-                    cam[17] = scene[0][1];
-                    cam[18] = cs * scene[0][2] - sn * scene[0][0];
-                    auto *dst = static_cast<BYTE *>(mapped) + stride * i;
-                    memcpy(dst, cam, sizeof(view));
-                    memcpy(dst + sceneOffset, scene, sceneConstantCount * 16);
-                    memcpy(dst + sceneOffset, cam + 16, 12);
-                    memset(dst + sceneOffset + (sceneConstantCount - 1) * 16, 0, 8);
-                }
-                trajectory->Unmap(0,nullptr);
-            }
-            UINT draws = 0;
             auto draw = [&](List* cmd, bool candidate, auto mark) {
-                const UINT pose = (draws++ / 2) % poses;
                 cmd->SetDescriptorHeaps(1, srv.heap.GetAddressOf());
                 cmd->SetGraphicsRootSignature(root.Get());
                 cmd->SetGraphicsRootConstantBufferView(0, address);
                 cmd->SetGraphicsRootConstantBufferView(1, candidate && settingsPair ? address + sceneOffset : baseline->GetGPUVirtualAddress());
-                if (orbit) {
-                    currentView = cameras[pose];
-                    currentEye = cameras[pose]+16;
-                    const auto gpu = trajectory->GetGPUVirtualAddress()+stride*pose;
-                    cmd->SetGraphicsRootConstantBufferView(0,gpu);
-                    cmd->SetGraphicsRootConstantBufferView(1,gpu+sceneOffset);
-                }
                 cmd->SetGraphicsRootConstantBufferView(2, address + metalOffset);
                 cmd->SetGraphicsRootConstantBufferView(3, address + shadowOffset);
                 cmd->SetGraphicsRootDescriptorTable(4, srv.gpu(display.index * textureCount));
@@ -1143,39 +1091,17 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                             renderSize, false, candidate ? pair.b : pair.a, candidate ? pair.second : pair.first, mark);
             };
             UINT changed = 0, maxError = 0, targets = 0;
-            if ((compareIndex || pair.b == Pass::Ssr) && pair.b != Pass::Depth) {
+            if (compareIndex && pair.b != Pass::Depth) {
                 // Compare the two BGRA8 images outside the measured draws.
                 Commands check;
-                Readback images[2], surface;
+                Readback images[2];
                 if (!check.begin(gpuDevice.device.Get())) return false;
                 for (int i = 0; i < 2; ++i) {
                     draw(check.list.Get(), i != 0, [] {});
                     if (!gpuDevice.readback(check.list.Get(), output.Get(), images[i].buffer, images[i].pitch))
                         return false;
                 }
-                if (pair.b == Pass::Ssr) {
-                    const auto read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-                    const auto rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                    transition(check.list.Get(), maps[0].Get(), read, rt);
-                    if (!gpuDevice.readback(check.list.Get(), maps[0].Get(), surface.buffer, surface.pitch))
-                        return false;
-                    transition(check.list.Get(), maps[0].Get(), rt, read);
-                }
                 if (!check.submit(gpuDevice.queue.Get()) || !check.wait()) return false;
-                if (pair.b == Pass::Ssr) {
-                    void *raw{};
-                    if (FAILED(surface.buffer->Map(0, nullptr, &raw))) return false;
-                    const auto grid = reflections.grid;
-                    for (int j = 0; j < grid.height; ++j) {
-                        const int y = (2 * j + 1) * renderSize.height / (2 * grid.height);
-                        auto *row = reinterpret_cast<const uint16_t *>(static_cast<BYTE *>(raw) + surface.pitch * y);
-                        for (int i = 0; i < grid.width; ++i) {
-                            const int x = (2 * i + 1) * renderSize.width / (2 * grid.width);
-                            targets += row[x * 4 + 3] != 0;
-                        }
-                    }
-                    surface.buffer->Unmap(0, &empty);
-                }
                 void *a{}, *b{};
                 if (FAILED(images[0].buffer->Map(0, nullptr, &a))) return false;
                 if (FAILED(images[1].buffer->Map(0, nullptr, &b))) {
@@ -1194,9 +1120,7 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
                 }
                 for (auto &img : images) img.buffer->Unmap(0, &empty);
             }
-            draws = 0;
-            reflections.sample = 0;
-            benchmarkSaved = (pair.b == Pass::Ssr || reorder || !changed) && csv &&
+            benchmarkSaved = (reorder || !changed) && csv &&
                 gpu::benchmark(gpuDevice, csv, pair.mode, draw, importedMesh.unique, changed, maxError, targets);
             reflections.sample = reflections.stableFrames = 0;
             csv.close();

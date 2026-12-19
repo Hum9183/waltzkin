@@ -66,9 +66,9 @@ class Viewport
 
     void shutdownUI();
     gpu::Profiler profiler;
-    enum class Benchmark { Settings, Depth, Solid, DepthSolid, Index, IndexDepth, IndexSolid, IndexShared, Cluster, ClusterDepth, Ssr, SsrOrbit };
+    enum class Benchmark { Settings, Depth, Solid, DepthSolid, Index, IndexDepth, IndexSolid, IndexShared, Cluster, ClusterDepth };
     Benchmark benchmarkMode = Benchmark::Settings;
-    bool selfReflection = false, expensive = false;
+    bool selfReflection = false;
     ImageSize reflectionGrid() const { return selfReflection ? reflections.grid : ImageSize{}; }
     bool accumulatingReflections() const { return selfReflection && reflections.stableFrames < 48; }
     bool benchmarkRequested = false;
@@ -109,18 +109,18 @@ class Viewport
         void draw(gpu::List *) const;
     } importedMesh;
     struct Reflections {
-        Resource maps[8], depth;
+        Resource maps[7], depth;
         ImageSize size{};
         UINT sample{}, lighting{}, stableFrames{};
         float lastView[14]{};
         ImageSize grid{};
         float material[20]{};
-        bool shadows{}, expensive{};
+        bool shadows{}, belcour{};
     } reflections;
     bool prepareReflections(ImageSize);
     bool prepareHierarchy();
     Resource hierarchy;
-    Pipeline gbuffer, trace, traceMesh, smooth, composite;
+    Pipeline gbuffer[2], traceMesh[2], smooth, composite;
     Pipeline sharedLit[2], sharedDepth, sharedSolid;
     Pipeline depthOnly[2], solid[2];
     Pipeline background, outline, shadow, balls[2], legacyLit;

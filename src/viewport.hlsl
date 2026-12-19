@@ -84,7 +84,7 @@ cbuffer Scene : register(b1) {
     float4 sphereMaterial[64];
     float4 sphereRoughness[64];
     float4 meshEta, meshK, meshAverageFresnel;
-    float4 sceneInfo; // Object count, full mesh transport flag
+    float4 sceneInfo; // Object count
     float4 rasterSettings;
 };
 
@@ -277,7 +277,7 @@ float3 filteredSpecularIBL(float3 n, float3 wo, float nv, float roughness,
 }
 
 float3 multiscatterTint(float3 base, float averageEnergy, uint id) {
-#ifdef TRACE_MESH
+#if defined(TRACE_MESH) && !defined(BELCOUR)
     return float3(multiscatterFromAverageFresnel(meshAverageFresnel.r, averageEnergy),
                   multiscatterFromAverageFresnel(meshAverageFresnel.g, averageEnergy),
                   multiscatterFromAverageFresnel(meshAverageFresnel.b, averageEnergy));
@@ -338,7 +338,7 @@ float2 sampleDielectricAlbedo(float cosine, float roughness, float ior) {
 #ifdef FACE_BUFFER
 StructuredBuffer<float3> faceNormals : register(t11);
 #ifdef REFLECTION
-struct Surface { float4 geometry : SV_Target0; float3 base : SV_Target1; float3 ibl : SV_Target2; };
+struct Surface { float4 geometry : SV_Target0; float3 base : SV_Target1; };
 Surface spherePS(MeshVertex input, uint faceIndex : SV_PrimitiveID) {
 #else
 float4 spherePS(MeshVertex input, uint faceIndex : SV_PrimitiveID) : SV_TARGET {
@@ -437,9 +437,15 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
             [branch] if ((mask & 32u) != 0) direct *= meshVisibility(input.world, ng, saturate(dot(ng,wi)));
         }
     }
-#ifndef REFLECTION
+#ifdef REFLECTION
+    Surface o;
+    // Store view-space depth explicitly for both ray origins and history reprojection.
+    float3 forward = float3(rotation.x * rotation.w, rotation.z, rotation.y * rotation.w);
+    o.geometry = float4(n, dot(input.world - cameraPosition.xyz, forward));
+    o.base = direct;
+    return o;
+#else
     if ((mask & 12u) == 0) return display(direct);
-#endif
     float3 f0 = lerp(dielectricF0(ior),material.rgb,material.w);
     // The prefiltered modes integrate the Schlick basis stored in the LUT.
     float4 lut = brdfLut.SampleLevel(lutSampler,float2(nv,roughness),0);
@@ -449,40 +455,24 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
     // transmission by its hemispherical average, canceling the normalization.
     float3 diffuse = irradianceOverPi * material.rgb * (1-material.w) * (1.0 - outgoingAlbedo.x);
     if ((mask & 4u) != 0) direct += diffuse;
-#ifndef REFLECTION
     if ((mask & 8u) == 0) return display(direct);
-#endif
     // Approximate hemispherical integration of the incident energy term with
     // its cosine-weighted average when using prefiltered environment lighting.
     if (material.w > 0.0 && 1.0 - lut.w > 0.0001) {
-#ifdef REFLECTION
-        if (sceneInfo.y == 0)
-#endif
-            direct += irradianceOverPi * material.w * (1.0 - saturate(lut.x + lut.y)) *
-                      multiscatterTint(material.rgb, lut.w, input.id);
+        direct += irradianceOverPi * material.w * (1.0 - saturate(lut.x + lut.y)) *
+                  multiscatterTint(material.rgb, lut.w, input.id);
     }
-#ifndef REFLECTION
     [branch] if (rasterSettings.y > 0.0) {
         return display(direct + filteredSpecularIBL(n, wo, nv, roughness, material, ior, input.id, (uint)rasterSettings.y));
     }
 #ifdef BELCOUR
     if (material.w > 0) response += integratedCorrection(input.id, material, float3(nv,roughness,0), lut.xy);
 #endif
-#endif
     // Frostbite's dominant direction approximation uses GGX alpha.
     const float alpha = roughness * roughness;
     const float smoothness = 1.0 - alpha;
     const float mirrorWeight = smoothness * (sqrt(smoothness) + alpha);
     const float3 reflectionDirection = normalize(lerp(n, reflect(-wo, n), mirrorWeight));
-#ifdef REFLECTION
-    Surface o;
-    // Store view-space depth explicitly for both ray origins and history reprojection.
-    float3 forward = float3(rotation.x * rotation.w, rotation.z, rotation.y * rotation.w);
-    o.geometry = float4(n, dot(input.world - cameraPosition.xyz, forward));
-    o.base = direct;
-    o.ibl = sceneInfo.y != 0 ? 0 : sampleSpecularPrefilter(reflectionDirection, roughness*8)*response;
-    return o;
-#else
     [branch] if (rasterSettings.x == 3.0) {
         // Near normal incidence the fitted lobes have no stable azimuth. Blend to
         // the rotationally symmetric prefilter there and for near-mirror materials.
@@ -501,11 +491,10 @@ float4 spherePS(MeshVertex input) : SV_TARGET {
 }
 Texture2D<float4> geom : register(t12);
 Texture2D<float3> baseColorBuffer : register(t13);
-Texture2D<float3> specBuffer : register(t14);
-Texture2D<float4> traced : register(t15);
-Texture2D<float4> filtered : register(t16);
-Texture2D<float4> history : register(t17);
-Texture2D<float4> previousGeometry : register(t18);
+Texture2D<float4> traced : register(t14);
+Texture2D<float4> filtered : register(t15);
+Texture2D<float4> history : register(t16);
+Texture2D<float4> previousGeometry : register(t17);
 cbuffer Trace : register(b4) {
     uint frameId;
     float3 previousEye;
@@ -519,11 +508,6 @@ int2 surfacePixel(int2 cell) {
     return int2((cell + .5) * (screenSize / gridSize));
 }
 
-float3 viewSpace(float3 v) {
-    float sy = rotation.x, cy = rotation.y, sp = rotation.z, cp = rotation.w;
-    return float3(dot(v, float3(cy, 0, -sy)), dot(v, float3(-sy * sp, cp, -cy * sp)),
-                  dot(v, float3(sy * cp, sp, cy * cp)));
-}
 float3 eyePosition(float2 uv, float z) { return float3((uv * float2(2, -2) + float2(-1, 1)) * rayScale, 1) * z; }
 #ifdef TRACE_MESH
 struct MeshNode { float3 low, high; uint start, count, right; };
@@ -579,15 +563,14 @@ bool intersectMesh(float3 origin, float3 dir, out float distance, out float3 nor
     }
     return distance < 1e30;
 }
-#endif
 
 float3 reflectionFresnel(float3 color, float cosine) {
-#ifdef TRACE_MESH
+#ifdef BELCOUR
+    return metalReflectance(color, cosine, 0);
+#else
     return float3(conductorFresnel(cosine, meshEta.r, meshK.r),
                   conductorFresnel(cosine, meshEta.g, meshK.g),
                   conductorFresnel(cosine, meshEta.b, meshK.b));
-#else
-    return lerp(color, 1, schlickGrazing(cosine));
 #endif
 }
 
@@ -626,13 +609,11 @@ float3 sampleReflection(float3 n, float3 wo, float nv, float alpha, float alphaS
     dir = localLight.x * tangent + localLight.y * bitangent + localLight.z * n;
     float3 weight = 2 * smithVisibility(nl, nv, alphaSquared) * nl * (nv + smithView)
                   * reflectionFresnel(color, vh);
-#ifdef TRACE_MESH
     float4 outgoing = brdfLut.SampleLevel(lutSampler, float2(nv, sqrt(alpha)), 0);
     float2 incident = brdfLut.SampleLevel(lutSampler, float2(nl, sqrt(alpha)), 0).xy;
     float ms = multiscatterBrdf(saturate(incident.x + incident.y), saturate(outgoing.x + outgoing.y), outgoing.w);
     float inversePdf = 2 * (nv + smithView) / ggxDistribution(saturate(h.z), alphaSquared);
     weight += multiscatterTint(color, outgoing.w, 0) * ms * nl * inversePdf;
-#endif
     return weight;
 }
 
@@ -656,7 +637,6 @@ float3 reflectedDirect(float3 hn, float3 dir, float3 color, float roughness) {
     return l;
 }
 
-// Alpha replaces Split-Sum on SSR hits, or on every sample for full mesh transport.
 float4 tracePS(Vertex input) : SV_TARGET {
     int2 pixel = surfacePixel(int2(input.position.xy));
     float4 g = geom.Load(int3(pixel, 0));
@@ -675,8 +655,7 @@ float4 tracePS(Vertex input) : SV_TARGET {
     uint seed = (pixel.x + pixel.y * uint(screenSize.x)) ^ ((frameId + 1) * 0x9e3779b9u);
     float3 p = eyePosition(uv, g.w);
     float3 surface = cameraPosition.xyz - wo * length(p);
-    float3 hitPoint, hn;
-#ifdef TRACE_MESH
+    float3 hn;
     // Cover half-precision depth error at the rasterized point. Subsequent
     // intersections use full precision and an oriented geometric normal.
     float3 face = n;
@@ -706,76 +685,8 @@ float4 tracePS(Vertex input) : SV_TARGET {
         if (nv <= 0) break;
     }
     return float4(min(radiance, 65504), 1);
-#else
-    float3 dir;
-    float3 weight = sampleReflection(n, wo, nv, alpha, alphaSquared, color, seed, dir);
-    if (dot(dir, dir) == 0) return 0;
-    bool found = false;
-    hn = hitPoint = 0;
-    float3 d = viewSpace(dir);
-
-    float pixelSize = g.w * rayScale.y * 2 / screenSize.y;
-    float t = 1.5 * pixelSize;
-    float stepSize = pixelSize;
-    float prev = t;
-    bool behind = false;
-    // A ray can emerge from behind a foreground surface. Refine either
-    // crossing, then test the depth and facing of the sampled surface.
-    [loop] for (int i = 0; i < 48; i++) {
-        float3 q = p + t * d;
-        if (q.z <= 0.01)
-            break;
-        float2 st = .5 + q.xy * float2(.5, -.5) / (rayScale * q.z);
-        if (any(st <= 0) || any(st >= 1))
-            break;
-        int2 coord = int2(st * screenSize);
-        float z = geom.Load(int3(coord, 0)).w;
-        bool wasBehind = behind;
-        behind = z > 0 && q.z >= z;
-        if (z > 0 && behind != wasBehind) {
-            float lo = prev, hi = t;
-            [unroll] for (int j = 0; j < 4; j++) {
-                float mid = .5 * (lo + hi);
-                float3 u = p + d * mid;
-                float2 xy = .5 + u.xy * float2(.5, -.5) / (rayScale * u.z);
-                float test = geom.Load(int3(int2(xy * screenSize), 0)).w;
-                if ((test > 0 && u.z >= test) != wasBehind)
-                    hi = mid;
-                else
-                    lo = mid;
-            }
-            hi = wasBehind ? lo : hi;
-            q = p + hi * d;
-            st = .5 + q.xy * float2(.5, -.5) / (rayScale * q.z);
-            float4 hit = geom.Load(int3(int2(st * screenSize), 0));
-            if (hit.w > 0 && abs(hit.w - q.z) < 2 * pixelSize && dot(hit.xyz, -dir) > 0.01) {
-                hn = normalize(hit.xyz);
-                hitPoint = surface + hi * dir;
-                found = true;
-                break;
-            }
-        }
-        prev = t;
-        t += stepSize;
-        stepSize *= 1.09;
-    }
-    if (!found) return 0;
-
-    float3 l = reflectedDirect(hn, dir, color, roughness);
-    float cosine = saturate(dot(hn, directDirection.xyz));
-    float hitNv = saturate(dot(hn, -dir));
-    float4 hitLut = brdfLut.SampleLevel(lutSampler, float2(hitNv, roughness), 0);
-    float hitEnergy = saturate(hitLut.x + hitLut.y);
-    float3 tint = multiscatterTint(color, hitLut.w, 0);
-    if ((uint(directIlluminance.w) & 32u) != 0)
-        l *= meshVisibility(hitPoint, hn, cosine);
-    float smoothness = 1 - roughness * roughness;
-    float3 dominant = normalize(lerp(hn, reflect(dir, hn), smoothness * (sqrt(smoothness) + 1 - smoothness)));
-    l += sampleSpecularPrefilter(dominant, roughness * 8) * (color * hitLut.x + hitLut.y);
-    l += indirectDiffuse.SampleLevel(skySampler, skyUV(toEnvironment(hn)), 0).rgb * (1 - hitEnergy) * tint;
-    return float4(min(l * weight, 65504), 1);
-#endif
 }
+#endif
 struct Result {
     float4 reflection : SV_Target0;
     float4 surface : SV_Target1;
@@ -832,5 +743,5 @@ float4 resolvePS(Vertex input) : SV_TARGET {
     filtered.GetDimensions(width, height);
     float2 gridCoord = clamp(input.uv * gridSize, .5, gridSize - .5);
     float4 r = filtered.SampleLevel(lutSampler, gridCoord / float2(width, height), 0);
-    return display(baseColorBuffer.Load(coord) + (1 - r.w) * specBuffer.Load(coord) + r.xyz);
+    return display(baseColorBuffer.Load(coord) + r.xyz);
 }

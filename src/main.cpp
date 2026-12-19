@@ -235,7 +235,7 @@ enum class SpecularIblMode {
 constexpr SpecularIblMode filteredSpecularModes[]{SpecularIblMode::Filtered4, SpecularIblMode::Filtered8,
     SpecularIblMode::Filtered16, SpecularIblMode::Filtered32, SpecularIblMode::Filtered64};
 bool rasterBelcour = false;
-bool selfReflection = false, expensiveReflection = false;
+bool expensiveReflection = false;
 SpecularIblMode specularIblMode = SpecularIblMode::SplitSum;
 int specularLobeCount = 4;
 float specularMipBias = -1.0f;
@@ -547,9 +547,8 @@ void pollAutomation(HWND window)
         else if (op == "reset") viewport.profiler.reset();
         else if (op == "benchmark" || op == "depth" || op == "solid" || op == "depth-solid" ||
                  op == "index" || op == "index-depth" || op == "index-solid" || op == "index-shared" ||
-                 op == "cluster" || op == "cluster-depth" || op == "ssr" || op == "ssr-orbit") {
-            viewport.benchmarkMode = op == "ssr-orbit" ? Viewport::Benchmark::SsrOrbit :
-                                     op == "ssr" ? Viewport::Benchmark::Ssr : op == "cluster" ? Viewport::Benchmark::Cluster :
+                 op == "cluster" || op == "cluster-depth") {
+            viewport.benchmarkMode = op == "cluster" ? Viewport::Benchmark::Cluster :
                                      op == "cluster-depth" ? Viewport::Benchmark::ClusterDepth :
                                      op == "index" ? Viewport::Benchmark::Index :
                                      op == "index-depth" ? Viewport::Benchmark::IndexDepth :
@@ -727,12 +726,10 @@ void pollAutomation(HWND window)
         if ((args >> value) && (value == 0 || value == 1)) {
             setShadows(window, value != 0);
         } else valid = false;
-    } else if (action == "ssr" || action == "expensive") {
+    } else if (action == "expensive") {
         int enabled;
         if ((args >> enabled) && (enabled == 0 || enabled == 1)) {
-            bool& selected = action == "ssr" ? selfReflection : expensiveReflection;
-            selected = enabled != 0;
-            if (selected) (action == "ssr" ? expensiveReflection : selfReflection) = false;
+            expensiveReflection = enabled != 0;
         }
         else valid = false;
     } else if (action == "rasterfresnel") {
@@ -2409,11 +2406,23 @@ void renderWorker(HWND window)
     }
 }
 
+// Keep the selected window in front and its companion above other applications.
+void raiseCompanion(HWND active, HWND companion, WPARAM activation)
+{
+    if (LOWORD(activation) == WA_INACTIVE || HIWORD(activation) || !companion ||
+        !IsWindowVisible(companion) || IsIconic(companion) || !IsWindowEnabled(companion))
+        return;
+    SetWindowPos(companion, active, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
 LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
 {
     const bool cameraPress = (message == WM_LBUTTONDOWN || message == WM_MBUTTONDOWN ||
                               message == WM_RBUTTONDOWN) && (GetKeyState(VK_MENU) & 0x8000);
     switch (message) {
+    case WM_ACTIVATE:
+        raiseCompanion(window, controlWindow, wParam);
+        return DefWindowProcW(window, message, wParam, lParam);
     case WM_TIMER:
         if (wParam == profilerTimer && viewport.profiler.enabled() && !IsIconic(window))
             InvalidateRect(window, nullptr, FALSE);
@@ -2576,7 +2585,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         const bool imported = !assets.meshes.empty();
         auto supportsReflection = [&] {
             return imported && spheres.size() == 1 && spheres[0].material.metallic == 1.f &&
-                   spheres[0].material.conductor && !rasterBelcour && specularIblMode == SpecularIblMode::SplitSum &&
+                   spheres[0].material.conductor && specularIblMode == SpecularIblMode::SplitSum &&
                    lighting.direct.enabled() && directSpecularDebugMask() == 7u;
         };
         static const AssetSet* uploadFailure = nullptr;
@@ -2949,13 +2958,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             if (section(Section::rasterization, "Rasterization", !raster)) {
                 ImGui::BeginDisabled(!raster);
                     ImGui::BeginDisabled(!supportsReflection());
-                    if (ImGui::Checkbox("Self Reflection (SSR)", &selfReflection) && selfReflection) expensiveReflection = false;
+                    ImGui::Checkbox("Self Reflection (Expensive)", &expensiveReflection);
                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                        ImGui::SetTooltip("Single-slot metal mesh, Schlick, Split-Sum, directional light, default BRDF.");
-                    if (ImGui::Checkbox("Self Reflection (Expensive)", &expensiveReflection) && expensiveReflection)
-                        selfReflection = false;
-                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                        ImGui::SetTooltip("Trace up to 8 reflections with exact conductor Fresnel and mesh shadows.\nRequires the same material and lighting as SSR.");
+                        ImGui::SetTooltip("Up to 8 mesh reflections. Indirect Fresnel: %s.\nSingle-slot metal mesh, Split-Sum, directional light, default BRDF.",
+                                          rasterBelcour ? "Belcour" : "Exact");
                     ImGui::EndDisabled();
                     if (lookdevTreeNode(Section::rasterMetal, "Metal")) {
                         int fresnel = rasterBelcour ? 1 : 0;
@@ -3148,12 +3154,12 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             scene[2][1] = directLight.illuminanceLux.y / static_cast<float>(sceneUnitLuminance);
             scene[2][2] = directLight.illuminanceLux.z / static_cast<float>(sceneUnitLuminance);
             const unsigned componentMask = visibleComponents & (directLight.enabled() ? 15u : 12u);
-            const bool reflectDirect = (selfReflection || expensiveReflection) && supportsReflection() && (componentMask & 8u);
+            const bool reflectDirect = expensiveReflection && supportsReflection() && (componentMask & 8u);
             const unsigned shadowMode = shadowsEnabled && ((componentMask & 3u) || reflectDirect)
                 ? (imported ? 32u : 16u) : 0u;
             scene[2][3] = static_cast<float>(componentMask | shadowMode);
             scene[Viewport::sceneConstantCount - 2][0] = static_cast<float>(spheres.size());
-            if (reflectDirect && expensiveReflection) {
+            if (reflectDirect && !rasterBelcour) {
                 // One metal slot. Keep path tracer comparison settings out of the raster BRDF.
                 auto ior = *spheres.front().material.conductor;
                 if (ior.fresnel != waltzkin::MetalFresnel::Exact)
@@ -3165,7 +3171,6 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     row[1] = values[j].y;
                     row[2] = values[j].z;
                 }
-                scene[Viewport::sceneConstantCount - 2][1] = 1.f;
             }
             scene[Viewport::sceneConstantCount - 1][0] = static_cast<float>(specularIblMode);
             scene[Viewport::sceneConstantCount - 1][1] = static_cast<float>(filteredSpecularSampleCount());
@@ -3275,8 +3280,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         const auto& imagePath = wantsDenoised && denoiseJob.valid() ? noImage :
             !pendingImagePath.empty() ? pendingImagePath : automationImagePath;
         bool imageSaved = false;
-        viewport.expensive = expensiveReflection;
-        viewport.selfReflection = raster && (selfReflection || expensiveReflection) && supportsReflection() && (visibleComponents & 8u);
+        viewport.selfReflection = raster && expensiveReflection && supportsReflection() && (visibleComponents & 8u);
         const bool presented = viewport.draw(client.right, client.bottom, view,
             raster || selectedSphere >= 0 ? scene : nullptr, raster,
             renderSize, actualSize, raster ? nullptr : image.data(), frame->size, upload,
@@ -3304,9 +3308,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                   << " mask=" << std::hex << visibleComponents << std::dec
                   << " exposure=" << exposureEV << " exposureenabled=" << exposureEnabled << " knee=" << knee
                   << " softclip=" << softClip << " selected=" << selectedSphere << " bounces=" << interObjectBounces
-                  << " expensive=" << (viewport.selfReflection && viewport.expensive)
-                  << " ssr=" << (viewport.selfReflection && !viewport.expensive) << " ssrAccumulating=" << viewport.accumulatingReflections()
-                  << " ssrGrid=" << viewport.reflectionGrid().width << 'x' << viewport.reflectionGrid().height
+                  << " expensive=" << viewport.selfReflection
+                  << " reflectionAccumulating=" << viewport.accumulatingReflections()
+                  << " reflectionGrid=" << viewport.reflectionGrid().width << 'x' << viewport.reflectionGrid().height
                   << " rasterfresnel=" << (rasterBelcour ? "belcour" : "schlick")
                   << " metalms=" << metalScatteringIds[static_cast<int>(metalScattering)]
                   << " metalfresnel=" << (metalFresnel == waltzkin::MetalFresnel::Exact ? "exact" : "approx")
@@ -3368,6 +3372,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 LRESULT CALLBACK controlsProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
 {
     switch (message) {
+    case WM_ACTIVATE:
+        raiseCompanion(window, reinterpret_cast<HWND>(GetWindowLongPtrW(window, GWLP_USERDATA)), wParam);
+        break;
     case WM_NCCREATE: {
         const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
@@ -3457,7 +3464,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
         controlsX = std::max(monitor.rcWork.left, std::min<LONG>(controlsX, monitor.rcWork.right - 480));
     }
-    controlWindow = CreateWindowExW(WS_EX_TOOLWINDOW, windowClass.lpszClassName, L"Waltzkin | Settings",
+    controlWindow = CreateWindowExW(WS_EX_APPWINDOW, windowClass.lpszClassName, L"Waltzkin | Settings",
                                     WS_OVERLAPPEDWINDOW, controlsX, renderBounds.top,
                                     480, 650, nullptr, nullptr, instance, window);
     if (!controlWindow) {

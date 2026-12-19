@@ -9,7 +9,7 @@ Waltzkin は、CPU パストレーシングを基準に、Direct3D 12 のラス�
 | 形状（静的メッシュは両方式で頂点法線に対応） | 解析球、BVH で交差判定する静的三角形メッシュ | 三角形化した球、静的メッシュ（通常描画と Shadow Map で頂点を共有） |
 | 金属 | 複素 IOR による導体フレネル（厳密式／簡略式）。多重散乱は Kulla–Conty（既定）／Smith Random Walk／[Arnold 比較用の近似](docs/research/dragon.md#金属補償項の一般化) | [Schlick（既定）／Belcour 4基底の GPU 比較](docs/research/metal-fresnel.md) |
 | ガラス | 粗面屈折、内部反射、全反射、光路長に応じた Beer–Lambert 吸収 | 透過・屈折は未対応 |
-| 環境光 | HDRI と BRDF の重点サンプリングを組み合わせて積分 | 鏡面反射は Split-Sum、Filtered、Precomputed から選択。金属メッシュの自己反射は [SSR と Expensive（GPU BVH、最大8回反射）](docs/research/dragon.md#クロームの自己反射)から選択（既定オフ） |
+| 環境光 | HDRI と BRDF の重点サンプリングを組み合わせて積分 | 鏡面反射は Split-Sum、Filtered、Precomputed から選択。金属メッシュの自己反射は [Expensive（GPU BVH、最大8回反射）](docs/research/dragon.md#クロームの自己反射)で有効化（既定オフ） |
 | 表示 | 逐次集積、Beauty・Debug の OIDN デノイズ（任意） | 視点の変更に合わせて再描画、[GPU Profiler](docs/guide.md#gpu-profiler)・[1080p での頂点共有・描画順の検証](docs/research/ps5-performance.md#インデックスによる頂点共有) |
 
 CPU 版では光源の直接サンプリング（NEE）と、HDRI・BRDF の多重重点サンプリング（MIS）を使います。[描画技術と検証](docs/rendering.md)に、GGX VNDF、Sobol 列、ガラスの光路、検証中の手法をまとめています。
@@ -31,6 +31,8 @@ Direct3D 12 対応 GPU（Feature Level 11_0 以上）、Visual Studio 2022 Commu
 リポジトリ直下で `.\run.cmd` を実行するか、VS Code で **Ctrl+Shift+B** を押すとビルドして起動します。
 
 ## 最初の比較
+
+描画画面と **Settings** はタスクバーや Alt＋Tab から個別に選べます。
 
 **Standard** の12球を表示し、**Renderer → Raster preview** で描画方式を切り替えます。**Debug** で **Specular → Indirect** だけを残すと、粗さごとに環境の映り込みを比較できます。
 
