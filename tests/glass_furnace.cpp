@@ -31,6 +31,65 @@ bool measureBoundary(float eta, float alpha, std::uint32_t rng, TransmissionCoun
     return true;
 }
 
+bool checkThinSheet(EnvironmentLighting& env)
+{
+    const auto model = readAssetSet("../assets/builtin/models/sheet.json");
+    if (!model || model->spheres->size() != 1) return false;
+    const auto& sheets = *model->spheres;
+    if (!sheets.front().material.thinWalled || sheets.front().material.ior != 1.5f) return false;
+    const auto close = [](float a, float b) { return std::abs(a-b) < 2.e-5f; };
+    if (!close(thinReflectance(1,1.5f), 1.f/13) || thinReflectance(0,1) != 0 ||
+        thinReflectance(0,1.5f) != 1) return false;
+
+    std::uint32_t rng = 91;
+    for (float side : {-1.f,1.f}) {
+        for (float c : {1.f, .5f, .1f}) {
+            const waltzkin::Vec3 wo{std::sqrt(1-c*c),0,side*c};
+            const waltzkin::Vec3 ray{-wo.x,0,-wo.z};
+            waltzkin::Vec3 n{}, p{};
+            const auto* hit = intersectScene(sheets, wo, ray, n, p);
+            if (!hit || !close(dot(n,wo),c)) return false;
+            const auto eval = [&](unsigned mask) {
+                return traceSurface(env, sheets, p, n, n, wo, *hit, false, 8, rng, false, true,
+                                    MetalScattering::KullaConty, false, mask);
+            };
+            const float f = waltzkin::dielectricFresnelValue(c,1.5f);
+            // Explicit sum over round trips, independent of the closed form.
+            double t = 0, path = (1-f)*(1-f);
+            for (int i=0; i<128; ++i) { t += path; path *= f*f; }
+            const float expected = static_cast<float>(t);
+            const auto white = eval(allLightingComponents);
+            if (!close(white.terms[3].x,1-expected) || !close(white.terms[4].x,expected) ||
+                !close(white.sum(allLightingComponents).x,1) ||
+                !close(shadowTransmission(sheets,wo,ray),expected)) return false;
+            // A unit-radiance disk identifies the outgoing direction of each lobe.
+            const float sine = std::sin(DirectLight::angularRadius);
+            env.direct.illuminanceLux = {float(sceneUnitLuminance)*pi*sine*sine,0,0};
+            env.direct.direction = ray;
+            const auto through = eval(transmissionComponent);
+            env.direct.direction = {-wo.x,0,wo.z};
+            const auto mirror = eval(8u);
+            env.direct = {};
+            if (!close(through.terms[4].x,2*expected) || through.terms[3].x != 0 ||
+                !close(mirror.terms[3].x,2*(1-expected)) || mirror.terms[4].x != 0) return false;
+            std::printf("Sheet side %.0f cosine %.2f R %.7f T %.7f\n",side,c,white.terms[3].x,white.terms[4].x);
+        }
+    }
+    // A receiver behind the plate should lose only the reflected fraction.
+    const Sphere receiver{{0,0,-2},1,{}};
+    const waltzkin::Vec3 front{0,0,1};
+    env.direct = {front, {1,0,0}, {0,1,0}, {1000,1000,1000}};
+    const auto diffuse = [&](bool shadows) {
+        auto seed = rng;
+        return traceSurface(env, sheets, {0,0,-1}, front, front, front, receiver, false, 1, seed,
+                            false, shadows, MetalScattering::KullaConty, false, 1).terms[0].x;
+    };
+    const float ratio = diffuse(true) / diffuse(false);
+    env.direct = {};
+    std::printf("Sheet direct diffuse ratio %.7f\n", ratio);
+    return close(ratio, 12.f/13);
+}
+
 bool checkAbsorption(const EnvironmentLighting& env)
 {
     if (!loadMaterials("../assets/builtin/materials/dielectric.json") ||
@@ -177,6 +236,10 @@ int main()
     if (!loaded) return 2;
     if (!checkAbsorption(env)) {
         std::puts("Colored Glass absorption failed");
+        return 1;
+    }
+    if (!checkThinSheet(env)) {
+        std::puts("Thin Glass failed");
         return 1;
     }
     std::uint32_t rng = 42;

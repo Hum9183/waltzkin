@@ -1264,6 +1264,10 @@ waltzkin::Material readMaterial(const jsonApi::JsonObject& definition, double ro
     material.roughness = static_cast<float>(roughness);
     material.ior = static_cast<float>(ior);
     material.transmission = static_cast<float>(transmission);
+    material.thinWalled = definition.HasKey(L"thinWalled") && definition.GetNamedBoolean(L"thinWalled");
+    if (material.thinWalled && (roughness != 0 || transmission != 1 ||
+        definition.HasKey(L"transmissionColor") || definition.HasKey(L"transmissionDepth")))
+        throw winrt::hresult_invalid_argument();
     if (definition.HasKey(L"transmissionColor") || definition.HasKey(L"transmissionDepth")) {
         const auto color = readVector(definition.GetNamedArray(L"transmissionColor"), 0, 1);
         const double depth = definition.GetNamedNumber(L"transmissionDepth");
@@ -1721,7 +1725,7 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
                       waltzkin::Vec3 position, waltzkin::Vec3 geometric, waltzkin::Vec3 shading, waltzkin::Vec3 wo,
                       const Sphere& sphere, bool specular, int depth, std::uint32_t& rng,
                       bool allowBounces, bool castShadows, MetalScattering scattering, bool cacheDirect = false, unsigned active = allLightingComponents,
-                      const IndirectSample* indirectSample = nullptr);
+                      const IndirectSample* indirectSample = nullptr, bool includeDisk = true);
 
 struct DielectricScatter {
     waltzkin::Vec3 direction;
@@ -1877,6 +1881,81 @@ thread_local SpherePath spherePath;
 int comparisonRouletteStart = 8;
 #endif
 
+waltzkin::Vec3 dielectricRadiance(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
+                                  const Sphere& sphere, waltzkin::Vec3 origin, waltzkin::Vec3 wi,
+                                  int depth, std::uint32_t& rng, bool allowBounces, bool castShadows,
+                                  MetalScattering scattering, bool includeDisk)
+{
+    waltzkin::Vec3 radiance{};
+    waltzkin::Vec3 nextNormal{}, nextPosition{}, nextShading{};
+    const auto* hit = (allowBounces || sphere.mesh || sphere.material.thinWalled)
+        ? intersectScene(spheres, origin, wi, nextNormal, nextPosition, allowBounces ? nullptr : &sphere, &nextShading)
+        : nullptr;
+    if (hit) {
+        radiance = traceSurface(lighting, spheres, nextPosition, nextNormal, nextShading, {-wi.x, -wi.y, -wi.z},
+                                *hit, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows, scattering,
+                                false, allLightingComponents, nullptr, includeDisk).sum(allLightingComponents);
+    } else {
+        radiance = lighting.sky.sample(lighting.rotation.toEnvironment(wi));
+        const auto& light = lighting.direct;
+        if (includeDisk && light.enabled() && dot(wi, light.direction) >= std::cos(DirectLight::angularRadius)) {
+            // The same uniform-radiance disk used by direct-light sampling.
+            const float sine = std::sin(DirectLight::angularRadius);
+            const float scale = 1.0f / (static_cast<float>(sceneUnitLuminance) * pi * sine * sine);
+            radiance.x += light.illuminanceLux.x * scale;
+            radiance.y += light.illuminanceLux.y * scale;
+            radiance.z += light.illuminanceLux.z * scale;
+        }
+    }
+    return radiance;
+}
+
+float thinReflectance(float cosine, float ior)
+{
+    // Sum the incoherent internal reflections of two parallel interfaces.
+    const float f = waltzkin::dielectricFresnelValue(std::clamp(cosine, 0.f, 1.f), ior);
+    return 2.f * f / (1.f + f);
+}
+
+// Straight visibility to the directional light, including transmission through sheets.
+float shadowTransmission(const std::vector<Sphere>& spheres, waltzkin::Vec3 origin, waltzkin::Vec3 direction)
+{
+    float weight = 1;
+    waltzkin::Vec3 normal{}, position{};
+    for (int layer = 0; layer <= 8; ++layer) {
+        const auto* hit = intersectScene(spheres, origin, direction, normal, position);
+        if (!hit) return weight;
+        if (!hit->material.thinWalled) return 0;
+        weight *= 1 - thinReflectance(-dot(direction, normal), hit->material.ior);
+        const float bias = hit->radius * 1.e-6f;
+        origin = {position.x - bias*normal.x, position.y - bias*normal.y, position.z - bias*normal.z};
+    }
+    return 0;
+}
+
+Lighting traceThinSheet(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
+                        const Sphere& sphere, waltzkin::Vec3 position, waltzkin::Vec3 n, waltzkin::Vec3 wo,
+                        int depth, std::uint32_t& rng, bool allowBounces, bool castShadows,
+                        MetalScattering scattering, unsigned active, bool includeDisk)
+{
+    Lighting result{};
+    if (depth == 0) return result;
+    const float cosine = dot(n, wo);
+    const float r = thinReflectance(cosine, sphere.material.ior);
+    const auto add = [&](unsigned term, float weight, float side, waltzkin::Vec3 wi) {
+        if (!(active & (1u << term)) || weight <= 0) return;
+        const float bias = side * sphere.radius * 1.e-6f;
+        const waltzkin::Vec3 origin{position.x + bias*n.x, position.y + bias*n.y, position.z + bias*n.z};
+        const auto l = dielectricRadiance(lighting, spheres, sphere, origin, wi, depth, rng,
+                                          allowBounces, castShadows, scattering, term == 3 || includeDisk);
+        result.terms[term] = {weight*l.x, weight*l.y, weight*l.z};
+    };
+    // Evaluate both delta lobes. No net change of medium or lateral displacement.
+    add(3, r, 1, {2*cosine*n.x - wo.x, 2*cosine*n.y - wo.y, 2*cosine*n.z - wo.z});
+    add(transmissionTerm, 1-r, -1, {-wo.x, -wo.y, -wo.z});
+    return result;
+}
+
 void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
                                      waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
                                      const Sphere& sphere, int depth, std::uint32_t& rng,
@@ -1918,6 +1997,7 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
         const auto& light = lighting.direct;
         const bool sampleExitLight = rough && inside && boundary > 0 && light.enabled();
         float axialCosine = 1.0f;
+        float exitTransmission = 1.f;
         std::optional<DielectricLightSample> exitLight;
         if (sampleExitLight) {
             const float u = random01(rng), v = random01(rng);
@@ -1925,9 +2005,9 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
             if (dot(normal, direction) < 0.0f) {
                 const waltzkin::Vec3 outside{position.x - offset*normal.x, position.y - offset*normal.y,
                                              position.z - offset*normal.z};
-                waltzkin::Vec3 blockerNormal{}, blockerPosition{};
-                if ((!castShadows && !allowBounces) ||
-                    !intersectScene(spheres, outside, direction, blockerNormal, blockerPosition))
+                if (castShadows || allowBounces)
+                    exitTransmission = shadowTransmission(spheres, outside, direction);
+                if (exitTransmission > 0)
                     exitLight = DielectricLightSample{direction};
             }
         }
@@ -1935,7 +2015,7 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
                                                        exitLight ? &*exitLight : nullptr);
         auto& result = color.terms[term];
         if (exitLight) {
-            const auto weight = static_cast<float>(throughput * exitLight->escapeDensity /
+            const auto weight = static_cast<float>(throughput * exitTransmission * exitLight->escapeDensity /
                 (relativeIor * relativeIor * sceneUnitLuminance * axialCosine));
             result.x += light.illuminanceLux.x * weight * attenuation.x;
             result.y += light.illuminanceLux.y * weight * attenuation.y;
@@ -2003,26 +2083,10 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
         const float side = transmit ? -offset : offset;
         const waltzkin::Vec3 origin{position.x + side*normal.x, position.y + side*normal.y,
                                     position.z + side*normal.z};
-        waltzkin::Vec3 radiance{};
-        waltzkin::Vec3 nextNormal{}, nextPosition{}, nextShading{};
-        const auto* hit = allowBounces ? intersectScene(spheres, origin, wi, nextNormal, nextPosition, nullptr, &nextShading)
-            : sphere.mesh ? intersectScene(spheres, origin, wi, nextNormal, nextPosition, &sphere, &nextShading) : nullptr;
-        if (hit) {
-            radiance = traceSurface(lighting, spheres, nextPosition, nextNormal, nextShading, {-wi.x, -wi.y, -wi.z},
-                                    *hit, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows, scattering).sum(allLightingComponents);
-        } else {
-            radiance = lighting.sky.sample(lighting.rotation.toEnvironment(wi));
-            // The other matching strategies own these disk hits.
-            const bool sampledReflection = rough && boundary == 0 && !transmit && scatter->microfacetHits == 1;
-            if (!sampledReflection && !sampleExitLight && light.enabled() && dot(wi, light.direction) >= std::cos(DirectLight::angularRadius)) {
-                // The same uniform-radiance disk used by direct-light sampling.
-                const float sine = std::sin(DirectLight::angularRadius);
-                const float scale = 1.0f / (static_cast<float>(sceneUnitLuminance) * pi * sine * sine);
-                radiance.x += light.illuminanceLux.x * scale;
-                radiance.y += light.illuminanceLux.y * scale;
-                radiance.z += light.illuminanceLux.z * scale;
-            }
-        }
+        // The other matching strategies own these disk hits.
+        const bool sampledReflection = rough && boundary == 0 && !transmit && scatter->microfacetHits == 1;
+        const auto radiance = dielectricRadiance(lighting, spheres, sphere, origin, wi, depth, rng,
+            allowBounces, castShadows, scattering, !sampledReflection && !sampleExitLight);
         auto& terminal = color.terms[term];
         terminal.x += radiance.x * throughput * attenuation.x;
         terminal.y += radiance.y * throughput * attenuation.y;
@@ -2035,9 +2099,12 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
                       waltzkin::Vec3 position, waltzkin::Vec3 geometric, waltzkin::Vec3 shading, waltzkin::Vec3 wo,
                       const Sphere& sphere, bool specular, int depth, std::uint32_t& rng,
                       bool allowBounces, bool castShadows, MetalScattering scattering, bool cacheDirect, unsigned active,
-                      const IndirectSample* indirectSample)
+                      const IndirectSample* indirectSample, bool includeDisk)
 {
     const auto& material = sphere.material;
+    if (material.thinWalled)
+        return traceThinSheet(lighting, spheres, sphere, position, geometric, wo, depth, rng,
+                              allowBounces, castShadows, scattering, active, includeDisk);
     const bool dielectricPath = material.transmission > 0.0f &&
         (material.transmission == 1.0f || random01(rng) < material.transmission);
     // Keep both sides of dielectric boundaries on the actual triangle.
@@ -2064,13 +2131,13 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
     const waltzkin::Vec3 origin{position.x + offset * geometric.x,
                                 position.y + offset * geometric.y,
                                 position.z + offset * geometric.z};
-    waltzkin::Vec3 blockerNormal{}, blockerPosition{};
     const float directCosine = dot(normal, directDirection);
-    if ((active & 3u) && directLight.enabled() && directCosine > 0.0f && dot(geometric, directDirection) > 0 &&
-        (!castShadows || !intersectScene(spheres, origin, directDirection, blockerNormal, blockerPosition))) {
+    const bool lit = (active & 3u) && directLight.enabled() && directCosine > 0 && dot(geometric, directDirection) > 0;
+    const float transmission = lit && castShadows ? shadowTransmission(spheres, origin, directDirection) : 1.f;
+    if (lit && transmission > 0) {
 
         // L1000 HDRI stores 1000 cd/m^2 as 1. Apply the same scale to lux.
-        const float weight = directCosine / (static_cast<float>(sceneUnitLuminance) * axialCosine);
+        const float weight = transmission * directCosine / (static_cast<float>(sceneUnitLuminance) * axialCosine);
         const float nv = std::clamp(dot(normal, wo), 0.0f, 1.0f);
         if (cacheDirect && (active & 2u) && nv > 0) {
             const auto l = directDirection;
@@ -2171,9 +2238,11 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
         pdf += environmentProbability * environmentPdf;
     }
     if (pdf <= 0.0f) return color;
+    // Direct sampling already accounts for disk hits through straight sheets.
     const auto radiance = hit
         ? traceSurface(lighting, spheres, nextPosition, nextNormal, nextShading, {-wi.x, -wi.y, -wi.z},
-                       *hit, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows, scattering).sum(allLightingComponents)
+                       *hit, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows, scattering,
+                       false, allLightingComponents, nullptr, false).sum(allLightingComponents)
         : lighting.sky.sample(lighting.rotation.toEnvironment(wi));
     const float weight = cosine / pdf;
     for (unsigned i = 0; i < 2; ++i) {

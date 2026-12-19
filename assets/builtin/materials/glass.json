@@ -12,6 +12,7 @@
     "amber-50": {"name": "Amber Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "transmissionColor": [0.95, 0.52, 0.12], "transmissionDepth": 1.0, "roughness": 0.5},
     "blue-50": {"name": "Blue Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "transmissionColor": [0.15, 0.44, 0.92], "transmissionDepth": 1.0, "roughness": 0.5},
     "red-50": {"name": "Red Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "transmissionColor": [0.9, 0.14, 0.09], "transmissionDepth": 1.0, "roughness": 0.5},
+    "thin-0": {"name": "Thin Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "thinWalled": true, "roughness": 0},
     "glass-0": {"name": "Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "roughness": 0},
     "glass-25": {"name": "Rough Glass", "baseColor": [1, 1, 1], "ior": 1.5, "transmission": 1, "roughness": 0.25},
     "water-0": {"name": "Water", "baseColor": [1, 1, 1], "ior": 1.333, "transmission": 1, "roughness": 0.0},

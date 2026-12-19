@@ -1,0 +1,11 @@
+{
+  "name": "Sheet",
+  "meshes": [
+    {
+      "file": "../meshes/sheet.ply",
+      "center": [0, 0, 0],
+      "radius": 3.6,
+      "material": "glass.thin-0"
+    }
+  ]
+}
