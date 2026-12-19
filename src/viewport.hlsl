@@ -504,7 +504,6 @@ int2 surfacePixel(int2 cell) {
 }
 
 static const uint reflectionSamples = 16;
-static const uint glossySamples = 8;
 float reflectionMipWidth(float roughness) { return lerp(.9, 2.5, roughness); }
 
 float3 eyePosition(float2 uv, float z) { return float3((uv * float2(2, -2) + float2(-1, 1)) * rayScale, 1) * z; }
@@ -695,7 +694,7 @@ float4 tracePS(Vertex input) : SV_TARGET {
     float roughness = sphereRoughness[0].x;
     // Spread glossy paths over the covered primary subsamples of this output pixel.
     uint strata = glossy && all(screenSize == 2 * gridSize) ? 4 : 1;
-    uint count = glossy ? glossySamples / strata : reflectionSamples;
+    uint count = reflectionSamples / strata;
     float3 sum = 0;
     uint covered = 0;
     [loop] for (uint j = 0; j < strata; ++j) {
@@ -716,7 +715,10 @@ float4 tracePS(Vertex input) : SV_TARGET {
         float2 shift = frac(float2(.754877666, .569840296) * cell.x + float2(.569840296, -.754877666) * cell.y);
         [loop] for (uint i = 0; i < count; ++i) {
             uint sampleId = i * strata + j;
-            float2 u = frac(shift + float2((sampleId + .5) / (count * strata), reversebits(sampleId) * exp2(-32.0)));
+            // Transpose the angular sequence so each primary location samples
+            // the full azimuth while the pixel covers all 16 Hammersley bins.
+            uint angularId = j * count + i;
+            float2 u = frac(shift + float2((sampleId + .5) / reflectionSamples, reversebits(angularId) * exp2(-32.0)));
             uint index = (cell.x + cell.y * uint(gridSize.x)) * reflectionSamples + sampleId;
             sum += traceReflection(origin, n, wo, nv, roughness, color, u, index);
         }
@@ -767,19 +769,18 @@ float4 resolvePS(Vertex input) : SV_TARGET {
     // Integrate coverage, lighting and sky in linear space before display mapping.
     float2 dx = ddx(input.uv), dy = ddy(input.uv);
     float3 sum = 0;
-    // Separable tent reconstruction over the 2x primary grid.
-    [loop] for (int y = 0; y < 4; ++y) [loop] for (int x = 0; x < 4; ++x) {
-        float2 delta = (float2(x, y) - 1.5) * .5;
-        float weight = (1 - abs(delta.x)) * (1 - abs(delta.y));
+    // Box reconstruction: four equally weighted samples inside this pixel.
+    [unroll] for (int y = 0; y < 2; ++y) [unroll] for (int x = 0; x < 2; ++x) {
+        float2 delta = (float2(x, y) - .5) * .5;
         float2 uv = input.uv + delta.x * dx + delta.y * dy;
         int3 coord = int3(clamp(uv * screenSize, 0, screenSize - 1), 0);
         if (geom.Load(coord).w > 0) {
             float4 r = glossy
                 ? traced.Load(int3(int2((coord.xy + .5) * gridSize / screenSize), 0))
                 : filtered.SampleLevel(lutSampler, uv, 0);
-            sum += weight * (baseColorBuffer.Load(coord) + r.xyz / max(r.w, 1e-5));
+            sum += baseColorBuffer.Load(coord) + r.xyz / max(r.w, 1e-5);
         } else if (showSkybox != 0) {
-            sum += weight * sampleSky(viewRay(uv));
+            sum += sampleSky(viewRay(uv));
         }
     }
     return display(sum * .25);
