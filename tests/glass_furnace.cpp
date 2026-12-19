@@ -241,6 +241,7 @@ Sphere furnaceCube()
 #include "subsurface_lut.h"
 #include "subsurface_high.h"
 #include "subsurface_roulette.h"
+#include "subsurface_images.h"
 
 bool checkSubsurfaceReflectance(const EnvironmentLighting& env)
 {
@@ -508,6 +509,8 @@ bool checkReciprocity(float ior, float rough)
 int main(int argc, char** argv)
 {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
+    if ((argc==5 || (argc==6 && std::string(argv[5])=="sky-only")) && std::string(argv[1])=="--sss-images")
+        return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),argc==5) ? 0 : 1;
     EnvironmentLighting env{};
     env.rotation = {0,1,0,1};
     const auto path = std::filesystem::temp_directory_path() /

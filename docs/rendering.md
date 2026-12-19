@@ -87,6 +87,15 @@ VOLUME 行は通常の追跡（normal）と終了確率を使わない対照（r
 
 `--sss-roulette` は[体積経路の終了条件](research/subsurface.md#体積経路の終了条件)を比較します。RR 行の列は条件名、方式（0 通常、1 重みのみ、2 遅い開始、3 早い開始）、系列番号、入口透過数、正面への戻り率、全出射率、全出口での最大寄与、平均体積衝突数、系列の所要時間（ms）、正面寄与の二乗平均です。終了コードは数値の健全性と方式1の無吸収時の収支を検査します。速度やノイズに合否のしきい値は設けていません。
 
+[HDRI での12球比較](research/subsurface.md#hdriでの12球比較)には設定済みの Lighting ID と NumPy が必要です。以下の ID は手元の値に置き換えます。指向性ライトを除く場合は末尾の 10 に続けて `sky-only` を指定します。
+
+```powershell
+cmd /c "tests\glass_furnace.cmd --sss-images ID 480 10 > build\walk.log"
+python tests/subsurface_images.py build/walk.log
+```
+
+引数は Lighting ID、正方形の辺長、系列数です。次の描画で同名の `build/walk-系列番号-方式.bin` が上書きされるため、毎回集計します。ログと同じ場所に左右比較の PNG を出力します。集計行は成分、色空間、対象、画素数、通常と候補の RGB 標準偏差、同一 spp 比、等時間換算比、通常と候補の平均 Y、Y の変化率（%）の順です。display の Y は表示 RGB の加重平均です。
+
 ## 調査記録
 
 - [Stanford Dragon の検証](research/dragon.md) — 形状検査、白色炉、解析球との比較、Cycles・Mitsuba との Glass、Green Glass、Rough Glass の比較。モデルは同梱していません。旧 Arnold 保存画像は[Dragon の向き](research/dragon.md#maya-の形状の向き)が異なるため材質比較から除外しました。[Kick での比較](research/dragon.md#kick-での比較)では、Chromium の輝度差を光路別に測り、導体フレネル式の影響を調べました。
