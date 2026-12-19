@@ -798,9 +798,10 @@ bool Viewport::draw(int w, int h, const float (&view)[viewConstantCount], const 
     const bool liveSSR = selfReflection && !benchmarkRequested;
     if (!liveSSR) reflections.sample = 0;
     if (liveSSR) {
-        float material[8];
+        float material[20];
         memcpy(material, scene[3 + maxSpheres], 16);
         memcpy(material + 4, scene[3 + 2 * maxSpheres], 16);
+        memcpy(material + 8, scene[sceneConstantCount - 5], 3 * 16);
         const bool shadows = (UINT(scene[2][3]) & 32u) != 0;
         if (reflections.expensive != expensive || reflections.lighting != lightingVersion || shadows != reflections.shadows ||
             memcmp(material, reflections.material, sizeof(material))) reflections.sample = 0;

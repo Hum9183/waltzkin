@@ -40,7 +40,7 @@ class Viewport
   public:
     static constexpr unsigned viewConstantCount = 16;
     static constexpr unsigned maxSpheres = 64;
-    static constexpr unsigned sceneConstantCount = 5 + 3 * maxSpheres;
+    static constexpr unsigned sceneConstantCount = 8 + 3 * maxSpheres;
     struct MetalFit {
         float channel[3][4]{}; // RGB rows: three basis weights and cosine-weighted mean.
     };
@@ -114,7 +114,7 @@ class Viewport
         UINT sample{}, lighting{}, stableFrames{};
         float lastView[14]{};
         ImageSize grid{};
-        float material[8]{};
+        float material[20]{};
         bool shadows{}, expensive{};
     } reflections;
     bool prepareReflections(ImageSize);

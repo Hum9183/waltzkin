@@ -2576,7 +2576,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         const bool imported = !assets.meshes.empty();
         auto supportsReflection = [&] {
             return imported && spheres.size() == 1 && spheres[0].material.metallic == 1.f &&
-                   !rasterBelcour && specularIblMode == SpecularIblMode::SplitSum &&
+                   spheres[0].material.conductor && !rasterBelcour && specularIblMode == SpecularIblMode::SplitSum &&
                    lighting.direct.enabled() && directSpecularDebugMask() == 7u;
         };
         static const AssetSet* uploadFailure = nullptr;
@@ -2955,7 +2955,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     if (ImGui::Checkbox("Self Reflection (Expensive)", &expensiveReflection) && expensiveReflection)
                         selfReflection = false;
                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                        ImGui::SetTooltip("Trace the mesh BVH instead of screen depth. One reflection bounce.\nRequires the same material and lighting as SSR.");
+                        ImGui::SetTooltip("Trace up to 8 reflections with exact conductor Fresnel and mesh shadows.\nRequires the same material and lighting as SSR.");
                     ImGui::EndDisabled();
                     if (lookdevTreeNode(Section::rasterMetal, "Metal")) {
                         int fresnel = rasterBelcour ? 1 : 0;
@@ -3153,6 +3153,20 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 ? (imported ? 32u : 16u) : 0u;
             scene[2][3] = static_cast<float>(componentMask | shadowMode);
             scene[Viewport::sceneConstantCount - 2][0] = static_cast<float>(spheres.size());
+            if (reflectDirect && expensiveReflection) {
+                // One metal slot. Keep path tracer comparison settings out of the raster BRDF.
+                auto ior = *spheres.front().material.conductor;
+                if (ior.fresnel != waltzkin::MetalFresnel::Exact)
+                    waltzkin::setMetalFresnel(ior, waltzkin::MetalFresnel::Exact);
+                const waltzkin::Vec3 values[]{ior.n, ior.k, ior.averageFresnel};
+                for (int j = 0; j < 3; ++j) {
+                    auto& row = scene[Viewport::sceneConstantCount - 5 + j];
+                    row[0] = values[j].x;
+                    row[1] = values[j].y;
+                    row[2] = values[j].z;
+                }
+                scene[Viewport::sceneConstantCount - 2][1] = 1.f;
+            }
             scene[Viewport::sceneConstantCount - 1][0] = static_cast<float>(specularIblMode);
             scene[Viewport::sceneConstantCount - 1][1] = static_cast<float>(filteredSpecularSampleCount());
             scene[Viewport::sceneConstantCount - 1][2] = specularMipBias;
