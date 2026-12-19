@@ -13,21 +13,21 @@ def main(log):
     for run, row in enumerate(rows):
         assert int(row[1]) == run and row[2] == "0"
         values = np.fromfile(log.parent / f"exit-{run}-0.bin", "<f4")
-        pixels = values.size // 22
+        pixels = values.size // 28
         base = values[:7*pixels].reshape(-1, 7)
-        probes = values[7*pixels:].reshape(pixels, 15) / 32
+        probes = values[7*pixels:].reshape(pixels, 21) / 32
         data.append(np.hstack((base, probes)))
     a = np.array(data)
     assert np.isfinite(a).all()
     slot = a[0,:,6]
     valid = (slot >= 0) & (slot == a[:,:,6]).all(axis=0)
-    beauty, sss, direct, facet, boundary, extra, aligned = (
-        a[:,:,k:k+3].astype(float) for k in (0,3,7,10,13,16,19))
+    beauty, sss, direct, facet, boundary, extra, aligned, single, consecutive = (
+        a[:,:,k:k+3].astype(float) for k in (0,3,7,10,13,16,19,22,25))
     four = (direct + extra) / 4
     pair = np.stack((beauty, np.maximum(0, beauty - direct + four)), axis=1)
     save_pair(log.with_suffix(".png"), pair, exposure)
     shown = display(pair * exposure) * 255
-    print("group pixels mean1 mean4 sd1 sd4 ratio sdResidual firstFacet firstBoundary top0.1% alignedMean alignedVarianceShare boundaryVarianceShare display1 display4")
+    print("group pixels mean1 mean4 sd1 sd4 ratio sdResidual firstFacet firstBoundary top0.1% alignedMean alignedVarianceShare boundaryVarianceShare display1 display4 singleMean singleShare consecutiveMean consecutiveShare")
     for name, use in [("all", valid)] + [(f"row{i}",valid & (slot//4 == i)) for i in range(3)] + [
             (f"slot{i}",valid & (slot == i)) for i in range(12)]:
         def sd(x):
@@ -49,7 +49,8 @@ def main(log):
         print(name, use.sum(), *(round(v,6) for v in (
             mean(direct), mean(four), sd(direct), sd(four), sd(four)/sd(direct),
             sd(sss-direct), mean(facet)/mean(direct), mean(boundary)/mean(direct), tail,
-            mean(aligned)/mean(direct), share(aligned), share(boundary), *noise)))
+            mean(aligned)/mean(direct), share(aligned), share(boundary), *noise,
+            mean(single)/mean(direct), share(single), mean(consecutive)/mean(direct), share(consecutive))))
 
 
 if __name__ == "__main__":

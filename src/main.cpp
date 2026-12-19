@@ -2107,7 +2107,7 @@ bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p,
 
 #ifdef WALTZKIN_SSS_EXIT_TEST
 struct ExitProbe {
-    waltzkin::Vec3 direct{}, firstFacet{}, firstBoundary{}, extra{}, aligned{};
+    waltzkin::Vec3 direct{}, firstFacet{}, firstBoundary{}, extra{}, aligned{}, single{}, consecutive{};
 };
 thread_local ExitProbe* exitProbe = nullptr;
 #endif
@@ -2141,6 +2141,11 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
     constexpr int rouletteStart = 8;
 #endif
     constexpr float survival = 0.9f;
+#ifdef WALTZKIN_SSS_EXIT_TEST
+    // The counter is shared across paths. Measure deltas per channel and segment.
+    const unsigned initialHits=spherePath.volumeHits;
+    unsigned segmentHits=initialHits;
+#endif
     for (int boundary = 0; ; ++boundary) {
         bool checkBoundary = boundary >= rouletteStart;
 #ifdef WALTZKIN_COMPARE_SPHERES
@@ -2222,6 +2227,8 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
                 };
                 record(exitProbe->direct,weight);
                 if (boundary==1) record(exitProbe->firstBoundary,weight);
+                if (spherePath.volumeHits-initialHits==1) record(exitProbe->single,weight);
+                if (spherePath.volumeHits-segmentHits>=2) record(exitProbe->consecutive,weight);
                 const auto first=float(throughput*exitLight->firstDensity/
                     (relativeIor*relativeIor*sceneUnitLuminance*axialCosine));
                 record(exitProbe->firstFacet,first);
@@ -2251,6 +2258,9 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
         if (inside && medium) {
             // Orient the normal into the medium for the initial offset.
             if (transmit) normal = {-normal.x,-normal.y,-normal.z};
+#ifdef WALTZKIN_SSS_EXIT_TEST
+            segmentHits=spherePath.volumeHits;
+#endif
             if (!walkSubsurface(sphere,meanFreePath,position,normal,wi,attenuation,term,active,rng)) return;
             wo = {-wi.x,-wi.y,-wi.z};
             continue;

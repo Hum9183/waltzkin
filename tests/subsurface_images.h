@@ -24,7 +24,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
     static_assert(sizeof(Pixel)==7*sizeof(float));
     std::vector<Pixel> pixels(size*size);
     if (probe && !env.direct.enabled()) return false;
-    static_assert(sizeof(ExitProbe)==15*sizeof(float));
+    static_assert(sizeof(ExitProbe)==21*sizeof(float));
     std::vector<ExitProbe> probes(probe ? pixels.size() : 0);
     constexpr int spp=32;
     for (int run=0;run<runs;++run) for (int j=0;j<(probe?1:2);++j) {

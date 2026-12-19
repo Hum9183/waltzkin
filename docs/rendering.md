@@ -105,6 +105,8 @@ python tests/subsurface_exit.py build/exit.log
 
 ログと同じ場所にある `exit-系列番号-0.bin` を集計します。出力 PNG の左は通常の Beauty、右は SSS の出口だけを円盤4方向の平均に置換した Beauty です。計測専用の経路再生と記録を含むため、ログの時間を通常描画の性能比較には使えません。
 
+[散乱回数の内訳](research/subsurface.md#内部散乱から光源への接続)は、入射から対象の直接光評価までに体積散乱が1回だけの寄与（single）と、直前の境界から連続2回以上の寄与（consecutive）を示します。Mean は直接光の平均 Y に占める比、Share は直接光の分散に対する共分散の比です。計測データを1画素22から28個の float に変更したので、旧データは再生成してください。
+
 ## 調査記録
 
 - [Stanford Dragon の検証](research/dragon.md) — 形状検査、白色炉、解析球との比較、Cycles・Mitsuba との Glass、Green Glass、Rough Glass の比較。モデルは同梱していません。旧 Arnold 保存画像は[Dragon の向き](research/dragon.md#maya-の形状の向き)が異なるため材質比較から除外しました。[Kick での比較](research/dragon.md#kick-での比較)では、Chromium の輝度差を光路別に測り、導体フレネル式の影響を調べました。
