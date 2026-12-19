@@ -80,7 +80,7 @@ CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています�
 
 ## TODO
 
-- [ ] Arnold と Waltzkin の背景およびクローム反射の鮮明さの差を切り分ける。BNS Cafe を同じ HDRI・カメラ・900×900 で比較し、Arnold のピクセルフィルター（Gaussian / Box）と HDRI の mip bias を一つずつ変更する。背景とクロームの Indirect Specular を同じ条件で再測定する。予備計測では Arnold の背景の輝度勾配が3領域で14〜25%小さく、単体 Arnold では Box のほうが Gaussian より細部がシャープだった。
+- [x] [Arnold と Waltzkin の背景とクロームの鮮明さを比較](research/arnold-sharpness.md)（2026-12-19）。BNS Cafe の Box で背景の平均勾配差は0.2%以内。クロームの細部には差が残る。
 - [x] [Stochastic SSR と Hit Lighting](research/dragon.md#stochastic-ssr-と-hit-lighting) の CPU 検証（2026-12-18）。金の Dragon で交点の直接光を再評価して画面色参照と比較した。
 - [x] [少数レイの静止画比較](research/dragon.md#少数レイでの自己反射)（2026-12-18）。2本×8フレーム相当の蓄積と空間フィルターを評価した。
 - [x] [自己反射の GPU 予算と開発機の基準値](research/ps5-performance.md)を設定（2026-12-18）。通常版 PS5、内部1080p・60 fps を想定し、追加時間の P95 を1.00 ms 以内とする設計目標。
