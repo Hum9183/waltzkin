@@ -27,6 +27,8 @@ struct Material {
     std::optional<ConductorIor> conductor{};
     float transmission = 0.0f;        // [0, 1].
     bool thinWalled = false;         // Sheet in the same medium on both sides.
+    float meanFreePath = 0.f;        // Positive for homogeneous, isotropic subsurface media.
+    Vec3 scatteringAlbedo{};         // Single-scattering albedo, not surface reflectance.
     Vec3 absorption{};                // Beer-Lambert coefficients per scene unit, or per sheet thickness.
 };
 

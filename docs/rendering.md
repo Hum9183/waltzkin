@@ -57,6 +57,10 @@ CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています�
 
 [移行前後の画像比較](research/d3d12.md)を参照してください。旧 D3D11 版の GPU 時間は過去の計測として残しています。
 
+## 表面下散乱の検証
+
+[均質媒質の Random Walk](research/subsurface.md) は、GGX 境界の間で自由行程と散乱方向をサンプリングします。下記の `glass_furnace.cmd` で無散乱透過率、出射点の移動、RGB 吸収、白色炉での収支を確認できます。
+
 ## ガラスの検証
 
 [Thin Dielectric](research/thin-dielectric.md) は平行な二つの境界を1枚の面で扱います。滑面は内部反射を解析的に合算し、粗面は表裏を独立な GGX 界面として Smith Random Walk で追跡します。色付き薄板では板厚を単位として、内部を通るたびに Beer–Lambert 吸収を適用します。[Arnold・Mitsuba・Cycles との比較](research/thin-dielectric.md#4レンダラーでの比較)では単一面と実厚のある平板を区別しています。下記のテストでは表裏の反射率、透過率、出射方向、滑面越しの直接光と粗面での透過方向の広がりを確認します。

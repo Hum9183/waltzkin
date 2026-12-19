@@ -1,0 +1,16 @@
+{
+  "materials": {
+    "neutral-06-50": {"name": "Neutral MFP 0.06", "baseColor": [0.96, 0.96, 0.96], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.06, "albedo": [0.96, 0.96, 0.96]}},
+    "warm-06-50": {"name": "Warm MFP 0.06", "baseColor": [0.985, 0.91, 0.77], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.06, "albedo": [0.985, 0.91, 0.77]}},
+    "green-06-50": {"name": "Green MFP 0.06", "baseColor": [0.75, 0.98, 0.82], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.06, "albedo": [0.75, 0.98, 0.82]}},
+    "blue-06-50": {"name": "Blue MFP 0.06", "baseColor": [0.72, 0.88, 0.985], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.06, "albedo": [0.72, 0.88, 0.985]}},
+    "neutral-18-50": {"name": "Neutral MFP 0.18", "baseColor": [0.96, 0.96, 0.96], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.18, "albedo": [0.96, 0.96, 0.96]}},
+    "warm-18-50": {"name": "Warm MFP 0.18", "baseColor": [0.985, 0.91, 0.77], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.18, "albedo": [0.985, 0.91, 0.77]}},
+    "green-18-50": {"name": "Green MFP 0.18", "baseColor": [0.75, 0.98, 0.82], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.18, "albedo": [0.75, 0.98, 0.82]}},
+    "blue-18-50": {"name": "Blue MFP 0.18", "baseColor": [0.72, 0.88, 0.985], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.18, "albedo": [0.72, 0.88, 0.985]}},
+    "neutral-54-50": {"name": "Neutral MFP 0.54", "baseColor": [0.96, 0.96, 0.96], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.54, "albedo": [0.96, 0.96, 0.96]}},
+    "warm-54-50": {"name": "Warm MFP 0.54", "baseColor": [0.985, 0.91, 0.77], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.54, "albedo": [0.985, 0.91, 0.77]}},
+    "green-54-50": {"name": "Green MFP 0.54", "baseColor": [0.75, 0.98, 0.82], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.54, "albedo": [0.75, 0.98, 0.82]}},
+    "blue-54-50": {"name": "Blue MFP 0.54", "baseColor": [0.72, 0.88, 0.985], "roughness": 0.5, "ior": 1.4, "subsurface": {"meanFreePath": 0.54, "albedo": [0.72, 0.88, 0.985]}}
+  }
+}

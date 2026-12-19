@@ -52,7 +52,9 @@ HDRIの変換結果、ラスタ用の事前積分済み環境光、BRDF LUTは `
 
 まず **Standard** で **Renderer → Raster preview** を切り替え、次に **Debug** で Specular の Indirect だけを残すと、環境光の近似による差を確認できます。
 
-**Renderer → Models** で Spheres、Sheet またはユーザーモデルを選ぶと初期材質が自動適用されます。Spheres は **Materials → Preset** で Standard、Metal、Glass、Colored Glass を切り替えられます。候補が1つのモデルでも Preset 欄は残り、選択中の名前をグレーアウトして表示します。照明は **Lighting** で選びます。起動中はモデルごとに選択中のプリセットを記憶します。材質変更で集積をリセットし、メッシュと BVH は再利用します。12球の既定の **Standard** は白・灰・黒・クローム、**Metal** は金・銀・銅・クロムです。この2種類の粗さは上から 0.1、0.5、0.9 です。Metal の色は実測データから算出しています。
+**Renderer → Models** で Spheres、Sheet またはユーザーモデルを選ぶと初期材質が自動適用されます。Spheres は **Materials → Preset** で Standard、Metal、Glass、Colored Glass、Subsurface を切り替えられます。候補が1つのモデルでも Preset 欄は残り、選択中の名前をグレーアウトして表示します。照明は **Lighting** で選びます。起動中はモデルごとに選択中のプリセットを記憶します。材質変更で集積をリセットし、メッシュと BVH は再利用します。12球の既定の **Standard** は白・灰・黒・クローム、**Metal** は金・銀・銅・クロムです。この2種類の粗さは上から 0.1、0.5、0.9 です。Metal の色は実測データから算出しています。
+
+**Spheres → Subsurface** は左から Neutral、Warm、Green、Blue、上から平均自由行程（MFP）0.06、0.18、0.54 です。球の直径は1.44、IOR は1.4、粗さは0.5です。**Debug → Subsurface** で内部散乱した光を、**Transmission** で内部散乱せずに出た光を確認できます。**Inter-object bounces** がオフでも物体内部の散乱は続きます。ラスタでは不透明な代替表示になります。
 
 CPU パストレで **Sheet** を選ぶと、平面に Thin Glass が適用されます。**Materials → Preset** で Thin Glass（無色）と Green Thin Glass（緑）をそれぞれ Roughness 0、0.1、0.25、0.5 から選べます。0 では背景が直進透過し、粗面では表裏で散乱してぼけます。Debug の **Transmission** で透過光を確認できます。反射は **Indirect Specular** に入り、粗面で指向性ライトを直接反射する単一散乱分は **Direct Specular** に入ります。板越しに別の物体を見るには **Inter-object bounces** をオンにしてください。
 
@@ -69,11 +71,11 @@ CPU パストレで **Sheet** を選ぶと、平面に Thin Glass が適用さ�
 - **Metal → Fresnel** が Schlick のとき、一次面の Direct Specular は Schlick、反射経路は複素 IOR の厳密式です。Belcour のときは両方に Belcour を使います。
 - 粗さ0.35以上は縦横各1/2（上限960×540）で各探索点から16経路を追い、同じフレーム内で深度・法線・粗さに応じて平滑化します。粗さ0.35を超えると自己反射の平滑化範囲を11×11点から最大19×19点へ広げます。移動時のムラが減る一方、細い映り込みは柔らかくなります。反射が環境へ抜けるときは、最後の反射方向の確率密度と粗さ、HDRI 上の緯度からミップを選びます。前フレームの反射や停止後の集積は使いません。
 - `control.ps1 expensive 1` で有効、`expensive 0` で無効にします。`status` の `expensive` は適用状態、`reflectionGrid` は探索解像度を示します。
-- **Path Tracing** の **Sample limits** で **Camera AA** を4・16・64本から選べます。既定は4本です。ピクセルを格子状に分け、集積パスごとに各区画内のカメラレイの位置を変えます。総 spp の既定値は Direct Diffuse が16、Direct Specular が32、Indirect Diffuse・Indirect Specular・Transmission が各256です。16〜4096 sppを2倍刻みで選べます。総 spp をカメラレイに分配するため、64本を選ぶと各成分の下限は64 sppになります。**Inter-object bounces** は既定でオフです。
+- **Path Tracing** の **Sample limits** で **Camera AA** を4・16・64本から選べます。既定は4本です。ピクセルを格子状に分け、集積パスごとに各区画内のカメラレイの位置を変えます。総 spp の既定値は Direct Diffuse が16、Direct Specular が32、Indirect Diffuse・Indirect Specular・Transmission・Subsurface が各256です。16〜4096 sppを2倍刻みで選べます。総 spp をカメラレイに分配するため、64本を選ぶと各成分の下限は64 sppになります。**Inter-object bounces** は既定でオフです。
 - パストレ中に視点を動かすと、新しい視点の低解像度プレビューが表示されます。Skybox は操作中も GPU で表示領域の解像度で描画します。操作を止めると、球を外れたカメラレイの方向から Skybox の色を読み、球と同じカメラ AA で集積します。Skybox の表示切り替えには既存の集積を使います。
 - 静止時の Skybox は、画面の1ピクセルが覆う HDRI の範囲を使って、拡大時はバイキュービック、縮小時はバイリニアと mip 間補間で読みます。mip bias は 0 です。
 - **Post Process** の **Exposure** と **Soft Clip** は、見出しのチェックボックスで適用を切り替えます。Soft Clip は既定でオン、Knee は 0.8 です。**Camera EV**、**Stops**、**Multiplier** は同じ露出を連動して編集する欄です。**Reset** で現在の環境の基準露出と Soft Clip の既定値に戻します。
-- **Debug** では Diffuse と Specular の適用をそれぞれ切り替え、展開すると Direct と Indirect を個別に選べます。親をオフにすると子の設定を保持したままグレーアウトします。パストレでは Transmission も個別に表示できます。Direct Specular では D（微小面法線分布）、F（フレネル）、V（可視性）も確認できます。Post Process と Debug の変更では既存の集積を使います。
+- **Debug** では Diffuse と Specular の適用をそれぞれ切り替え、展開すると Direct と Indirect を個別に選べます。親をオフにすると子の設定を保持したままグレーアウトします。パストレでは Transmission と Subsurface も個別に表示できます。Direct Specular では D（微小面法線分布）、F（フレネル）、V（可視性）も確認できます。Post Process と Debug の変更では既存の集積を使います。
 
 - **Path Tracing → Metal → Fresnel** は不透明な金属の角度ごとの反射率を切り替えます。既定の **Exact** は複素屈折角を考慮します。**Approximate (Arnold-like)** は [Kick で測ったクロームの反射率](research/dragon.md#導体フレネルの切り分け)に近い簡略式です。どちらも同じ材質の複素 IOR を使います。標準設定と簡略式を比較するときは次の多重散乱設定を固定してください。
 - **Path Tracing → Metal → Multiple scattering** は不透明な金属の Direct / Indirect Specular に適用されます。既定は **Kulla-Conty** です。**Smith random walk** は GGX の単一散乱を解析的に評価し、微小面での2回目以降の反射を確率的に積分します。低 spp では輝点が残る場合があります。**Approximate (Arnold-like)** は白い edgeTint で測定した[比較用の経験式](research/dragon.md#金属補償項の一般化)です。相反性を満たしません。Fresnel は独立に選べます。検証時の簡略式と補償項を組み合わせるには両方を Approximate にします。球同士の反射設定とは独立です。ラスタとガラスの散乱モデルは変わりません。
@@ -185,9 +187,9 @@ Waltzkinのウィンドウを開いた状態で、リポジトリのルートか
 .\control.ps1 samples '2 128'
 ```
 
-`mask` は16進数で、`0x01` は Direct Diffuse、`0x02` は Direct Specular、`0x04` は Indirect Diffuse、`0x08` は Indirect Specular、`0x10` は Transmission です。全成分は `0x1F` です。変更はパネルにも反映されます。コマンドは一つずつ実行し、応答を待ちます。
+`mask` は16進数で、`0x01` は Direct Diffuse、`0x02` は Direct Specular、`0x04` は Indirect Diffuse、`0x08` は Indirect Specular、`0x10` は Transmission、`0x20` は Subsurface です。全成分は `0x3F` です。変更はパネルにも反映されます。コマンドは一つずつ実行し、応答を待ちます。
 
-`samples` の引数は成分番号と上限を空白で区切った文字列です。成分番号は上の表記順に0〜4で、Transmission は4です。上の例では Indirect Diffuse の上限を128 sppに設定します。
+`samples` の引数は成分番号と上限を空白で区切った文字列です。成分番号は上の表記順に0〜5で、Transmission は4、Subsurface は5です。上の例では Indirect Diffuse の上限を128 sppに設定します。
 
 `capture` は描画ウィンドウの画像を `build/viewport.bmp` に上書き保存します。CPUパストレでは引数で最低サンプル数を指定できます。コマンドと応答も `build/` 内だけでやり取りします。
 

@@ -8,7 +8,7 @@
 
 `defaultMaterialPreset` に初期プリセット ID を指定できます。省略時は各要素の初期材質が Default（予約 ID `default`）になります。単一材質のモデルでは `materialPresets` 自体を省略できます。組み込みモデルを変更せず独自プリセットを追加する場合は、モデル JSON をユーザーモデル用フォルダに別のファイル名でコピーします。
 
-材質定義は [不透明な誘電体](../assets/builtin/materials/dielectric.json)、[金属](../assets/builtin/materials/metal.json)、[ガラス](../assets/builtin/materials/glass.json) に分類しています。プリセット ID は `standard`、`metal`、`glass`、`colored_glass` です。モデル直下に材質定義や割り当て配列は置けません。
+材質定義は [不透明な誘電体](../assets/builtin/materials/dielectric.json)、[金属](../assets/builtin/materials/metal.json)、[ガラス](../assets/builtin/materials/glass.json)、[表面下散乱](../assets/builtin/materials/subsurface.json) に分類しています。プリセット ID は `standard`、`metal`、`glass`、`colored_glass`、`subsurface` です。モデル直下に材質定義や割り当て配列は置けません。
 
 材質 ID は `ファイル名（拡張子なし）.材質キー` です。例えば `glass.json` の `materials` 内の `green-0` は `glass.green-0` で参照します。異なるファイルで同じキーを使えます。組み込みとユーザーでファイル名は重複できません。ファイル名の本体とキーには空白、ピリオド、カンマを使えません。Override All と Assignments では、分類にカーソルを合わせると Windows のサブメニューが横に開きます。現在の材質にはチェックが付きます。メニューを開いている間は背面の設定項目のホバーを無効にします。
 
@@ -45,6 +45,20 @@
 ```
 
 CPU パストレーサーでは球内を進む各区間の弦長を直接求め、自己交差回避用のずれが吸収距離に入らないようにしています。Colored Glass は透過材質の吸収を比較するパストレ用のセットです。緑、琥珀、青、赤の順に並び、IOR は 1.5 です。色は比較用の例で、実測値ではありません。
+
+表面下散乱は閉じた単一の均質な物体に指定します。次の例は組み込み Warm の中段です。
+
+```json
+{
+  "name": "Warm MFP 0.18",
+  "baseColor": [0.985, 0.91, 0.77],
+  "roughness": 0.5,
+  "ior": 1.4,
+  "subsurface": {"meanFreePath": 0.18, "albedo": [0.985, 0.91, 0.77]}
+}
+```
+
+`meanFreePath` は衝突までの平均距離（シーン単位、0.0001〜10000、RGB 共通）、`albedo` は1回の衝突後に散乱として残る割合（リニア RGB、各0〜1）です。最終的な拡散反射率とは異なります。`baseColor` はラスタ代替表示に使います。`metallic`、`transmission` は0、`thinWalled` は false にします。吸収は albedo に含め、ガラスの吸収指定は併用できません。共有 JSON を読む外部ツールでの SSS 対応は未確認です。
 
 [Sheet](../assets/builtin/models/sheet.json) は1枚の面に無色と緑の薄板（例 `glass.thin-10`、`glass.thin-green-10`）をプリセットで割り当てます。CPU パストレで薄板を指定するには `"thinWalled": true`（既定は false）、`roughness` 0〜1、`transmission` 1、`metallic` 0 を使います。薄板の `transmissionColor` は表面反射を除き、内部を垂直に1回通るときのリニア RGB 透過率（各成分0〜1、省略時は白）です。板厚を単位にするので `transmissionDepth` は指定できません。表裏を別々にモデリングすると板2枚として計算されます。
 

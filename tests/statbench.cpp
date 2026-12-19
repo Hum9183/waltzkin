@@ -103,13 +103,13 @@ std::vector<ViewportPixel> statistical(const std::vector<Accumulator>& pixels,
 // Cycle the short Direct sequences across camera blocks for the test statistic
 // only. This preserves their mean but does not create independent samples.
 struct Half {
-    waltzkin::Vec3 terms[5]{};
+    waltzkin::Vec3 terms[componentCount]{};
     float features[5]{}; // coverage (white albedo), normal, depth
 };
 
 struct RegularPixel {
     Half halves[2]{};
-    waltzkin::Vec3 sums[5]{};
+    waltzkin::Vec3 sums[componentCount]{};
     waltzkin::Vec3 diffuse[4]{}, specular[8]{};
 
     void sample(Accumulator& p, int i, int run, int start, int count, const Camera& camera,
@@ -145,7 +145,7 @@ struct RegularPixel {
                 }
                 const int k = done/4+a;
                 waltzkin::Vec3 rgb{};
-                for (int j = 0; j < 5; ++j) {
+                for (unsigned j = 0; j < componentCount; ++j) {
                     auto value = block.terms[j];
                     half.terms[j].x += value.x;
                     half.terms[j].y += value.y;
@@ -173,7 +173,7 @@ struct RegularPixel {
 
     ViewportPixel beauty(int count, int hits) const {
         ViewportPixel out{};
-        for (int j = 0; j < 5; ++j) {
+        for (unsigned j = 0; j < componentCount; ++j) {
             int n = std::min(count,sampleLimits[j]);
             out.red += sums[j].x/n;
             out.green += sums[j].y/n;
@@ -190,7 +190,7 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
     const bool regular = argc == 8;
-    if (regular && (cameraAaSamples != 4 || sampleLimits != SampleLimits{16,32,256,256,256})) return 6;
+    if (regular && (cameraAaSamples != 4 || sampleLimits != SampleLimits{16,32,256,256,256,256})) return 6;
     int size = _wtoi(argv[4]), runs = _wtoi(argv[5]);
     std::wstring mode(argv[6]);
     if (size <= 0 || size > 4096 || runs < 1 || (mode != L"glass" && mode != L"opaque")) return 1;
@@ -268,7 +268,7 @@ int wmain(int argc, wchar_t** argv) {
                 for (const auto& pixel : state) {
                     for (const auto& half : pixel.halves) {
                         float row[8]{};
-                        for (int j = 0; j < 5; ++j) {
+                        for (unsigned j = 0; j < componentCount; ++j) {
                             int n = std::min(count,sampleLimits[j])/2;
                             row[0] += half.terms[j].x/n;
                             row[1] += half.terms[j].y/n;

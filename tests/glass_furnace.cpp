@@ -221,14 +221,80 @@ bool checkTintedSheet(EnvironmentLighting& env)
     return true;
 }
 
+bool checkSubsurface(const EnvironmentLighting& env)
+{
+    auto model = readAssetSet("../assets/builtin/models/spheres.json");
+    if (!model || !selectPreset(*model,"subsurface")) return false;
+    for (const auto& obj : *model->spheres)
+        if (!(obj.material.meanFreePath > 0) || obj.material.thinWalled) return false;
+
+    Sphere s{{},1,{}};
+    auto& m = s.material;
+    m.meanFreePath = 1;
+    m.ior = 1;
+    m.scatteringAlbedo = {1,1,1};
+    const waltzkin::Vec3 n{0,0,1};
+    std::uint32_t rng = 1618;
+    const auto eval = [&](unsigned active) {
+        return traceSurface(env,{},n,n,n,n,s,false,2,rng,false,true,
+                            MetalScattering::KullaConty,false,active);
+    };
+    constexpr int count = 131072;
+    double straight = 0, scattered = 0, isolated = 0;
+    int displaced = 0;
+    for (int i=0; i<count; ++i) {
+        const auto l = eval(allLightingComponents);
+        straight += l.terms[transmissionTerm].x;
+        scattered += l.terms[subsurfaceTerm].x;
+        if (std::abs(l.sum(allLightingComponents).x-1) > 1.e-5f) return false;
+        const auto only = eval(subsurfaceComponent);
+        isolated += only.terms[subsurfaceTerm].x;
+        if (only.terms[transmissionTerm].x != 0) return false;
+
+        auto p=n;
+        waltzkin::Vec3 inward{0,0,-1}, wi=inward, w{1,1,1};
+        unsigned term = transmissionTerm;
+        if (!walkSubsurface(s,p,inward,wi,w,term,allLightingComponents,rng) ||
+            std::abs(dot(p,p)-1) > 1.e-5f || dot(inward,wi) >= 0) return false;
+        if (term == subsurfaceTerm && p.x*p.x+p.y*p.y > .01f) ++displaced;
+    }
+    const double expected = std::exp(-2.);
+    std::printf("SSS straight %.6f scattered %.6f isolated %.6f displaced %.6f\n",
+                straight/count,scattered/count,isolated/count,double(displaced)/count);
+    if (!(std::abs(straight/count-expected)<.005 && std::abs(scattered/count+expected-1)<.005 &&
+          std::abs(isolated/count+expected-1)<.005 && displaced > count/2)) return false;
+
+    m.scatteringAlbedo = {1,.5f,0};
+    double green = 0;
+    for (int i=0; i<count; ++i) {
+        const auto rgb = eval(allLightingComponents).terms[subsurfaceTerm];
+        if (!(rgb.x >= rgb.y && rgb.z == 0)) return false;
+        green += rgb.y;
+    }
+    if (!(green>0 && green<scattered)) return false;
+    m.ior = 1.4f;
+    m.scatteringAlbedo = {1,1,1};
+    m.meanFreePath = .25f;
+    double sum = 0, squares = 0;
+    for (int i=0; i<count; ++i) {
+        const double energy = eval(allLightingComponents).sum(allLightingComponents).x;
+        sum += energy;
+        squares += energy*energy;
+    }
+    const double mean = sum/count, se = std::sqrt(std::max(0.,squares/count-mean*mean)/count);
+    std::printf("SSS rough furnace %.6f SE %.6f\n",mean,se);
+    return std::abs(mean-1)<.001+5*se && std::abs(mean-1)<.01;
+}
+
 bool checkAbsorption(const EnvironmentLighting& env)
 {
     if (!loadMaterials("../assets/builtin/materials/dielectric.json") ||
         !loadMaterials("../assets/builtin/materials/metal.json") ||
-        !loadMaterials("../assets/builtin/materials/glass.json")) return false;
+        !loadMaterials("../assets/builtin/materials/glass.json") ||
+        !loadMaterials("../assets/builtin/materials/subsurface.json")) return false;
     auto model = readAssetSet("../assets/builtin/models/spheres.json");
     if (!model || model->spheres->size() != 12) return false;
-    if (model->preset().id != "standard" || model->presets.size() != 4 ||
+    if (model->preset().id != "standard" || model->presets.size() != 5 ||
         !selectPreset(*model, "metal") || !selectPreset(*model, "glass") ||
         !selectPreset(*model, "colored_glass")) return false;
     // Linear transmittance at one scene unit, in preset column order.
@@ -367,6 +433,10 @@ int main()
     if (!loaded) return 2;
     if (!checkAbsorption(env)) {
         std::puts("Colored Glass absorption failed");
+        return 1;
+    }
+    if (!checkSubsurface(env)) {
+        std::puts("Subsurface failed");
         return 1;
     }
     if (!checkThinSheet(env) || !checkRoughSheet(env) || !checkTintedSheet(env)) {

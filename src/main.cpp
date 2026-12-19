@@ -262,9 +262,12 @@ constexpr bool defaultSoftClip = true;
 bool softClip = defaultSoftClip;
 constexpr unsigned transmissionTerm = 4;
 constexpr unsigned transmissionComponent = 1u << transmissionTerm;
-constexpr unsigned allLightingComponents = 0xFu | transmissionComponent;
-using SampleLimits = std::array<int, transmissionTerm + 1>;
-SampleLimits sampleLimits{16, 32, 256, 256, 256};
+constexpr unsigned subsurfaceTerm = 5;
+constexpr unsigned subsurfaceComponent = 1u << subsurfaceTerm;
+constexpr unsigned componentCount = subsurfaceTerm + 1;
+constexpr unsigned allLightingComponents = (1u << componentCount) - 1u;
+using SampleLimits = std::array<int, componentCount>;
+SampleLimits sampleLimits{16, 32, 256, 256, 256, 256};
 constexpr int cameraAaOptions[]{4, 16, 64};
 int cameraAaSamples = cameraAaOptions[0];
 int targetSamples = 256;
@@ -300,7 +303,7 @@ unsigned visibleLightingComponents()
 {
     const unsigned enabledGroups = (diffuseEnabled ? diffuseComponents : 0u)
                                  | (specularEnabled ? specularComponents : 0u)
-                                 | (renderMode == RenderMode::PathTracing ? transmissionComponent : 0u);
+                                 | (renderMode == RenderMode::PathTracing ? (transmissionComponent | subsurfaceComponent) : 0u);
     return lightingComponents & enabledGroups;
 }
 
@@ -1278,6 +1281,15 @@ waltzkin::Material readMaterial(const jsonApi::JsonObject& definition, double ro
         };
         material.absorption = {absorption(color.x), absorption(color.y), absorption(color.z)};
     }
+    if (definition.HasKey(L"subsurface")) {
+        if (material.thinWalled || transmission != 0 || metallic != 0)
+            throw winrt::hresult_invalid_argument();
+        const auto medium = definition.GetNamedObject(L"subsurface");
+        const double distance = medium.GetNamedNumber(L"meanFreePath");
+        if (!(distance >= 0.0001 && distance <= 10000)) throw winrt::hresult_invalid_argument();
+        material.meanFreePath = static_cast<float>(distance);
+        material.scatteringAlbedo = readVector(medium.GetNamedArray(L"albedo"), 0, 1);
+    }
     material.baseColor = readVector(definition.GetNamedArray(L"baseColor"), 0, 1);
     if (metallic > 0) {
         const auto edgeTint = definition.HasKey(L"edgeTint")
@@ -1668,7 +1680,7 @@ unsigned directSpecularDebugMask()
 }
 
 struct Lighting {
-    std::array<waltzkin::Vec3, transmissionTerm + 1> terms{};
+    std::array<waltzkin::Vec3, componentCount> terms{};
     // D on/off times four visibility variants, with Fresnel debug components.
     std::array<waltzkin::Vec3, 8> directSpecular{};
     std::array<waltzkin::Vec3, 8> directSpecularF0{};
@@ -2003,11 +2015,63 @@ Lighting traceThinSheet(const EnvironmentLighting& lighting, const std::vector<S
     return result;
 }
 
+// Walk a closed homogeneous medium until the next boundary. Sampling the
+// extinction distance already accounts for transmittance on each segment.
+bool walkSubsurface(const Sphere& object, waltzkin::Vec3& p, waltzkin::Vec3& n,
+                    waltzkin::Vec3& wi, waltzkin::Vec3& weight, unsigned& term,
+                    unsigned active, std::uint32_t& rng)
+{
+    const auto& m = object.material;
+    const float bias = object.radius * 1.e-6f;
+    if (object.mesh) {
+        p = {p.x + bias*n.x, p.y + bias*n.y, p.z + bias*n.z};
+    }
+    for (unsigned step = 0; ; ++step) {
+        // Keep very optically thick, nearly conservative media interruptible
+        // in practice. Compensate surviving paths rather than truncating them.
+        if (step >= 128 && step % 64 == 0) {
+            if (random01(rng) >= .9f) return false;
+            weight = {weight.x/.9f, weight.y/.9f, weight.z/.9f};
+        }
+        float distance = std::numeric_limits<float>::infinity();
+        if (object.mesh) {
+            if (!object.mesh->intersect(p,wi,distance,n)) return false;
+        } else {
+            // Always use the far root, even if roundoff places p just outside.
+            const waltzkin::Vec3 v{p.x-object.center.x,p.y-object.center.y,p.z-object.center.z};
+            const float b = dot(v,wi);
+            distance = -b + std::sqrt(std::max(0.f,b*b + object.radius*object.radius - dot(v,v)));
+            if (distance <= 0) return false;
+        }
+        const float flight = -m.meanFreePath * std::log(1.f - random01(rng));
+        const float t = std::min(flight,distance);
+        p = {p.x + t*wi.x, p.y + t*wi.y, p.z + t*wi.z};
+        if (flight >= distance) {
+            if (!object.mesh)
+                n = unitVector({object.center.x-p.x,object.center.y-p.y,object.center.z-p.z});
+            return true;
+        }
+        if (!(active & subsurfaceComponent)) return false;
+        term = subsurfaceTerm;
+        weight = product(weight,m.scatteringAlbedo);
+        const float peak = std::max({weight.x,weight.y,weight.z});
+        if (peak < .2f) {
+            if (random01(rng) >= peak) return false;
+            weight = {weight.x/peak,weight.y/peak,weight.z/peak};
+        }
+        const float z = 2.f*random01(rng)-1.f;
+        const float radius = std::sqrt(std::max(0.f,1.f-z*z));
+        const float phi = 2.f*pi*random01(rng);
+        wi = {radius*std::cos(phi),radius*std::sin(phi),z};
+    }
+}
+
 void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
                                      waltzkin::Vec3 position, waltzkin::Vec3 normal, waltzkin::Vec3 wo,
                                      const Sphere& sphere, int depth, std::uint32_t& rng,
                                      bool allowBounces, bool castShadows, MetalScattering scattering, unsigned active, Lighting& color)
 {
+    const bool medium = sphere.material.meanFreePath > 0;
     const bool sheet = sphere.material.thinWalled;
     const float offset = sheet ? sphere.radius * 1.e-6f : 0.0001f;
 #ifdef WALTZKIN_MESH_FURNACE
@@ -2077,14 +2141,22 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
         const bool transmit = scatter->transmitted;
         if (boundary == 0) {
             term = transmit ? transmissionTerm : 3;
-            if ((!sheet || !transmit) && !(active & (1u << term))) return;
+            const bool canScatter = medium && transmit && (active & subsurfaceComponent);
+            if ((!sheet || !transmit) && !canScatter && !(active & (1u << term))) return;
         }
         if (transmit) {
             // Only the net change of medium carries the radiance eta factor.
             throughput /= relativeIor * relativeIor;
             inside = !inside;
         }
-        const auto wi = scatter->direction;
+        auto wi = scatter->direction;
+        if (inside && medium) {
+            // Orient the normal into the medium for the initial offset.
+            if (transmit) normal = {-normal.x,-normal.y,-normal.z};
+            if (!walkSubsurface(sphere,position,normal,wi,attenuation,term,active,rng)) return;
+            wo = {-wi.x,-wi.y,-wi.z};
+            continue;
+        }
         if (inside && sheet) {
             // Independent GGX interfaces. Ignore lateral travel and reuse
             // the hit position. After a reflection the next face is opposite.
@@ -2169,8 +2241,8 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
     if (material.thinWalled && !roughDielectric(material))
         return traceThinSheet(lighting, spheres, sphere, position, geometric, wo, depth, rng,
                               allowBounces, castShadows, scattering, active, includeDisk);
-    const bool dielectricPath = material.transmission > 0.0f &&
-        (material.transmission == 1.0f || random01(rng) < material.transmission);
+    const bool dielectricPath = material.meanFreePath > 0 || (material.transmission > 0.0f &&
+        (material.transmission == 1.0f || random01(rng) < material.transmission));
     // Keep both sides of dielectric boundaries on the actual triangle.
     const auto normal = dielectricPath ? geometric : shading;
     if (dielectricPath) {
@@ -2236,7 +2308,7 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
     }
     if (depth == 0) return color;
     if (dielectricPath) {
-        if (active & (8u | transmissionComponent))
+        if (active & (8u | transmissionComponent | (material.meanFreePath > 0 ? subsurfaceComponent : 0u)))
             traceDielectric(lighting, spheres, position, normal, wo, sphere, depth,
                             rng, allowBounces, castShadows, scattering, active, color);
         return color;
@@ -2774,7 +2846,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 requestedShadowRevision = shadow;
                 const int samples = preview ? 2 : targetSamples;
                 if (!cached || cached->samples < samples) {
-                    nextJob = {&lighting, assets.spheres, preview ? SampleLimits{2,2,2,2,2} : sampleLimits, interObjectBounces,
+                    nextJob = {&lighting, assets.spheres, preview ? SampleLimits{2,2,2,2,2,2} : sampleLimits, interObjectBounces,
                                shadowsEnabled, camera, resolution, samples, preview ? 1 : cameraAaSamples,
                                revision, shadow, !preview, metalScattering};
                     pendingJob = true;
@@ -2889,8 +2961,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (!rasterSupported()) ImGui::TextWrapped("Raster preview supports up to 64 material slots.");
                 if (uploadFailure) ImGui::TextWrapped("Mesh upload failed. Using path tracing.");
                 if (raster && std::any_of(spheres.begin(), spheres.end(),
-                        [](const Sphere& s) { return s.material.transmission > 0; }))
-                    ImGui::TextWrapped("Transmission is unavailable in raster preview.");
+                        [](const Sphere& s) { return s.material.transmission > 0 || s.material.meanFreePath > 0; }))
+                    ImGui::TextWrapped("Raster preview omits transmission and subsurface scattering.");
                 bool shadows = shadowsEnabled;
                 if (ImGui::Checkbox("Shadows", &shadows)) setShadows(window, shadows);
                 ImGui::SameLine();
@@ -3063,7 +3135,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 const int limits[]{16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
                 const char* labels[]{"16","32","64","128","256","512","1024","2048","4096"};
                 const char* names[]{"Direct Diffuse spp", "Direct Specular spp",
-                                    "Indirect Diffuse spp", "Indirect Specular spp", "Transmission spp"};
+                                    "Indirect Diffuse spp", "Indirect Specular spp", "Transmission spp", "Subsurface spp"};
                 if (lookdevTreeNode(Section::sampleLimits, "Sample limits")) {
                     const char* aaLabels[]{"4", "16", "64"};
                     int aaIndex = static_cast<int>(std::find(std::begin(cameraAaOptions), std::end(cameraAaOptions),
@@ -3233,6 +3305,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 ImGui::BeginDisabled(raster);
                 ImGui::SetCursorPosX(ImGui::GetCursorPosX() + checkboxRowIndent);
                 ImGui::CheckboxFlags("Transmission", &lightingComponents, transmissionComponent);
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + checkboxRowIndent);
+                ImGui::CheckboxFlags("Subsurface", &lightingComponents, subsurfaceComponent);
                 ImGui::EndDisabled();
                 if (ImGui::Button("All")) {
                     lightingComponents = allLightingComponents;
@@ -3492,7 +3566,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             if (!automationImagePath.empty() && imageSaved) reply << " image=" << automationImagePath.filename().string();
             if (!raster && frame == displayed.get()) {
                 reply << " counts=" << frame->counts[0] << ',' << frame->counts[1]
-                      << ',' << frame->counts[2] << ',' << frame->counts[3] << ',' << frame->counts[transmissionTerm];
+                      << ',' << frame->counts[2] << ',' << frame->counts[3] << ',' << frame->counts[transmissionTerm] << ',' << frame->counts[subsurfaceTerm];
             }
             if (viewport.benchmarkRequested) {
                 if (viewport.benchmarkSaved) reply << " benchmark=gpu-benchmark.csv";
