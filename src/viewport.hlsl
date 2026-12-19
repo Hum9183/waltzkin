@@ -606,8 +606,20 @@ float4 tracePS(Vertex input) : SV_TARGET {
                     f *
                     specularReflectionScale(roughness, cosine, max(.001, dot(hn, -dir)), saturate(dot(hn, halfway))) *
                     cosine * directIlluminance.rgb;
+                // Evaluate the hit toward the source, using the same metal response as the primary surface.
+                float hitNv = saturate(dot(hn, -dir));
+                float4 hitLut = brdfLut.SampleLevel(lutSampler, float2(hitNv, roughness), 0);
+                float hitEnergy = saturate(hitLut.x + hitLut.y);
+                float3 tint = multiscatterTint(color, hitLut.w, 0);
+                float2 incident = brdfLut.SampleLevel(lutSampler, float2(cosine, clampedRoughness), 0).xy;
+                l += tint * multiscatterBrdf(saturate(incident.x + incident.y), hitEnergy, hitLut.w)
+                    * cosine * directIlluminance.rgb;
                 if ((uint(directIlluminance.w) & 32u) != 0)
                     l *= meshVisibility(cameraPosition.xyz - wo * length(p) + hi * dir, hn, cosine);
+                float smoothness = 1 - roughness * roughness;
+                float3 dominant = normalize(lerp(hn, reflect(dir, hn), smoothness * (sqrt(smoothness) + 1 - smoothness)));
+                l += sampleSpecularPrefilter(dominant, roughness * 8) * (color * hitLut.x + hitLut.y);
+                l += indirectDiffuse.SampleLevel(skySampler, skyUV(toEnvironment(hn)), 0).rgb * (1 - hitEnergy) * tint;
                 float weight = 2 * smithVisibility(nl, nv, alphaSquared) * nl * (nv + smithView);
                 return float4(min(l * weight * lerp(color, 1, schlickGrazing(vh)), 65504), 1);
             }
