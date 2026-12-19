@@ -567,7 +567,9 @@ float4 tracePS(Vertex input) : SV_TARGET {
     float t = 1.5 * pixelSize;
     float stepSize = pixelSize;
     float prev = t;
-    // Advance in view space, then bisect a candidate depth crossing.
+    bool behind = false;
+    // A ray can emerge from behind a foreground surface. Refine either
+    // crossing, then test the depth and facing of the sampled surface.
     [loop] for (int i = 0; i < 48; i++) {
         float3 q = p + t * d;
         if (q.z <= 0.01)
@@ -577,18 +579,21 @@ float4 tracePS(Vertex input) : SV_TARGET {
             break;
         int2 coord = int2(st * screenSize);
         float z = geom.Load(int3(coord, 0)).w;
-        if (z > 0 && q.z >= z && q.z - z < 2 * pixelSize + stepSize) {
+        bool wasBehind = behind;
+        behind = z > 0 && q.z >= z;
+        if (z > 0 && behind != wasBehind) {
             float lo = prev, hi = t;
             [unroll] for (int j = 0; j < 4; j++) {
                 float mid = .5 * (lo + hi);
                 float3 u = p + d * mid;
                 float2 xy = .5 + u.xy * float2(.5, -.5) / (rayScale * u.z);
                 float test = geom.Load(int3(int2(xy * screenSize), 0)).w;
-                if (test > 0 && u.z >= test)
+                if ((test > 0 && u.z >= test) != wasBehind)
                     hi = mid;
                 else
                     lo = mid;
             }
+            hi = wasBehind ? lo : hi;
             q = p + hi * d;
             st = .5 + q.xy * float2(.5, -.5) / (rayScale * q.z);
             float4 hit = geom.Load(int3(int2(st * screenSize), 0));
