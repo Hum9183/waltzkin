@@ -26,8 +26,8 @@ struct Material {
     float ior = 1.5f;
     std::optional<ConductorIor> conductor{};
     float transmission = 0.0f;        // [0, 1].
-    bool thinWalled = false;         // Lossless sheet in the same medium on both sides.
-    Vec3 absorption{};                // Beer-Lambert coefficients per scene unit.
+    bool thinWalled = false;         // Sheet in the same medium on both sides.
+    Vec3 absorption{};                // Beer-Lambert coefficients per scene unit, or per sheet thickness.
 };
 
 // For metals, edgeTint corresponds to Specular Color in Arnold Standard Surface.

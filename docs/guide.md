@@ -54,7 +54,7 @@ HDRIの変換結果、ラスタ用の事前積分済み環境光、BRDF LUTは `
 
 **Renderer → Models** で Spheres、Sheet またはユーザーモデルを選ぶと初期材質が自動適用されます。Spheres は **Materials → Preset** で Standard、Metal、Glass、Colored Glass を切り替えられます。候補が1つのモデルでも Preset 欄は残り、選択中の名前をグレーアウトして表示します。照明は **Lighting** で選びます。起動中はモデルごとに選択中のプリセットを記憶します。材質変更で集積をリセットし、メッシュと BVH は再利用します。12球の既定の **Standard** は白・灰・黒・クローム、**Metal** は金・銀・銅・クロムです。この2種類の粗さは上から 0.1、0.5、0.9 です。Metal の色は実測データから算出しています。
 
-CPU パストレで **Sheet** を選ぶと、平面に Thin Glass が適用されます。**Materials → Preset** で Roughness 0、0.25、0.5 を選べます。0 では背景が直進透過し、粗面では表裏で散乱してぼけます。Debug の **Transmission** で透過光を確認できます。反射は **Indirect Specular** に入り、粗面で指向性ライトを直接反射する単一散乱分は **Direct Specular** に入ります。板越しに別の物体を見るには **Inter-object bounces** をオンにしてください。
+CPU パストレで **Sheet** を選ぶと、平面に Thin Glass が適用されます。**Materials → Preset** で Thin Glass（無色）と Green Thin Glass（緑）をそれぞれ Roughness 0、0.25、0.5 から選べます。0 では背景が直進透過し、粗面では表裏で散乱してぼけます。Debug の **Transmission** で透過光を確認できます。反射は **Indirect Specular** に入り、粗面で指向性ライトを直接反射する単一散乱分は **Direct Specular** に入ります。板越しに別の物体を見るには **Inter-object bounces** をオンにしてください。
 
 **Renderer** の **Shadows** で、指向性ライトの影を切り替えます。既定はオンです。ラスタでは球同士の遮蔽を解析的に判定し、静的メッシュでは自己影とメッシュ間の影に Shadow Map を使います。間接光には影響しません。メッシュでも材質の割り当てを維持したまま描画方式を切り替えられます。ラスタでガラスを選ぶと透過を省いた不透明表示になります。
 

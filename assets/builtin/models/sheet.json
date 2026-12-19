@@ -4,7 +4,10 @@
   "materialPresets": {
     "smooth": {"name": "Thin Glass (Roughness 0)", "assignments": {"Default": "glass.thin-0"}},
     "rough25": {"name": "Thin Glass (Roughness 0.25)", "assignments": {"Default": "glass.thin-25"}},
-    "rough50": {"name": "Thin Glass (Roughness 0.5)", "assignments": {"Default": "glass.thin-50"}}
+    "rough50": {"name": "Thin Glass (Roughness 0.5)", "assignments": {"Default": "glass.thin-50"}},
+    "green_smooth": {"name": "Green Thin Glass (Roughness 0)", "assignments": {"Default": "glass.thin-green-0"}},
+    "green_rough25": {"name": "Green Thin Glass (Roughness 0.25)", "assignments": {"Default": "glass.thin-green-25"}},
+    "green_rough50": {"name": "Green Thin Glass (Roughness 0.5)", "assignments": {"Default": "glass.thin-green-50"}}
   },
   "meshes": [
     {

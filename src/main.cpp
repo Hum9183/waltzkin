@@ -1265,12 +1265,12 @@ waltzkin::Material readMaterial(const jsonApi::JsonObject& definition, double ro
     material.ior = static_cast<float>(ior);
     material.transmission = static_cast<float>(transmission);
     material.thinWalled = definition.HasKey(L"thinWalled") && definition.GetNamedBoolean(L"thinWalled");
-    if (material.thinWalled && (transmission != 1 ||
-        definition.HasKey(L"transmissionColor") || definition.HasKey(L"transmissionDepth")))
+    if (material.thinWalled && (transmission != 1 || definition.HasKey(L"transmissionDepth")))
         throw winrt::hresult_invalid_argument();
     if (definition.HasKey(L"transmissionColor") || definition.HasKey(L"transmissionDepth")) {
         const auto color = readVector(definition.GetNamedArray(L"transmissionColor"), 0, 1);
-        const double depth = definition.GetNamedNumber(L"transmissionDepth");
+        // A sheet uses its own thickness as the unit of absorption distance.
+        const double depth = material.thinWalled ? 1.0 : definition.GetNamedNumber(L"transmissionDepth");
         if (transmission == 0 || !(depth >= 0.0001 && depth <= 10000)) throw winrt::hresult_invalid_argument();
         const auto absorption = [depth](float channel) {
             return channel == 0 ? std::numeric_limits<float>::infinity()
@@ -1670,16 +1670,17 @@ unsigned directSpecularDebugMask()
 struct Lighting {
     std::array<waltzkin::Vec3, transmissionTerm + 1> terms{};
     // D on/off times four visibility variants, with Fresnel debug components.
-    std::array<float, 8> directSpecular{};
+    std::array<waltzkin::Vec3, 8> directSpecular{};
     std::array<waltzkin::Vec3, 8> directSpecularF0{};
     std::array<waltzkin::Vec3, 8> directSpecularF90{};
     float coverage = 0.0f; // Number of paths whose camera ray hit geometry.
 
     void add(const Lighting& other)
     {
-        for (std::size_t i = 0; i < directSpecular.size(); ++i)
-            directSpecular[i] += other.directSpecular[i];
-        for (std::size_t i = 0; i < directSpecularF0.size(); ++i) {
+        for (std::size_t i = 0; i < directSpecular.size(); ++i) {
+            directSpecular[i].x += other.directSpecular[i].x;
+            directSpecular[i].y += other.directSpecular[i].y;
+            directSpecular[i].z += other.directSpecular[i].z;
             directSpecularF0[i].x += other.directSpecularF0[i].x;
             directSpecularF0[i].y += other.directSpecularF0[i].y;
             directSpecularF0[i].z += other.directSpecularF0[i].z;
@@ -1704,8 +1705,7 @@ struct Lighting {
                 const unsigned index = (debug & 8u ? 4u : 0u) + visibility;
                 const unsigned fresnel = debug & 7u;
                 const auto grazing = (fresnel & 2u) ? directSpecularF90[index] : waltzkin::Vec3{};
-                const float unweightedBase = directSpecular[index];
-                const auto base = fresnel == 0 ? waltzkin::Vec3{unweightedBase, unweightedBase, unweightedBase}
+                const auto base = fresnel == 0 ? directSpecular[index]
                     : (fresnel & 1u) ? directSpecularF0[index] : waltzkin::Vec3{};
                 const auto lux = environments[activeEnvironment]->direct.illuminanceLux;
                 result.x += (base.x + grazing.x) * lux.x;
@@ -1917,27 +1917,67 @@ float thinReflectance(float cosine, float ior)
     return 2.f * f / (1.f + f);
 }
 
+waltzkin::Vec3 product(waltzkin::Vec3 a, waltzkin::Vec3 b)
+{
+    return {a.x*b.x, a.y*b.y, a.z*b.z};
+}
+
+bool hasEnergy(waltzkin::Vec3 rgb)
+{
+    return rgb.x > 0 || rgb.y > 0 || rgb.z > 0;
+}
+
+waltzkin::Vec3 beerLambert(waltzkin::Vec3 sigma, float distance)
+{
+    return {std::exp(-sigma.x*distance), std::exp(-sigma.y*distance), std::exp(-sigma.z*distance)};
+}
+
+struct SheetWeights {
+    waltzkin::Vec3 reflection, transmission;
+};
+
+SheetWeights smoothSheetWeights(float cosine, const waltzkin::Material& material)
+{
+    cosine = std::clamp(cosine, 0.f, 1.f);
+    const float ior = material.ior;
+    if (!hasEnergy(material.absorption)) {
+        const float r = thinReflectance(cosine, ior);
+        return {{r,r,r}, {1-r,1-r,1-r}};
+    }
+    const float f = waltzkin::dielectricFresnelValue(cosine, ior);
+    if (f >= 1) return {{1,1,1}, {}};
+    const float internalCosine = std::sqrt(std::max(0.f, (ior*ior - 1 + cosine*cosine)/(ior*ior)));
+    const auto a = beerLambert(material.absorption, 1.f/std::max(internalCosine, 1.e-8f));
+    // A round trip adds two reflections and two absorbing segments.
+    const auto through = [f](float channel) {
+        const float fa = f*channel;
+        return (1-f)*(1-f)*channel / ((1-fa)*(1+fa));
+    };
+    const waltzkin::Vec3 t{through(a.x), through(a.y), through(a.z)};
+    return {{f + f*a.x*t.x, f + f*a.y*t.y, f + f*a.z*t.z}, t};
+}
+
 bool roughDielectric(const waltzkin::Material& material)
 {
     return material.roughness > 0.01f && material.ior != 1.f;
 }
 
 // Straight visibility to the directional light, including transmission through sheets.
-float shadowTransmission(const std::vector<Sphere>& spheres, waltzkin::Vec3 origin, waltzkin::Vec3 direction)
+waltzkin::Vec3 shadowTransmission(const std::vector<Sphere>& spheres, waltzkin::Vec3 origin, waltzkin::Vec3 direction)
 {
-    float weight = 1;
+    waltzkin::Vec3 weight{1,1,1};
     waltzkin::Vec3 normal{}, position{};
     for (int layer = 0; layer <= 8; ++layer) {
         const auto* hit = intersectScene(spheres, origin, direction, normal, position);
         if (!hit) return weight;
         // Rough transmission has no straight delta. Its scattered paths
         // sample the disk at the sheet instead.
-        if (!hit->material.thinWalled || roughDielectric(hit->material)) return 0;
-        weight *= 1 - thinReflectance(-dot(direction, normal), hit->material.ior);
+        if (!hit->material.thinWalled || roughDielectric(hit->material)) return {};
+        weight = product(weight, smoothSheetWeights(-dot(direction, normal), hit->material).transmission);
         const float bias = hit->radius * 1.e-6f;
         origin = {position.x - bias*normal.x, position.y - bias*normal.y, position.z - bias*normal.z};
     }
-    return 0;
+    return {};
 }
 
 Lighting traceThinSheet(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
@@ -1948,18 +1988,18 @@ Lighting traceThinSheet(const EnvironmentLighting& lighting, const std::vector<S
     Lighting result{};
     if (depth == 0) return result;
     const float cosine = dot(n, wo);
-    const float r = thinReflectance(cosine, sphere.material.ior);
-    const auto add = [&](unsigned term, float weight, float side, waltzkin::Vec3 wi) {
-        if (!(active & (1u << term)) || weight <= 0) return;
+    const auto weights = smoothSheetWeights(cosine, sphere.material);
+    const auto add = [&](unsigned term, waltzkin::Vec3 weight, float side, waltzkin::Vec3 wi) {
+        if (!(active & (1u << term)) || !hasEnergy(weight)) return;
         const float bias = side * sphere.radius * 1.e-6f;
         const waltzkin::Vec3 origin{position.x + bias*n.x, position.y + bias*n.y, position.z + bias*n.z};
         const auto l = dielectricRadiance(lighting, spheres, sphere, origin, wi, depth, rng,
                                           allowBounces, castShadows, scattering, term == 3 || includeDisk);
-        result.terms[term] = {weight*l.x, weight*l.y, weight*l.z};
+        result.terms[term] = product(weight, l);
     };
     // Evaluate both delta lobes. No net change of medium or lateral displacement.
-    add(3, r, 1, {2*cosine*n.x - wo.x, 2*cosine*n.y - wo.y, 2*cosine*n.z - wo.z});
-    add(transmissionTerm, 1-r, -1, {-wo.x, -wo.y, -wo.z});
+    add(3, weights.reflection, 1, {2*cosine*n.x - wo.x, 2*cosine*n.y - wo.y, 2*cosine*n.z - wo.z});
+    add(transmissionTerm, weights.transmission, -1, {-wo.x, -wo.y, -wo.z});
     return result;
 }
 
@@ -2009,7 +2049,7 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
         const bool sampleExitLight = rough && inside && boundary > 0 && light.enabled() &&
                                      (active & (1u << term));
         float axialCosine = 1.0f;
-        float exitTransmission = 1.f;
+        waltzkin::Vec3 exitTransmission{1,1,1};
         std::optional<DielectricLightSample> exitLight;
         if (sampleExitLight) {
             const float u = random01(rng), v = random01(rng);
@@ -2019,7 +2059,7 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
                                              position.z - offset*normal.z};
                 if (castShadows || allowBounces)
                     exitTransmission = shadowTransmission(spheres, outside, direction);
-                if (exitTransmission > 0)
+                if (hasEnergy(exitTransmission))
                     exitLight = DielectricLightSample{direction};
             }
         }
@@ -2027,11 +2067,11 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
                                                        exitLight ? &*exitLight : nullptr);
         auto& result = color.terms[term];
         if (exitLight) {
-            const auto weight = static_cast<float>(throughput * exitTransmission * exitLight->escapeDensity /
+            const auto weight = static_cast<float>(throughput * exitLight->escapeDensity /
                 (relativeIor * relativeIor * sceneUnitLuminance * axialCosine));
-            result.x += light.illuminanceLux.x * weight * attenuation.x;
-            result.y += light.illuminanceLux.y * weight * attenuation.y;
-            result.z += light.illuminanceLux.z * weight * attenuation.z;
+            result.x += light.illuminanceLux.x * weight * attenuation.x * exitTransmission.x;
+            result.y += light.illuminanceLux.y * weight * attenuation.y * exitTransmission.y;
+            result.z += light.illuminanceLux.z * weight * attenuation.z * exitTransmission.z;
         }
         if (!scatter) return;
         const bool transmit = scatter->transmitted;
@@ -2049,6 +2089,10 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
             // Independent GGX interfaces. Ignore lateral travel and reuse
             // the hit position. After a reflection the next face is opposite.
             if (!transmit) normal = {-normal.x, -normal.y, -normal.z};
+            if (hasEnergy(sigma)) {
+                const float distance = 1.f / std::max(-dot(normal, wi), 1.e-8f);
+                attenuation = product(attenuation, beerLambert(sigma, distance));
+            }
             wo = {-wi.x, -wi.y, -wi.z};
             continue;
         }
@@ -2153,11 +2197,12 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
                                 position.z + offset * geometric.z};
     const float directCosine = dot(normal, directDirection);
     const bool lit = (active & 3u) && directLight.enabled() && directCosine > 0 && dot(geometric, directDirection) > 0;
-    const float transmission = lit && castShadows ? shadowTransmission(spheres, origin, directDirection) : 1.f;
-    if (lit && transmission > 0) {
+    const auto transmission = lit && castShadows ? shadowTransmission(spheres, origin, directDirection)
+                                                  : waltzkin::Vec3{1,1,1};
+    if (lit && hasEnergy(transmission)) {
 
         // L1000 HDRI stores 1000 cd/m^2 as 1. Apply the same scale to lux.
-        const float weight = transmission * directCosine / (static_cast<float>(sceneUnitLuminance) * axialCosine);
+        const float weight = directCosine / (static_cast<float>(sceneUnitLuminance) * axialCosine);
         const float nv = std::clamp(dot(normal, wo), 0.0f, 1.0f);
         if (cacheDirect && (active & 2u) && nv > 0) {
             const auto l = directDirection;
@@ -2175,17 +2220,16 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
             const float distribution = waltzkin::ggxDistributionValue(nh, a2);
             for (unsigned i = 0; i < 8; ++i) {
                 const float scale = weight * visibility[i % 4] * (i < 4 ? distribution : 1.0f);
-                color.directSpecular[i] = scale;
-                color.directSpecularF90[i] = {scale * fresnel.grazing.x, scale * fresnel.grazing.y,
-                                             scale * fresnel.grazing.z};
-                color.directSpecularF0[i] = {scale * fresnel.normal.x, scale * fresnel.normal.y,
-                                            scale * fresnel.normal.z};
+                const waltzkin::Vec3 rgb{scale*transmission.x, scale*transmission.y, scale*transmission.z};
+                color.directSpecular[i] = rgb;
+                color.directSpecularF90[i] = product(rgb, fresnel.grazing);
+                color.directSpecularF0[i] = product(rgb, fresnel.normal);
             }
         }
         for (unsigned i = 0; i < 2; ++i) {
             if ((active & (1u << i)) == 0) continue;
             const auto brdf = selectBrdf(material, normal, directDirection, wo, 1u << i, scattering, rng);
-            const auto lux = directLight.illuminanceLux;
+            const auto lux = product(directLight.illuminanceLux, transmission);
             color.terms[i] = {brdf.x * lux.x * weight, brdf.y * lux.y * weight,
                               brdf.z * lux.z * weight};
         }

@@ -62,7 +62,7 @@ bool checkThinSheet(EnvironmentLighting& env)
             const auto white = eval(allLightingComponents);
             if (!close(white.terms[3].x,1-expected) || !close(white.terms[4].x,expected) ||
                 !close(white.sum(allLightingComponents).x,1) ||
-                !close(shadowTransmission(sheets,wo,ray),expected)) return false;
+                !close(shadowTransmission(sheets,wo,ray).x,expected)) return false;
             // A unit-radiance disk identifies the outgoing direction of each lobe.
             const float sine = std::sin(DirectLight::angularRadius);
             env.direct.illuminanceLux = {float(sceneUnitLuminance)*pi*sine*sine,0,0};
@@ -101,7 +101,7 @@ bool checkRoughSheet(EnvironmentLighting& env)
         const auto& sheets = *model->spheres;
         const auto& sheet = sheets.front();
         if (!sheet.material.thinWalled || !roughDielectric(sheet.material) ||
-            shadowTransmission(sheets,{0,0,1},{0,0,-1}) != 0) return false;
+            hasEnergy(shadowTransmission(sheets,{0,0,1},{0,0,-1}))) return false;
         std::uint32_t rng = 197;
         for (float c : {1.f, .5f}) {
             double reference = 0;
@@ -163,6 +163,60 @@ bool checkRoughSheet(EnvironmentLighting& env)
         }
         env.direct = {};
         if (!(std::isfinite(red) && red>green && green>0)) return false;
+    }
+    return true;
+}
+
+bool checkTintedSheet(EnvironmentLighting& env)
+{
+    auto model = readAssetSet("../assets/builtin/models/sheet.json");
+    if (!model) return false;
+    const waltzkin::Vec3 n{0,0,1};
+    const auto close = [](double a, double b) { return std::abs(a-b)<2.e-5; };
+    for (const auto preset : {"green_smooth","green_rough25","green_rough50"}) {
+        if (!selectPreset(*model,preset)) return false;
+        const auto& sheets = *model->spheres;
+        auto clear = sheets;
+        clear.front().material.absorption = {};
+        for (float c : {1.f,.5f}) {
+            const waltzkin::Vec3 wo{std::sqrt(1-c*c),0,c};
+            const bool rough = roughDielectric(sheets.front().material);
+            const int count = rough ? 65536 : 1;
+            std::uint32_t rng = 912;
+            double red=0, green=0, blue=0;
+            for (int i=0; i<count; ++i) {
+                auto seed = rng;
+                const auto sample = [&](const std::vector<Sphere>& scene,std::uint32_t& state) {
+                    return traceSurface(env,scene,{},n,n,wo,scene.front(),false,2,state,false,true,
+                                        MetalScattering::KullaConty);
+                };
+                const auto tinted = sample(sheets,rng);
+                const auto plain = sample(clear,seed);
+                const auto r = tinted.terms[3], t = tinted.terms[transmissionTerm];
+                const auto bounded = [](waltzkin::Vec3 rgb, float limit) {
+                    return 0<=rgb.x && rgb.x<=rgb.z && rgb.z<=rgb.y && rgb.y<=limit+1.e-6f;
+                };
+                if (!bounded(r,plain.terms[3].x) || !bounded(t,plain.terms[transmissionTerm].x)) return false;
+                if (!rough) {
+                    const double f = waltzkin::dielectricFresnelValue(c,1.5f);
+                    const auto shadow = shadowTransmission(sheets,wo,{-wo.x,0,-wo.z});
+                    const auto check = [&](double channel, float reflection, float transmission, float visibility) {
+                        const double a = std::pow(channel,1/std::sqrt(1-(1-c*c)/2.25));
+                        double expectedR=f, expectedT=0, path=(1-f)*a;
+                        for (int j=0; j<128; ++j) {
+                            (j%2 ? expectedR : expectedT) += path*(1-f);
+                            path *= f*a;
+                        }
+                        return close(expectedR,reflection) && close(expectedT,transmission) && close(expectedT,visibility);
+                    };
+                    if (!check(.22,r.x,t.x,shadow.x) || !check(.86,r.y,t.y,shadow.y) ||
+                        !check(.42,r.z,t.z,shadow.z)) return false;
+                }
+                red+=t.x; green+=t.y; blue+=t.z;
+            }
+            if (!(green>blue && blue>red && red>0)) return false;
+            std::printf("%s cosine %.1f T %.6f %.6f %.6f\n",preset,c,red/count,green/count,blue/count);
+        }
     }
     return true;
 }
@@ -315,7 +369,7 @@ int main()
         std::puts("Colored Glass absorption failed");
         return 1;
     }
-    if (!checkThinSheet(env) || !checkRoughSheet(env)) {
+    if (!checkThinSheet(env) || !checkRoughSheet(env) || !checkTintedSheet(env)) {
         std::puts("Thin Glass failed");
         return 1;
     }
