@@ -59,7 +59,7 @@ CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています�
 
 ## 表面下散乱の検証
 
-[均質媒質の Random Walk](research/subsurface.md) は、GGX 境界の間で自由行程と散乱方向をサンプリングします。下記の `glass_furnace.cmd` で無散乱透過率、出射点の移動、RGB 吸収、白色炉での収支を確認できます。
+[均質媒質の Random Walk](research/subsurface.md) は、GGX 境界の間で自由行程と散乱方向をサンプリングします。下記の `glass_furnace.cmd` で無散乱透過率、出射点の移動、RGB 吸収、白色炉での収支を確認できます。他レンダラーと比較するときは、[単一散乱アルベドと標準材質の色の違い](research/subsurface.md#12球の比較)に注意してください。
 
 ## ガラスの検証
 

@@ -1,6 +1,6 @@
 # 表面下散乱の Random Walk
 
-2026-12-19。CPU パストレで均質・等方散乱の体積輸送を実装。屈折率が一致する球の無散乱透過率は解析値と整合し、粗い誘電体境界を持つ無吸収の球でも白色炉の収支を確認しました。角度別の相反性や実測材質の再現性は未検証です。
+2026-12-19。CPU パストレで均質・等方散乱の体積輸送を実装。屈折率が一致する球の無散乱透過率は解析値と整合し、粗い誘電体境界を持つ無吸収の球でも白色炉の収支を確認しました。12球では、媒質係数を指定した Mitsuba と Cycles が Waltzkin に近く、単一散乱アルベドをそのまま標準材質の色に入れた Arnold と Cycles は大幅に白くなりました。角度別の相反性や実測材質の再現性は未検証です。
 
 ## モデル
 
@@ -19,6 +19,26 @@
 - IOR 1.4、粗さ0.5、m = 0.25、アルベド1。反射・透過・散乱の合計は0.999957、標準誤差0.000161でした。
 
 通常版は屋外の昼光で12球を900×900、SSS 256 spp、OIDN 有効で表示し、Debug の単独表示を確認しました。ローカルの閉じたメッシュでも Warm、m = 0.18、360×360、SSS 64 spp、Transmission 256 spp を確認しました。メッシュは動作確認に限ります。
+
+## 12球の比較
+
+2026-12-19。組み込みの Spheres と Subsurface を使用。直径1.44、IOR 1.4、粗さ0.5、等方散乱。上から平均自由行程 m は0.06、0.18、0.54。左から Neutral、Warm、Green、Blue の単一散乱アルベドを a とします。屋外昼光の4K環境と指向性ライト、正面距離9、縦画角50度、900×900、Box、Beauty に OIDN、露出 −3.73465 stops、Soft Clip 0.8、sRGB。Waltzkin は通常版の既存キャプチャで SSS 256 spp、物体間バウンス無効。他の3種は物体間バウンスあり、リニア EXR に外部で OIDN と表示変換を適用しました。
+
+数値は Waltzkin に対する**表示 RGB の平均絶対差**（0〜255）。原寸の中心座標 x = 182、361、539、718 と y = 272、450、628 から半径53 px 未満を取り、Kick の透かしを避けるため全画像で y = 254〜447 または591〜769 に限定しました。中段は上側だけが対象です。全体は画素数で重み付けしています。
+
+| 条件 | 全体 | 上段 | 中段 | 下段 |
+| --- | ---: | ---: | ---: | ---: |
+| Arnold Standard Surface | 43.66 | 57.69 | 32.02 | 38.61 |
+| Cycles Principled BSDF | 41.96 | 57.07 | 31.75 | 35.32 |
+| Mitsuba 標準の粗い誘電体と均質媒質 | 8.87 | 7.71 | 6.38 | 11.08 |
+| Mitsuba 独自の Smith 境界と同じ媒質 | 3.49 | 4.03 | 2.00 | 3.83 |
+| Cycles Glass と体積ノード（参考値） | 8.87 | 10.93 | 5.57 | 8.96 |
+
+- Arnold 7.4.4.2 Kick は AA 5、SSS 3、総深度16。[Standard Surface](https://help.autodesk.com/cloudhelp/ENU/AR-Core/files/ac-shading/ac-surface-shaders/ac-standard-surface/arnold_user_guide_ac_standard_surface_ac_standard_subsurface_html.html) の randomwalk、Weight 1、Color a、Radius 各 m、Scale 1。解析球は SSS 非対応の警告が出たため除外し、閉じた160×80分割のスムーズ球を使用しました。
+- Blender 5.3.1 Cycles は同じ分割数で128 spp、総深度と体積深度256。[Principled BSDF](https://docs.blender.org/manual/en/latest/render/shader_nodes/shader/principled.html) の Random Walk、Base Color a、Weight 1、Radius 各1、Scale m。別試行では MULTI_GGX Glass に Volume Scatter と Volume Absorption を加え、両方の Color を a、Density を 1/m としました。後者はクロージャ数の上限警告（66 > 64）があり、影響は未確認です。
+- Mitsuba 3.9.1 は解析球、scalar_rgb、volpath、深度257、ロシアンルーレット開始深度12、32 spp × 4系列（seed 120〜123）。homogeneous の消散係数 1/m、アルベド a、等方位相関数。roughdielectric の GGX α = 0.25 と、境界だけを独自の Smith Random Walk に替えた条件を比較しました。後者は Waltzkin と理論を共有するため、独立した検証には標準版を使います。
+
+Arnold と Cycles の標準材質同士の差は1.70でした。両方の露出をさらに3段下げると5.29、下段だけで8.85となり、明部圧縮が差を隠していました。Waltzkin の a は衝突のたびに掛かるので、例えば青い球の赤成分は10回の散乱で 0.72¹⁰ ≈ 0.037 まで下がります。標準材質の色に同じ値を渡しても同じ媒質係数になるとは限りません。Cycles の材質切替では境界も変わるため、色の変換だけに差を帰属できません。Arnold の内部係数、物体間バウンスを揃えた差、デノイズ前の放射輝度差は未検証です。
 
 ## 適用範囲
 
