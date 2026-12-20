@@ -148,6 +148,17 @@ python tests/subsurface_rates.py build/rates.log
 
 8系列ごとに通常256 spp の実測時間を予算とし、前の組の余りや超過を繰り越して最も近い枚数を先頭から取り、線形 Beauty を平均して表示変換します。spp、budgetRatio は選んだ平均 spp と通常に対する合計時間比、displaySD は表示 RGB の画素別標準偏差の RMS（0〜255）です。omitMin、omitMax は8系列の組を1つずつ除外したときの displaySD の最小・最大です。16系列では除外後に分散を求められないため NaN になります。fixedSD は全設定で256 spp に揃えたときの表示 RGB の同じ指標です。
 
+### SNEEの予備計測
+
+[自動選択の試験](research/subsurface.md#sneeの予備計測)では、通常追跡と倍率 1 / 0.5 / 0.25 の2候補を描画して選択を再生します。ID は指向性ライトのある照明です。解像度は4の倍数、系列数は16〜64の8の倍数にします。
+
+```powershell
+cmd /c "tests\glass_furnace.cmd --sss-pilot ID 160 64 111100 > build\pilot.log"
+python tests/subsurface_pilot.py build/pilot.log
+```
+
+同じ場所の `pilot-*.bin`、`eval-*.bin` と対応する `delta-*.bin` は次の実行で上書きします。照明を変更する前に集計してください。scaled は分散と時間の積、matched は通常64 spp と併用32 spp の表示分散を比べます。cached は最初の matched 判定を全組に適用します。on は併用を選んだ組数、cost は通常の時間に対する予備計測の割合、budget は予備計測込みの時間比です。displaySD は前節と同じ指標です。deltaY と SE は全系列を同一 spp で比較した線形 SSS の平均輝度差と標準誤差です。
+
 ### SNEEの検算
 
 [SNEE の独立積分](research/subsurface.md#sneeの独立積分)は照明ファイル不要です。単位球内の散乱点からもう1回散乱して最初の微小面で透過する寄与を比較します。

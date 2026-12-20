@@ -1,8 +1,9 @@
 // Run from build. Export linear Beauty and SSS for paired RGB comparisons.
 bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool direct, bool probe=false,
-                             bool subdivision=false, unsigned seedOffset=0, bool sweep=false)
+                             bool subdivision=false, unsigned seedOffset=0, bool sweep=false, bool pilot=false)
 {
     if (size<64 || size>2048 || runs<2 || runs>64) return false;
+    if (pilot && (runs<16 || runs%8 || size%4)) return false;
     assetsDirectory=std::filesystem::current_path().parent_path()/"assets";
     if (!loadAssetSets() || !selectPreset(assetSets.front(),"subsurface") || !loadEnvironmentPresets())
         return false;
@@ -38,14 +39,25 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
     constexpr float rates[][3]={{0,0,0},{1,1,1},{.5f,.5f,.5f},{.25f,.25f,.25f},
                                 {1,1,0},{1,.5f,.25f},{.5f,.25f,.25f},{.25f,.25f,.5f}};
     const int modes=sweep ? int(std::size(rates)) : probe ? 1 : 2;
-    for (int run=0;run<runs;++run) for (int j=0;j<modes;++j) {
-        const int mode=(run+j)%modes;
+    // Two paired estimates plus two ordinary frames on the same sparse grid.
+    constexpr int pilotMode[]={0,1,1,0,0,0};
+    constexpr int pilotIndex[]={0,0,1,1,0,1};
+    for (int run=0;run<runs;++run) for (int j=pilot && run%8==0 ? -6 : 0;j<modes;++j) {
+        const bool sparse=j<0;
+        const int mode=sparse ? pilotMode[j+6] : (run+j)%modes;
+        const auto& profile=rates[pilot && mode ? 5 : mode];
+        const auto pixelTotal=sparse ? pixels.size()/16 : pixels.size();
+        const int sequence=sparse ? run/4+pilotIndex[j+6]+(j>=-2 ? runs/4 : 0) : run;
+        const unsigned index=seedOffset+(sparse ? runs+sequence : run);
         const auto start=std::chrono::steady_clock::now();
-        renderPixelRanges(pixels.size(),[&](size_t begin,size_t end) {
+        renderPixelRanges(pixelTotal,[&](size_t begin,size_t end) {
             const auto saved=walkPolicy;
             walkPolicy=mode && !subdivision ? WalkPolicy::Early : WalkPolicy::Fixed;
-            for (auto i=begin;i<end;++i) {
-                const auto seed=std::uint32_t(i) ^ (0x27d4eb2du*(run+seedOffset));
+            for (auto sampleIndex=begin;sampleIndex<end;++sampleIndex) {
+                const auto phase=(run/8*7)%16;
+                const auto i=sparse ? (4*(sampleIndex/(size/4))+phase/4)*size+
+                    4*(sampleIndex%(size/4))+phase%4 : sampleIndex;
+                const auto seed=std::uint32_t(i) ^ (0x27d4eb2du*index);
                 if (subdivision) {
                     snee::stream=seed^0x73bca452u;
                     snee::added=snee::removed={};
@@ -66,7 +78,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                     if (!hit) continue;
                     if (subdivision) {
                         const float r=hit->material.roughness;
-                        snee::rate=rates[mode][r<.3f ? 0 : r<.7f ? 1 : 2];
+                        snee::rate=profile[r<.3f ? 0 : r<.7f ? 1 : 2];
                     }
                     slot=int(hit-scene.data());
                     ++hits;
@@ -75,7 +87,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                         done/4,4,seed,rng,false,true,MetalScattering::KullaConty,
                         done==0?allLightingComponents:(allLightingComponents & ~1u),a,4));
                 }
-                auto& out=pixels[i];
+                auto& out=pixels[sampleIndex];
                 out.slot=hits==spp/4?float(slot):-1.f;
                 for (unsigned k=0;k<componentCount;++k) {
                     auto& v=sum.terms[k];
@@ -85,8 +97,8 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                 out.beauty=sum.sum(allLightingComponents);
                 out.sss=sum.terms[subsurfaceTerm];
                 if (subdivision) {
-                    delta[2*i]=snee::added;
-                    delta[2*i+1]=snee::removed;
+                    delta[2*sampleIndex]=snee::added;
+                    delta[2*sampleIndex+1]=snee::removed;
                 }
             }
             snee::rate=0;
@@ -95,17 +107,18 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
             return true;
         });
         const double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
-        const auto name=std::string(sweep?"rate-":subdivision?"snee-":probe?"exit-":"walk-")+std::to_string(run)+"-"+std::to_string(mode)+".bin";
+        const auto name=std::string(sparse?"pilot-":pilot?"eval-":sweep?"rate-":subdivision?"snee-":probe?"exit-":"walk-")+
+            std::to_string(sequence)+"-"+std::to_string(mode)+".bin";
         std::ofstream file(name,std::ios::binary);
-        if (!file.write(reinterpret_cast<const char*>(pixels.data()),pixels.size()*sizeof(Pixel))) return false;
+        if (!file.write(reinterpret_cast<const char*>(pixels.data()),pixelTotal*sizeof(Pixel))) return false;
         if (probe && !file.write(reinterpret_cast<const char*>(probes.data()),probes.size()*sizeof(ExitProbe)))
             return false;
         if (subdivision && mode) {
-            std::ofstream diffs(sweep ? "delta-"+name : "delta-"+std::to_string(run)+".bin",std::ios::binary);
-            if (!diffs.write(reinterpret_cast<const char*>(delta.data()),delta.size()*sizeof(delta[0]))) return false;
+            std::ofstream diffs((sweep || pilot) ? "delta-"+name : "delta-"+std::to_string(run)+".bin",std::ios::binary);
+            if (!diffs.write(reinterpret_cast<const char*>(delta.data()),2*pixelTotal*sizeof(delta[0]))) return false;
         }
         if (sweep) std::printf("RATE %d %g %g %g\n",mode,rates[mode][0],rates[mode][1],rates[mode][2]);
-        std::printf("IMAGE %d %d %.6f %.8f\n",run,mode,sec,std::exp2(it->initialStops()));
+        std::printf("%s %d %d %.6f %.8f\n",sparse?"PILOT":"IMAGE",sequence,mode,sec,std::exp2(it->initialStops()));
         std::fflush(stdout);
     }
     return true;
