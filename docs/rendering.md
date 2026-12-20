@@ -135,6 +135,19 @@ python tests/subsurface_convergence.py @logs
 
 同じ解像度・系列数で開始オフセットの重複しない偶数組を渡します。ログには照明 ID と開始オフセットが残らないため、実行時に管理してください。先頭ログの隣に左が通常、右が併用の平均 Beauty を保存します。Y0、Y1、diff、SE、z は露出後の線形 SSS の通常平均、併用平均、対応差、標準誤差、差と標準誤差の比です。half1、half2 は前後半の差。spatialRMS は平均差画像の RMS、spatialZ は前後半の差画像の内積を帰無仮説下の推定標準偏差で割った参考値です。rms0、rms1 は系列間分散から推定した平均画像の画素ごとの標準誤差の RMS、equalTime はその併用対通常比に所要時間比の平方根を掛けた値です。split0、split1 は各方式の前後半の表示 RGB 平均絶対差、displayMAE は全系列平均の方式間の表示 RGB 平均絶対差です。
 
+### 粗さ別のSNEE接続確率
+
+[接続確率の比較](research/subsurface.md#粗さ別のsnee接続確率)では、通常追跡を含む8設定を順番をずらして描画します。系列数は16〜64の8の倍数にします。ID は指向性ライトのある照明に置き換えます。
+
+```powershell
+cmd /c "tests\glass_furnace.cmd --sss-rates ID 160 48 51000 > build\rates.log"
+python tests/subsurface_rates.py build/rates.log
+```
+
+出力はログと同じ場所の `rate-系列-設定.bin` と `delta-rate-系列-設定.bin` です。同じ場所で再実行すると上書きします。rates は粗さ0.1、0.5、0.9の順の倍率、sec は32 spp の平均秒数です。group は全体が −1、上から順に0、1、2です。Y0、delta、SE、z、equalTimeY は長時間集積の通常平均、対応差、標準誤差、その比、等時間換算比に相当します。
+
+8系列ごとに通常256 spp の実測時間を予算とし、前の組の余りや超過を繰り越して最も近い枚数を先頭から取り、線形 Beauty を平均して表示変換します。spp、budgetRatio は選んだ平均 spp と通常に対する合計時間比、displaySD は表示 RGB の画素別標準偏差の RMS（0〜255）です。omitMin、omitMax は8系列の組を1つずつ除外したときの displaySD の最小・最大です。16系列では除外後に分散を求められないため NaN になります。fixedSD は全設定で256 spp に揃えたときの表示 RGB の同じ指標です。
+
 ### SNEEの検算
 
 [SNEE の独立積分](research/subsurface.md#sneeの独立積分)は照明ファイル不要です。単位球内の散乱点からもう1回散乱して最初の微小面で透過する寄与を比較します。

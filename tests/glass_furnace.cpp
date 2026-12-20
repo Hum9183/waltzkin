@@ -517,9 +517,10 @@ int main(int argc, char** argv)
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     if (argc==2 && std::string(argv[1])=="--sss-angles") return integral::angles() ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-integral") return integral::check() ? 0 : 1;
-    if ((argc==5 || argc==6) && std::string(argv[1])=="--sss-snee")
+    if ((argc==5 || argc==6) && (std::string(argv[1])=="--sss-snee" || std::string(argv[1])=="--sss-rates"))
         return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,false,true,
-                                       argc==6 ? std::strtoul(argv[5],nullptr,10) : 0) ? 0 : 1;
+                                       argc==6 ? std::strtoul(argv[5],nullptr,10) : 0,
+                                       std::string(argv[1])=="--sss-rates") ? 0 : 1;
     if (argc==5 && std::string(argv[1])=="--sss-exit")
         return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,true) ? 0 : 1;
     if ((argc==5 || (argc==6 && std::string(argv[5])=="sky-only")) && std::string(argv[1])=="--sss-images")
