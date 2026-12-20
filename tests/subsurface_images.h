@@ -1,6 +1,7 @@
 // Run from build. Export linear Beauty and SSS for paired RGB comparisons.
 bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool direct, bool probe=false,
-                             bool subdivision=false, unsigned seedOffset=0, bool sweep=false, bool pilot=false)
+                             bool subdivision=false, unsigned seedOffset=0, bool sweep=false, bool pilot=false,
+                             bool deepPilot=false)
 {
     if (size<64 || size>2048 || runs<2 || runs>64) return false;
     if (pilot && (runs<16 || runs%8 || size%4)) return false;
@@ -56,12 +57,16 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
     // Two paired estimates plus two ordinary frames on the same sparse grid.
     constexpr int pilotMode[]={0,1,1,0,0,0};
     constexpr int pilotIndex[]={0,0,1,1,0,1};
-    for (int run=0;run<runs;++run) for (int j=pilot && run%8==0 ? -6 : 0;j<modes;++j) {
+    // Repeat the sparse grid four times with disjoint seeds, no full frames.
+    const int passes=deepPilot ? runs/2 : runs;
+    for (int pass=0;pass<passes;++pass) for (int j=pilot && (deepPilot || pass%8==0) ? -6 : 0;j<(deepPilot?0:modes);++j) {
+        const int run=deepPilot ? pass/4*8 : pass;
         const bool sparse=j<0;
         const int mode=sparse ? pilotMode[j+6] : (run+j)%modes;
         const auto& profile=rates[pilot && mode ? 5 : mode];
         const auto pixelTotal=sparse ? pixels.size()/16 : pixels.size();
-        const int sequence=sparse ? run/4+pilotIndex[j+6]+(j>=-2 ? runs/4 : 0) : run;
+        const int repeat=deepPilot ? (pass%4)*(runs/2) : 0;
+        const int sequence=sparse ? repeat+run/4+pilotIndex[j+6]+(j>=-2 ? runs/4 : 0) : run;
         const unsigned index=seedOffset+(sparse ? runs+sequence : run);
         const auto start=std::chrono::steady_clock::now();
         renderPixelRanges(pixelTotal,[&](size_t begin,size_t end) {
@@ -121,7 +126,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
             return true;
         });
         const double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
-        const auto name=std::string(sparse?"pilot-":pilot?"eval-":sweep?"rate-":subdivision?"snee-":probe?"exit-":"walk-")+
+        const auto name=std::string(deepPilot?"deep-":sparse?"pilot-":pilot?"eval-":sweep?"rate-":subdivision?"snee-":probe?"exit-":"walk-")+
             std::to_string(sequence)+"-"+std::to_string(mode)+".bin";
         std::ofstream file(name,std::ios::binary);
         if (!file.write(reinterpret_cast<const char*>(pixels.data()),pixelTotal*sizeof(Pixel))) return false;

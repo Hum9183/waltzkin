@@ -534,6 +534,9 @@ int main(int argc, char** argv)
     if (argc==2 && std::string(argv[1])=="--sss-angles") return integral::angles() ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-integral") return integral::check() ? 0 : 1;
     const std::string command=argc>1 ? argv[1] : "";
+    if (argc==6 && command=="--sss-deep-pilot")
+        return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,false,true,
+                                       std::strtoul(argv[5],nullptr,10),false,true,true) ? 0 : 1;
     if ((argc==5 || argc==6) && (command=="--sss-snee" || command=="--sss-rates" || command=="--sss-pilot"))
         return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,false,true,
                                        argc==6 ? std::strtoul(argv[5],nullptr,10) : 0,

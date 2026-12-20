@@ -169,6 +169,29 @@ python tests/subsurface_pilot.py build/pilot.log --stops 2
 
 linear は線形 SSS の輝度分散で選ぶ方式です。linearSD は各画素の線形 SSS 輝度の標準偏差の RMS、omit は1組ずつ除いたときの最小・最大です。--stops は表示だけを変更し、線形指標にはログの基準倍率を使います。dense は予備判定後に全有効画素を使って複数の spp で通常と併用の表示ノイズを比較します。
 
+### SNEEの高spp参照
+
+[参照画像との比較](research/subsurface.md#sneeの高spp参照)では、白色炉の実行ファイルをビルド後、リポジトリ直下で以下を実行します。初回用です。照明は side、front、back、weak から選びます。試験、参照2組、予備を異なるシード範囲で作ります。
+
+```powershell
+$id = 'side'
+foreach ($seed in 151000,201000,301000) {
+    $dir = New-Item -ItemType Directory "build-$id-$seed" -ErrorAction Stop
+    Push-Location $dir.FullName
+    try {
+        ..\build\glass_furnace.exe --sss-pilot "uniform-$id" 128 64 $seed > pilot.log
+        if ($LASTEXITCODE) { throw "Render failed" }
+        if ($seed -eq 151000) {
+            ..\build\glass_furnace.exe --sss-deep-pilot "uniform-$id" 128 64 401000 > deep.log
+            if ($LASTEXITCODE) { throw "Pilot failed" }
+        }
+    } finally { Pop-Location }
+}
+python tests/subsurface_reference.py "build-$id-151000" "build-$id-201000" "build-$id-301000" --deep
+```
+
+集計は64系列、倍率0.25専用です。引数は評価、参照A、参照Bの順です。ログに照明名とシードは含まれないため実行時に管理します。mode 0 は通常、1 は併用。2列の誤差は左が通常参照、右が併用参照です。--deep を省略すると追加の予備データは不要です。--stops で表示露出のオフセットを複数指定できます（既定 0 2）。
+
 ### SNEEの検算
 
 [SNEE の独立積分](research/subsurface.md#sneeの独立積分)は照明ファイル不要です。単位球内の散乱点からもう1回散乱して最初の微小面で透過する寄与を比較します。
