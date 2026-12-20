@@ -116,6 +116,25 @@ python tests/subsurface_snee.py build/snee.log
 
 再実行すると同名の `snee-系列番号-方式.bin` と `delta-系列番号.bin` を上書きします。次の実行前に集計してください。PNG は左が通常、右が SNEE 併用です。`-budget.png` は通常側の系列数を右の2倍にします。Y0、Y1、added、removed は線形 SSS 平均輝度と加減した寄与、diff と SE は対応ありの輝度差と標準誤差です。sd0 と sd1 は線形 SSS の RGB 標準偏差、ratio と equalTime は同一 spp 比と時間換算比です。最後の4列は表示 Beauty の標準偏差で、前半は各32 spp、後半は通常64 spp と SNEE 32 spp です。
 
+### SNEEの長時間集積
+
+[長時間比較](research/subsurface.md#hdriでのsnee長時間比較)では上記の実行ファイルを使い、リポジトリ直下に系列ごとの出力先を分けます。ID は指向性ライトのある同じ照明を指定します。以下は初回用です。
+
+```powershell
+$logs = foreach ($offset in 4100,6100,8100,10100,31100,33100,35100,37100) {
+    $dir = New-Item -ItemType Directory "build-snee-$offset" -ErrorAction Stop
+    Push-Location $dir.FullName
+    try {
+        ..\build\glass_furnace.exe --sss-snee ID 192 64 $offset > run.log
+        if ($LASTEXITCODE) { throw "Render failed" }
+        Join-Path $dir.FullName run.log
+    } finally { Pop-Location }
+}
+python tests/subsurface_convergence.py @logs
+```
+
+同じ解像度・系列数で開始オフセットの重複しない偶数組を渡します。ログには照明 ID と開始オフセットが残らないため、実行時に管理してください。先頭ログの隣に左が通常、右が併用の平均 Beauty を保存します。Y0、Y1、diff、SE、z は露出後の線形 SSS の通常平均、併用平均、対応差、標準誤差、差と標準誤差の比です。half1、half2 は前後半の差。spatialRMS は平均差画像の RMS、spatialZ は前後半の差画像の内積を帰無仮説下の推定標準偏差で割った参考値です。rms0、rms1 は系列間分散から推定した平均画像の画素ごとの標準誤差の RMS、equalTime はその併用対通常比に所要時間比の平方根を掛けた値です。split0、split1 は各方式の前後半の表示 RGB 平均絶対差、displayMAE は全系列平均の方式間の表示 RGB 平均絶対差です。
+
 ### SNEEの検算
 
 [SNEE の独立積分](research/subsurface.md#sneeの独立積分)は照明ファイル不要です。単位球内の散乱点からもう1回散乱して最初の微小面で透過する寄与を比較します。
