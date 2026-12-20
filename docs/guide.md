@@ -54,7 +54,9 @@ HDRIの変換結果、ラスタ用の事前積分済み環境光、BRDF LUTは `
 
 **Renderer → Models** で Spheres、Sheet またはユーザーモデルを選ぶと初期材質が自動適用されます。Spheres は **Materials → Preset** で Standard、Metal、Glass、Colored Glass、Subsurface を切り替えられます。候補が1つのモデルでも Preset 欄は残り、選択中の名前をグレーアウトして表示します。照明は **Lighting** で選びます。起動中はモデルごとに選択中のプリセットを記憶します。材質変更で集積をリセットし、メッシュと BVH は再利用します。12球の既定の **Standard** は白・灰・黒・クローム、**Metal** は金・銀・銅・クロムです。この2種類の粗さは上から 0.1、0.5、0.9 です。Metal の色は実測データから算出しています。
 
-**Spheres → Subsurface** は左から Neutral、Warm、Green、Blue、上から平均自由行程（MFP）0.06、0.18、0.54 です。球の直径は1.44、IOR は1.4、粗さは0.5です。**Debug → Subsurface** で内部散乱した光を、**Transmission** で内部散乱せずに出た光を確認できます。**Inter-object bounces** がオフでも物体内部の散乱は続きます。ラスタでは不透明な代替表示になります。
+**Spheres → Subsurface** は左から Marble、Apple、Potato、Skin 1、上から粗さ 0.1、0.5、0.9 です。**Debug → Subsurface** で内部散乱した光を、**Transmission** で内部散乱せずに出た光を確認できます。**Inter-object bounces** がオフでも物体内部の散乱は続きます。ラスタでは不透明な代替表示になります。
+
+**Path Tracing → Subsurface SNEE**（既定オフ）は、カメラから直接見える粗面の SSS 解析球で、内部散乱から指向性ライトへつながる経路を追加でサンプルします。切り替えると再集積します。1 spp の処理時間が増え、[同じ時間での画質](research/subsurface.md#粗さ別のsnee接続確率)は照明によって変わります。メッシュ、滑面、指向性ライトのない環境では通常の追跡を続けます。
 
 CPU パストレで **Sheet** を選ぶと、平面に Thin Glass が適用されます。**Materials → Preset** で Thin Glass（無色）と Green Thin Glass（緑）をそれぞれ Roughness 0、0.1、0.25、0.5 から選べます。0 では背景が直進透過し、粗面では表裏で散乱してぼけます。Debug の **Transmission** で透過光を確認できます。反射は **Indirect Specular** に入り、粗面で指向性ライトを直接反射する単一散乱分は **Direct Specular** に入ります。板越しに別の物体を見るには **Inter-object bounces** をオンにしてください。
 
@@ -160,6 +162,8 @@ Waltzkinのウィンドウを開いた状態で、リポジトリのルートか
 .\control.ps1 materials reset
 .\control.ps1 metalfresnel approx
 .\control.ps1 metalfresnel exact
+.\control.ps1 snee 1
+.\control.ps1 snee 0
 .\control.ps1 metalms approx
 .\control.ps1 metalms smith
 .\control.ps1 metalms kulla

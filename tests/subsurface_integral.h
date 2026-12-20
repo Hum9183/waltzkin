@@ -137,19 +137,19 @@ Batch sample(Case test, unsigned seed, float offset=0, double angle=0)
     DirectLight light{{x,0,z},{z,0,-x},{0,1,0},{1000,1000,1000}};
     const float inv=1/test.eta, alpha=test.roughness*test.roughness;
     std::mt19937 seeds(seed);
-    snee::rate=1;
+    snee::Sampler sampler{1,0,true};
     Batch result;
     for (int trial=0;trial<count;++trial) {
         std::uint32_t rng=seeds();
-        snee::stream=seeds();
+        sampler.stream=seeds();
         V i{0,0,offset};
         if (test.volume) {
             const float radius=std::cbrt(random01(rng));
             i=snee::advance({},direction(rng),radius);
         }
         V out{};
-        snee::added={};
-        snee::connect(sphere,i,{1,1,1},test.m,alpha,inv*inv,light,{},out);
+        sampler.added={};
+        snee::connect(sampler,sphere,i,{1,1,1},test.m,alpha,inv*inv,light,{},out);
         result.extra+=out.x/count;
         result.combined+=out.x/count;
 
@@ -168,7 +168,7 @@ Batch sample(Case test, unsigned seed, float offset=0, double angle=0)
         sampleDielectricBoundary({-n.x,-n.y,-n.z},v,alpha,inv,rng,&ls);
         const double value=ls.firstDensity/axial/count;
         result.ordinary+=value;
-        result.combined+=value*snee::forwardWeight(sphere,i,k,n,v,l,r,t,test.m,alpha);
+        result.combined+=value*snee::forwardWeight(sampler.rate,sphere,i,k,n,v,l,r,t,test.m,alpha);
     }
     return result;
 }

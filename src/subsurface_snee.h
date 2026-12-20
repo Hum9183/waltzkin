@@ -1,21 +1,35 @@
-// Test-only top-down subdivision estimator for a convex homogeneous sphere.
+// Top-down subdivision estimator for a convex homogeneous sphere.
 // Koerner et al. (2016), sections 4-5. The terminal event is one GGX facet.
 namespace snee {
 using V = waltzkin::Vec3;
 V sub(V a,V b) { return {a.x-b.x,a.y-b.y,a.z-b.z}; }
 V advance(V a,V b,float t) { return {a.x+t*b.x,a.y+t*b.y,a.z+t*b.z}; }
-thread_local float rate=0;
-thread_local std::uint32_t stream;
+struct Sampler {
+    float rate;
+    std::uint32_t stream;
+    bool checkVisibility;
+#ifdef WALTZKIN_SSS_EXIT_TEST
+    V added{}, removed{};
+#endif
+};
+
+float connectionRate(const Sphere& sphere, const DirectLight& light, unsigned active)
+{
+    const auto& m = sphere.material;
+    if (!(active & subsurfaceComponent) || sphere.mesh || m.thinWalled ||
+        m.meanFreePath.x <= 0 || m.ior <= 1 || !roughDielectric(m) || !light.enabled())
+        return 0;
+    return m.roughness < .3f ? 1.f : m.roughness < .7f ? .5f : .25f;
+}
+
 struct Segment {
     V previous{},last{};
     unsigned hits=0;
     float flight=0;
 };
-thread_local Segment path;
-thread_local V added,removed;
 constexpr double uniform=1.0/(4*pi);
 
-double probability(const Sphere& s,V i,float m)
+double probability(float rate,const Sphere& s,V i,float m)
 {
     const V v=sub(i,s.center);
     const double depth=std::max(0.f,s.radius-std::sqrt(dot(v,v)));
@@ -24,7 +38,7 @@ double probability(const Sphere& s,V i,float m)
 
 // Compare densities in dV(j) dA(k). The light and height samples are shared.
 // Common t^-2 cancels. v points from k towards j, n is the outward normal.
-double forwardWeight(const Sphere& s,V i,V k,V n,V v,V l,double r,double t,
+double forwardWeight(float rate,const Sphere& s,V i,V k,V n,V v,V l,double r,double t,
                      float m,float alpha)
 {
     const V delta=sub(i,k);
@@ -43,15 +57,15 @@ double forwardWeight(const Sphere& s,V i,V k,V n,V v,V l,double r,double t,
     // Distance is exponential from k, rejected beyond the opposite wall.
     // Cancel exp(-t/m)/m and one uniform direction from both techniques.
     const double f=uniform*cv*std::exp(-r/m)/(r*r);
-    const double b=probability(s,i,m)*ck/(d2*std::sqrt(d2))*pdfV;
+    const double b=probability(rate,s,i,m)*ck/(d2*std::sqrt(d2))*pdfV;
     return b>0 ? f/(f+b) : 1;
 }
 
-void connect(const Sphere& s,V i,V attenuation,float m,float alpha,float throughput,
+void connect(Sampler& sampler,const Sphere& s,V i,V attenuation,float m,float alpha,float throughput,
              const DirectLight& light,const std::vector<Sphere>& scene,V& out)
 {
-    auto u=[] {return random01(stream);};
-    if (u()>=probability(s,i,m)) return;
+    auto u=[&] {return random01(sampler.stream);};
+    if (u()>=probability(sampler.rate,s,i,m)) return;
     const float z=2*u()-1, phi=2*pi*u(), radial=std::sqrt(std::max(0.f,1-z*z));
     const V probe{radial*std::cos(phi),radial*std::sin(phi),z};
     const V p=sub(i,s.center);
@@ -76,16 +90,18 @@ void connect(const Sphere& s,V i,V attenuation,float m,float alpha,float through
     if (t<=0 || t>=2*s.radius*cv) return;
     const V j=advance(k,v,t), delta=sub(j,i);
     const double r=std::sqrt(dot(delta,delta));
-    const double w=forwardWeight(s,i,k,n,v,l,r,t,m,alpha);
+    const double w=forwardWeight(sampler.rate,s,i,k,n,v,l,r,t,m,alpha);
     if (w<=0) return;
     const double height=std::pow(std::max(1.e-12,double(u())),
         2.*cv/(cv+std::sqrt(cv*cv+alpha*alpha*std::max(0.f,1-cv*cv))));
     const auto local=[&](V dir) {return V{dot(a,dir),-dot(c,dir),-dot(n,dir)};};
     const double density=dielectricEscapeDensity(local(v),local(l),alpha,inv,height);
-    const V vis=shadowTransmission(scene,advance(k,n,.0001f),l);
+    const V vis=sampler.checkVisibility ? shadowTransmission(scene,advance(k,n,.0001f),l) : V{1,1,1};
     const auto rgb=product(product(attenuation,s.material.scatteringAlbedo),product(vis,light.illuminanceLux));
     const float factor=float(throughput*w*density/(inv*inv*sceneUnitLuminance*axial));
     out=advance(out,rgb,factor);
-    added=advance(added,rgb,factor);
+#ifdef WALTZKIN_SSS_EXIT_TEST
+    sampler.added=advance(sampler.added,rgb,factor);
+#endif
 }
 } // namespace snee

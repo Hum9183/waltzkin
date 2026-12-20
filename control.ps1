@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory=$true, Position=0)]
-    [ValidateSet('status','profiler','section','raster','path','environment','assets','models','preset','materials','assign','mask','exposure','exposureenabled','knee','softclip','denoise','actualsize','skybox','shadows','bounces','metalms','metalfresnel','rasterfresnel','expensive','select','capture','saveimage','fresnel','camera','orbit','fov','resolution','distribution','visibility','geometry','denominator','cameraaa','samples','filteredspecular','specularibl','specularmipbias','specularlobes')]
+    [ValidateSet('status','profiler','section','raster','path','environment','assets','models','preset','materials','assign','mask','exposure','exposureenabled','knee','softclip','denoise','actualsize','skybox','shadows','bounces','snee','metalms','metalfresnel','rasterfresnel','expensive','select','capture','saveimage','fresnel','camera','orbit','fov','resolution','distribution','visibility','geometry','denominator','cameraaa','samples','filteredspecular','specularibl','specularmipbias','specularlobes')]
     [string]$Action,
     [Parameter(Position=1)][string]$Value,
     [int]$TimeoutSeconds = 90

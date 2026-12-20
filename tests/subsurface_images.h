@@ -77,10 +77,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                 const auto i=sparse ? (4*(sampleIndex/(size/4))+phase/4)*size+
                     4*(sampleIndex%(size/4))+phase%4 : sampleIndex;
                 const auto seed=std::uint32_t(i) ^ (0x27d4eb2du*index);
-                if (subdivision) {
-                    snee::stream=seed^0x73bca452u;
-                    snee::added=snee::removed={};
-                }
+                snee::Sampler sampler{0,seed^0x73bca452u,true};
                 if (probe) {
                     probes[i]={};
                     exitProbe=&probes[i];
@@ -97,14 +94,14 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                     if (!hit) continue;
                     if (subdivision) {
                         const float r=hit->material.roughness;
-                        snee::rate=profile[r<.3f ? 0 : r<.7f ? 1 : 2];
+                        sampler.rate=pilot && mode ? snee::connectionRate(*hit,env.direct,allLightingComponents) : profile[r<.3f ? 0 : r<.7f ? 1 : 2];
                     }
                     slot=int(hit-scene.data());
                     ++hits;
                     auto rng=seed ^ (0x9e3779b9u*(done+a+1u));
                     sum.add(sampleSurface(env,scene,pos,n,shading,{-ray.x,-ray.y,-ray.z},*hit,
                         done/4,4,seed,rng,false,true,MetalScattering::KullaConty,
-                        done==0?allLightingComponents:(allLightingComponents & ~1u),a,4));
+                        done==0?allLightingComponents:(allLightingComponents & ~1u),a,4,sampler.rate>0 ? &sampler : nullptr));
                 }
                 auto& out=pixels[sampleIndex];
                 out.slot=hits==spp/4?float(slot):-1.f;
@@ -116,11 +113,10 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                 out.beauty=sum.sum(allLightingComponents);
                 out.sss=sum.terms[subsurfaceTerm];
                 if (subdivision) {
-                    delta[2*sampleIndex]=snee::added;
-                    delta[2*sampleIndex+1]=snee::removed;
+                    delta[2*sampleIndex]=sampler.added;
+                    delta[2*sampleIndex+1]=sampler.removed;
                 }
             }
-            snee::rate=0;
             exitProbe=nullptr;
             walkPolicy=saved;
             return true;

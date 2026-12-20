@@ -107,6 +107,8 @@ python tests/subsurface_exit.py build/exit.log
 
 [散乱回数の内訳](research/subsurface.md#内部散乱から光源への接続)は、入射から対象の直接光評価までに体積散乱が1回だけの寄与（single）と、直前の境界から連続2回以上の寄与（consecutive）を示します。Mean は直接光の平均 Y に占める比、Share は直接光の分散に対する共分散の比です。計測データを1画素22から28個の float に変更したので、旧データは再生成してください。
 
+通常版の **Path Tracing → Subsurface SNEE** は[共通の推定器](../src/subsurface_snee.h)を使用します。最初の交点が均質な SSS 解析球で、IOR > 1、粗さ > 0.01、指向性ライトありの場合に限ります。粗さ 0.3 未満、0.3 以上 0.7 未満、0.7 以上の順に接続確率の倍率は 1、0.5、0.25 です。通常の出口サンプルと追加接続の両方でこの確率を MIS に含めます。[通常版の検証範囲](research/subsurface.md#通常版のsnee)も参照してください。
+
 [解析球での SNEE 試験](research/subsurface.md#解析球でのsnee試験)にも指向性ライトが必要です。集計には4系列以上が必要です。偶数を推奨します。系列数の後に開始シードのオフセット（既定0）を指定できます。
 
 ```powershell

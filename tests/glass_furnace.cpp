@@ -351,8 +351,9 @@ bool checkSubsurface(const EnvironmentLighting& env)
         waltzkin::Vec3 inward{0,0,-1}, wi=inward, w{1,1,1};
         unsigned term = transmissionTerm;
         waltzkin::Vec3 unused{};
+        snee::Segment segment{};
         if (!walkSubsurface(s,m.meanFreePath.x,p,inward,wi,w,term,allLightingComponents,rng,
-                            0,1,env.direct,{},unused) ||
+                            0,1,env.direct,{},unused,segment,nullptr) ||
             std::abs(dot(p,p)-1) > 1.e-5f || dot(inward,wi) >= 0) return false;
         if (term == subsurfaceTerm && p.x*p.x+p.y*p.y > .01f) ++displaced;
     }
