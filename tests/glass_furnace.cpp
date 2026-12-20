@@ -243,6 +243,22 @@ Sphere furnaceCube()
 #include "subsurface_lut.h"
 #include "subsurface_high.h"
 #include "subsurface_roulette.h"
+bool loadUniformSky(EnvironmentLighting& env)
+{
+    env.rotation = {0,1,0,1};
+    const auto path = std::filesystem::temp_directory_path() /
+        ("waltzkin-furnace-" + std::to_string(GetCurrentProcessId()) + ".hdr");
+    {
+        std::ofstream file(path, std::ios::binary);
+        file << "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 8\n";
+        const unsigned char row[]{2,2,0,8,136,128,136,128,136,128,136,129};
+        for (int i=0; i<4; ++i) file.write(reinterpret_cast<const char*>(row),sizeof(row));
+    }
+    const bool loaded = env.sky.load(path, {}, 1);
+    std::filesystem::remove(path);
+    return loaded;
+}
+
 #include "subsurface_images.h"
 #include "subsurface_integral.h"
 #include "subsurface_angles.h"
@@ -527,18 +543,7 @@ int main(int argc, char** argv)
     if ((argc==5 || (argc==6 && std::string(argv[5])=="sky-only")) && std::string(argv[1])=="--sss-images")
         return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),argc==5) ? 0 : 1;
     EnvironmentLighting env{};
-    env.rotation = {0,1,0,1};
-    const auto path = std::filesystem::temp_directory_path() /
-        ("waltzkin-furnace-" + std::to_string(GetCurrentProcessId()) + ".hdr");
-    {
-        std::ofstream file(path, std::ios::binary);
-        file << "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 8\n";
-        const unsigned char row[]{2,2,0,8,136,128,136,128,136,128,136,129};
-        for (int i=0; i<4; ++i) file.write(reinterpret_cast<const char*>(row),sizeof(row));
-    }
-    const bool loaded = env.sky.load(path, {}, 1);
-    std::filesystem::remove(path);
-    if (!loaded) return 2;
+    if (!loadUniformSky(env)) return 2;
     if (argc==2 && std::string(argv[1])=="--sss-roulette") return lut::compareRoulette(env) ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-high") return lut::high::compareHigh(env) ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-lut") {

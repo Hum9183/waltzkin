@@ -5,20 +5,34 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
     if (size<64 || size>2048 || runs<2 || runs>64) return false;
     if (pilot && (runs<16 || runs%8 || size%4)) return false;
     assetsDirectory=std::filesystem::current_path().parent_path()/"assets";
-    if (!loadAssetSets() || !selectPreset(assetSets.front(),"subsurface") || !loadEnvironmentPresets())
-        return false;
+    if (!loadAssetSets() || !selectPreset(assetSets.front(),"subsurface")) return false;
     const auto& scene=*assetSets.front().spheres;
-    const auto it=std::find_if(environmentPresets.begin(),environmentPresets.end(),
-                               [&](const auto& p){return p.id==id;});
-    if (it==environmentPresets.end() || scene.size()!=12) return false;
+    if (scene.size()!=12) return false;
     EnvironmentLighting env;
-    if (!env.sky.load(assetsDirectory/it->hdr,{},it->unitLuminance/sceneUnitLuminance) ||
-        (direct && !it->lightData.empty() && !env.direct.load(assetsDirectory/it->lightData))) return false;
-    const float y=it->yawDegrees*pi/180, p=it->pitchDegrees*pi/180;
-    env.rotation={std::sin(y),std::cos(y),std::sin(p),std::cos(p)};
-    env.direct.direction=env.rotation.toWorld(env.direct.direction);
-    env.direct.tangent=env.rotation.toWorld(env.direct.tangent);
-    env.direct.bitangent=env.rotation.toWorld(env.direct.bitangent);
+    double exposure=1;
+    if (pilot && id.rfind("uniform-",0)==0) {
+        if (!loadUniformSky(env)) return false;
+        float z=1, x=0;
+        if (id=="uniform-side") { x=1; z=0; }
+        else if (id=="uniform-back") z=-1;
+        else if (id!="uniform-front" && id!="uniform-weak") return false;
+        const float lux=id=="uniform-weak" ? 100.f : 10000.f;
+        env.direct={{x,0,z},{z,0,-x},{0,1,0},{lux,lux,lux}};
+        exposure=.25;
+    } else {
+        if (!loadEnvironmentPresets()) return false;
+        const auto it=std::find_if(environmentPresets.begin(),environmentPresets.end(),
+                                   [&](const auto& p){return p.id==id;});
+        if (it==environmentPresets.end()) return false;
+        if (!env.sky.load(assetsDirectory/it->hdr,{},it->unitLuminance/sceneUnitLuminance) ||
+            (direct && !it->lightData.empty() && !env.direct.load(assetsDirectory/it->lightData))) return false;
+        const float y=it->yawDegrees*pi/180, p=it->pitchDegrees*pi/180;
+        env.rotation={std::sin(y),std::cos(y),std::sin(p),std::cos(p)};
+        env.direct.direction=env.rotation.toWorld(env.direct.direction);
+        env.direct.tangent=env.rotation.toWorld(env.direct.tangent);
+        env.direct.bitangent=env.rotation.toWorld(env.direct.bitangent);
+        exposure=std::exp2(it->initialStops());
+    }
     renderSize={size,size};
     const auto camera=currentCamera();
     const auto eye=camera.eye();
@@ -118,7 +132,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
             if (!diffs.write(reinterpret_cast<const char*>(delta.data()),2*pixelTotal*sizeof(delta[0]))) return false;
         }
         if (sweep) std::printf("RATE %d %g %g %g\n",mode,rates[mode][0],rates[mode][1],rates[mode][2]);
-        std::printf("%s %d %d %.6f %.8f\n",sparse?"PILOT":"IMAGE",sequence,mode,sec,std::exp2(it->initialStops()));
+        std::printf("%s %d %d %.6f %.8f\n",sparse?"PILOT":"IMAGE",sequence,mode,sec,exposure);
         std::fflush(stdout);
     }
     return true;

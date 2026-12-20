@@ -159,6 +159,16 @@ python tests/subsurface_pilot.py build/pilot.log
 
 同じ場所の `pilot-*.bin`、`eval-*.bin` と対応する `delta-*.bin` は次の実行で上書きします。照明を変更する前に集計してください。scaled は分散と時間の積、matched は通常64 spp と併用32 spp の表示分散を比べます。cached は最初の matched 判定を全組に適用します。on は併用を選んだ組数、cost は通常の時間に対する予備計測の割合、budget は予備計測込みの時間比です。displaySD は前節と同じ指標です。deltaY と SE は全系列を同一 spp で比較した線形 SSS の平均輝度差と標準誤差です。
 
+[合成照明の検証](research/subsurface.md#sneeの照明と露出の検証)では ID に uniform-front、uniform-side、uniform-back、uniform-weak を指定します。これらは試験専用の予約名で、外部の照明データは不要です。例では同じ測定を基準露出と +2 段で集計します。
+
+```powershell
+cmd /c "tests\glass_furnace.cmd --sss-pilot uniform-side 128 64 151000 > build\pilot.log"
+python tests/subsurface_pilot.py build/pilot.log
+python tests/subsurface_pilot.py build/pilot.log --stops 2
+```
+
+linear は線形 SSS の輝度分散で選ぶ方式です。linearSD は各画素の線形 SSS 輝度の標準偏差の RMS、omit は1組ずつ除いたときの最小・最大です。--stops は表示だけを変更し、線形指標にはログの基準倍率を使います。dense は予備判定後に全有効画素を使って複数の spp で通常と併用の表示ノイズを比較します。
+
 ### SNEEの検算
 
 [SNEE の独立積分](research/subsurface.md#sneeの独立積分)は照明ファイル不要です。単位球内の散乱点からもう1回散乱して最初の微小面で透過する寄与を比較します。
