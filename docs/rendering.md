@@ -193,6 +193,23 @@ python tests/subsurface_rgb.py build-rgb-dragon-288/rgb-dragon.log build/oidn/bi
 
 ログ名は rgb-モデルID.log とします。PNG の左は色別、右は共有で背景黒。末尾の実行ファイルを省略すると OIDN 比較を省きます。OIDN 版は指定 spp の最初の組を表示します。64-256 は左64 spp・右256 spp で、実測時間の比は別途確認してください。
 
+### RGB共通経路の高spp比較
+
+[線形輝度の比較](research/subsurface.md#rgb共通経路の高spp比較)では1フォルダ64系列を使います。各系列は32 spp。上記の白色炉をビルドした後、リポジトリ直下から実行します。ID はローカルの照明 ID に置き換えてください。
+
+```powershell
+foreach ($seed in 361000,371000,381000,391000) {
+    $dir = New-Item -ItemType Directory "build-rgb-high-$seed" -ErrorAction Stop
+    Push-Location $dir
+    try {
+        ..\build\glass_furnace.exe --sss-rgb ID dragon 64 64 $seed > rgb-dragon.log
+    } finally { Pop-Location }
+}
+python tests/subsurface_rgb_convergence.py build-rgb-high-361000/rgb-dragon.log build-rgb-high-371000/rgb-dragon.log build-rgb-high-381000/rgb-dragon.log build-rgb-high-391000/rgb-dragon.log
+```
+
+同じ解像度・モデル・照明のログをシードが重複しない順に渡してください。照明 ID とシードの範囲はログから判別できません。12球の試験ではモデルを spheres、解像度を96、開始値を361000、371000、381000、391000、ログ名を rgb-spheres.log に変更します。指向性ライトなしの対照は別フォルダで開始値401000、411000の後に `sky-only` を指定し、この2ログだけで集計します。最初のログと同じフォルダに全系列の線形平均を表示変換した比較 PNG が出ます。表の percent は共通版 / 従来版 − 1 の百分率、omit-one は系列を1組ずつ外したときの範囲です。
+
 ### SNEEの高spp参照
 
 [参照画像との比較](research/subsurface.md#sneeの高spp参照)では、白色炉の実行ファイルをビルド後、リポジトリ直下で以下を実行します。初回用です。照明は side、front、back、weak から選びます。試験、参照2組、予備を異なるシード範囲で作ります。

@@ -650,8 +650,8 @@ int main(int argc, char** argv)
     if (argc==2 && std::string(argv[1])=="--sss-angles") return integral::angles() ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-integral") return integral::check() ? 0 : 1;
     const std::string command=argc>1 ? argv[1] : "";
-    if (argc==7 && command=="--sss-rgb")
-        return compareSubsurfaceImages(argv[2],std::atoi(argv[4]),std::atoi(argv[5]),true,false,false,
+    if (command=="--sss-rgb" && (argc==7 || (argc==8 && std::string(argv[7])=="sky-only")))
+        return compareSubsurfaceImages(argv[2],std::atoi(argv[4]),std::atoi(argv[5]),argc==7,false,false,
                                        std::strtoul(argv[6],nullptr,10),false,false,false,argv[3]) ? 0 : 1;
     if (argc==6 && command=="--sss-deep-pilot")
         return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,false,true,
