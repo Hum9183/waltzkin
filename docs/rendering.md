@@ -175,7 +175,7 @@ linear は線形 SSS の輝度分散で選ぶ方式です。linearSD は各画�
 
 ### RGB共通経路の検査
 
-[RGB 共通経路と MIS](research/subsurface.md#rgb共通経路の試験)は試験専用です。通常版のビルド後、白色炉と外部モデル不要の12球を次の順で実行します。画像比較には指向性ライトのある設定済みの Lighting ID と NumPy が必要です。
+[RGB 共通経路と MIS](research/subsurface.md#rgb共通経路の試験)は通常版でも選択できます。以下の試験では SNEE をオフにします。通常版のビルド後、白色炉と外部モデル不要の12球を次の順で実行します。画像比較には指向性ライトのある設定済みの Lighting ID と NumPy が必要です。
 
 ```powershell
 .\tests\glass_furnace.cmd --sss-rgb-check
@@ -209,6 +209,19 @@ python tests/subsurface_rgb_convergence.py build-rgb-high-361000/rgb-dragon.log 
 ```
 
 同じ解像度・モデル・照明のログをシードが重複しない順に渡してください。照明 ID とシードの範囲はログから判別できません。12球の試験ではモデルを spheres、解像度を96、開始値を361000、371000、381000、391000、ログ名を rgb-spheres.log に変更します。指向性ライトなしの対照は別フォルダで開始値401000、411000の後に `sky-only` を指定し、この2ログだけで集計します。最初のログと同じフォルダに全系列の線形平均を表示変換した比較 PNG が出ます。表の percent は共通版 / 従来版 − 1 の百分率、omit-one は系列を1組ずつ外したときの範囲です。
+
+### RGB経路共有とSNEEの統合
+
+[検証結果](research/subsurface.md#rgb経路共有とsneeの統合)。上記の白色炉試験をビルド後、ID を指向性ライトのある照明 ID に置き換えて実行します。独立積分は外部アセット不要です。
+
+```powershell
+cmd /c "cd build && glass_furnace.exe --sss-rgb-integral"
+cmd /c "cd build && glass_furnace.exe --sss-rgb-snee ID spheres 96 64 361000 > rgb-snee-spheres.log"
+python tests/subsurface_rgb_convergence.py build/rgb-snee-spheres.log
+python tests/subsurface_rgb.py build/rgb-snee-spheres.log
+```
+
+Dragon は `spheres 96` を `dragon 64` に、ログ名を `rgb-snee-dragon.log` に変更します。両方式で SNEE を有効にし、左が色別、右が共有です。通常の画像に加え、出口の指向性ライトの寄与を32 spp の合計で `direct-rgb-snee-*.bin` に保存します。exit direct はこれを平均した値、remaining は線形 SSS からの差し引きです。同名の出力は再実行時に上書きします。
 
 ### SNEEの高spp参照
 

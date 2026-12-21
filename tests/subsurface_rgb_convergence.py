@@ -24,6 +24,7 @@ def analyze(logs):
     if len(set(paths)) != len(paths) or len({p.stem for p in paths}) != 1:
         raise ValueError("Use distinct logs of the same model")
     frames = []
+    exits = []
     for log in paths:
         rows = [line.split() for line in log.read_text().splitlines() if line.startswith("IMAGE ")]
         assert sorted((int(r[1]), int(r[2])) for r in rows) == list(np.ndindex(64, 2))
@@ -36,6 +37,9 @@ def analyze(logs):
             assert np.isfinite(pair).all() and pair[..., :6].min() >= 0
             assert np.array_equal(pair[0, :, 6], pair[1, :, 6])
             frames.append(pair)
+            if log.stem.startswith("rgb-snee-"):
+                exits.append(np.stack([np.fromfile(log.with_name(f"direct-{log.stem}-{i}-{j}.bin"), "<f4")
+                                       .reshape(-1, 3) for j in range(2)]))
     images = np.stack(frames)
     del frames
     slots = images[0, 0, :, 6]
@@ -65,6 +69,14 @@ def analyze(logs):
               "display MAE", np.abs(shown[1]-shown[0]).mean(),
               "half MAE", split.mean(axis=(1, 2)))
         if label == "SSS":
+            if exits:
+                direct = np.stack(exits)[:, :, valid].astype(float)*(exposure/32)
+                assert np.isfinite(direct).all() and direct.min() >= 0
+                assert np.all(direct <= x + 1e-5*(1+x))
+                for name, term in [("exit direct", direct), ("remaining", x-direct)]:
+                    means = term.mean(axis=2) @ LUMA
+                    summarize(name, means)
+                    print(name, "SD of paired differences", np.diff(means, axis=1).std(ddof=1))
             # Describe the high-energy tail without removing it from the estimate.
             for mode in range(2):
                 samples = (x[:, mode] @ LUMA).ravel()
@@ -73,7 +85,7 @@ def analyze(logs):
                       np.partition(samples, -count)[-count:].sum()/samples.sum())
             all_y = images[..., 3:6].mean(axis=2, dtype=float) @ LUMA
             summarize("SSS with edges", all_y*exposure)
-            if paths[0].stem == "rgb-spheres":
+            if paths[0].stem.endswith("-spheres"):
                 assert set(slots[valid]) == set(range(12))
                 for row in range(3):
                     summarize(f"row {row}", x[:, :, slots[valid]//4 == row].mean(axis=2) @ LUMA)

@@ -80,7 +80,7 @@ def compare(log):
         filtered_pairs(images, log, exposure, valid, Path(sys.argv[2]).resolve())
     print("seconds", times, "valid", valid.sum())
     groups = {"all": valid}
-    if log.stem == "rgb-spheres":
+    if log.stem.endswith("-spheres"):
         groups.update({f"row{r}": valid & (slots//4 == r) for r in range(3)})
     for label, mask in groups.items():
         x = images[:, :, mask, :6].astype(float)*exposure

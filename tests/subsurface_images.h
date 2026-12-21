@@ -1,7 +1,7 @@
 // Run from build. Export linear Beauty and SSS for paired RGB comparisons.
 bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool direct, bool probe=false,
                              bool subdivision=false, unsigned seedOffset=0, bool sweep=false, bool pilot=false,
-                             bool deepPilot=false, const std::string& rgbModel={})
+                             bool deepPilot=false, const std::string& rgbModel={}, bool rgbSnee=false)
 {
     if (size<64 || size>2048 || runs<2 || runs>64) return false;
     if (pilot && (runs<16 || runs%8 || size%4)) return false;
@@ -53,10 +53,11 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
     struct Pixel { waltzkin::Vec3 beauty,sss; float slot; };
     static_assert(sizeof(Pixel)==7*sizeof(float));
     std::vector<Pixel> pixels(size*size);
-    if ((probe || subdivision) && !env.direct.enabled()) return false;
+    if ((probe || subdivision || rgbSnee) && !env.direct.enabled()) return false;
     static_assert(sizeof(ExitProbe)==21*sizeof(float));
     std::vector<ExitProbe> probes(probe ? pixels.size() : 0);
     std::vector<waltzkin::Vec3> delta(subdivision?pixels.size()*2:0);
+    std::vector<waltzkin::Vec3> directExit(rgbSnee ? pixels.size() : 0);
     constexpr int spp=32;
     // Multipliers of the existing depth-dependent probability, by roughness.
     constexpr float rates[][3]={{0,0,0},{1,1,1},{.5f,.5f,.5f},{.25f,.25f,.25f},
@@ -101,6 +102,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                     waltzkin::Vec3 n,pos,shading;
                     const auto* hit=intersectScene(scene,eye,ray,n,pos,nullptr,&shading);
                     if (!hit) continue;
+                    if (rgbSnee) sampler.rate=snee::connectionRate(*hit,env.direct,allLightingComponents);
                     if (subdivision) {
                         const float r=hit->material.roughness;
                         sampler.rate=pilot && mode ? snee::connectionRate(*hit,env.direct,allLightingComponents) : profile[r<.3f ? 0 : r<.7f ? 1 : 2];
@@ -121,6 +123,8 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                 }
                 out.beauty=sum.sum(allLightingComponents);
                 out.sss=sum.terms[subsurfaceTerm];
+                if (rgbSnee)
+                    directExit[sampleIndex]=snee::advance(sampler.retained,sampler.added,1);
                 if (subdivision) {
                     delta[2*sampleIndex]=sampler.added;
                     delta[2*sampleIndex+1]=sampler.removed;
@@ -132,13 +136,17 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
             return true;
         });
         const double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
-        const std::string prefix = rgb ? "rgb-"+rgbModel+"-" :
+        const std::string prefix = rgb ? (rgbSnee ? "rgb-snee-" : "rgb-")+rgbModel+"-" :
             deepPilot?"deep-":sparse?"pilot-":pilot?"eval-":sweep?"rate-":subdivision?"snee-":probe?"exit-":"walk-";
         const auto name=prefix+std::to_string(sequence)+"-"+std::to_string(mode)+".bin";
         std::ofstream file(name,std::ios::binary);
         if (!file.write(reinterpret_cast<const char*>(pixels.data()),pixelTotal*sizeof(Pixel))) return false;
         if (probe && !file.write(reinterpret_cast<const char*>(probes.data()),probes.size()*sizeof(ExitProbe)))
             return false;
+        if (rgbSnee) {
+            std::ofstream exits("direct-"+name,std::ios::binary);
+            if (!exits.write(reinterpret_cast<const char*>(directExit.data()),pixelTotal*sizeof(directExit[0]))) return false;
+        }
         if (subdivision && mode) {
             std::ofstream diffs((sweep || pilot) ? "delta-"+name : "delta-"+std::to_string(run)+".bin",std::ios::binary);
             if (!diffs.write(reinterpret_cast<const char*>(delta.data()),2*pixelTotal*sizeof(delta[0]))) return false;

@@ -291,6 +291,7 @@ constexpr const char* metalScatteringIds[]{"kulla", "smith", "approx"};
 waltzkin::MetalFresnel metalFresnel = waltzkin::MetalFresnel::Exact;
 bool interObjectBounces = false;
 bool subsurfaceSnee = false;
+bool subsurfaceRgb = false;
 bool shadowsEnabled = true;
 bool skyboxVisible = true;
 bool actualSize = true;
@@ -783,11 +784,12 @@ void pollAutomation(HWND window)
             if (metalScattering != next) redrawView(window);
             metalScattering = next;
         } else valid = false;
-    } else if (action == "bounces" || action == "snee") {
+    } else if (action == "bounces" || action == "snee" || action == "sssrgb") {
         int value;
         if ((args >> value) && (value == 0 || value == 1)) {
             const bool enabled = value != 0;
-            auto& setting = action == "snee" ? subsurfaceSnee : interObjectBounces;
+            auto& setting = action == "snee" ? subsurfaceSnee :
+                            action == "sssrgb" ? subsurfaceRgb : interObjectBounces;
             if (setting != enabled) redrawView(window);
             setting = enabled;
         } else valid = false;
@@ -2035,10 +2037,8 @@ Lighting traceThinSheet(const EnvironmentLighting& lighting, const std::vector<S
     return result;
 }
 
+#include "subsurface_rgb.h"
 #include "subsurface_snee.h"
-#ifdef WALTZKIN_SSS_EXIT_TEST
-#include "../tests/subsurface_rgb.h"
-#endif
 
 // Walk a closed homogeneous medium until the next boundary. Sampling the
 // extinction distance already accounts for transmittance on each segment.
@@ -2078,13 +2078,9 @@ bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p,
             distance = -b + std::sqrt(std::max(0.f,b*b + object.radius*object.radius - dot(v,v)));
             if (distance <= 0) return false;
         }
-#ifdef WALTZKIN_SSS_EXIT_TEST
         const float flight = rgbWalk::enabled
             ? rgbWalk::sample(m, distance, weight, rng)
             : -meanFreePath * std::log(1.f - random01(rng));
-#else
-        const float flight = -meanFreePath * std::log(1.f - random01(rng));
-#endif
         const auto start = p;
         const float t = std::min(flight,distance);
         p = {p.x + t*wi.x, p.y + t*wi.y, p.z + t*wi.z};
@@ -2118,6 +2114,8 @@ bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p,
             ++path.hits;
             path.previous = path.last;
             path.last = p;
+            path.previousWeight = path.lastWeight;
+            path.lastWeight = weight;
             snee::connect(*sampler, object, p, weight, meanFreePath, alpha, throughput, light, scene, out);
         }
         const float z = 2.f*random01(rng)-1.f;
@@ -2241,7 +2239,7 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
                 const auto delta=snee::sub(path.last,path.previous);
                 const auto w=snee::forwardWeight(sampler->rate,sphere,path.previous,position,
                     {-normal.x,-normal.y,-normal.z},wo,exitLight->direction,
-                    std::sqrt(dot(delta,delta)),path.flight,meanFreePath,alpha);
+                    std::sqrt(dot(delta,delta)),path.flight,meanFreePath,alpha,false,path.previousWeight);
                 const double reduction=(1-w)*exitLight->firstDensity;
                 exitLight->escapeDensity-=reduction;
 #ifdef WALTZKIN_SSS_EXIT_TEST
@@ -2256,6 +2254,9 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
             result.y += light.illuminanceLux.y * weight * attenuation.y * exitTransmission.y;
             result.z += light.illuminanceLux.z * weight * attenuation.z * exitTransmission.z;
 #ifdef WALTZKIN_SSS_EXIT_TEST
+            if (sampler && term==subsurfaceTerm)
+                sampler->retained=snee::advance(sampler->retained,
+                    product(attenuation,product(light.illuminanceLux,exitTransmission)),weight);
             if (exitProbe && term==subsurfaceTerm) {
                 const auto record=[&](waltzkin::Vec3& a,float w) {
                     a.x+=light.illuminanceLux.x*w*attenuation.x*exitTransmission.x;
@@ -2395,13 +2396,11 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
     }
     // Correlate the three walks without sharing a collision distance or roulette weight.
     auto red = randomBits(rng);
-#ifdef WALTZKIN_SSS_EXIT_TEST
     if (rgbWalk::enabled) {
-        if (sampler) throw std::logic_error("Shared RGB requires SNEE off");
-        trace(m.x, {1,1,1}, red);
+        // Both proposals use the longest mean free path for connection thinning.
+        trace(std::max({m.x,m.y,m.z}), {1,1,1}, red);
         return;
     }
-#endif
     auto green = red, blue = red;
     trace(m.x, {1,0,0}, red);
     trace(m.y, {0,1,0}, green);
@@ -2617,6 +2616,7 @@ struct RenderJob {
     MetalScattering scattering = MetalScattering::KullaConty;
 
     bool useSnee = false;
+    bool shareRgb = false;
 
     bool current() const
     {
@@ -2771,6 +2771,7 @@ void renderWorker(HWND window)
 
             // Each pixel keeps its sample sequence and sum on one worker per pass.
             renderPixelRanges(pixelCount, [&](std::size_t begin, std::size_t end) {
+                const rgbWalk::Scope shared(job.shareRgb);
                 for (auto index = begin; index < end; ++index) {
                     if (!job.current()) return false;
                     if (!mayHitSphere[index] && !job.traceSkybox) continue;
@@ -3032,7 +3033,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (!cached || cached->samples < samples) {
                     nextJob = {&lighting, assets.spheres, preview ? SampleLimits{2,2,2,2,2,2} : sampleLimits, interObjectBounces,
                                shadowsEnabled, camera, resolution, samples, preview ? 1 : cameraAaSamples,
-                               revision, shadow, !preview, metalScattering, subsurfaceSnee};
+                               revision, shadow, !preview, metalScattering, subsurfaceSnee, subsurfaceRgb};
                     pendingJob = true;
                     renderRequested.notify_one();
                 }
@@ -3302,6 +3303,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (ImGui::Checkbox("Inter-object bounces", &interObjectBounces)) {
                     redrawView(window);
                 }
+                if (ImGui::Checkbox("Subsurface RGB sharing", &subsurfaceRgb)) redrawView(window);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Share one scattering path across RGB using distance MIS.\n"
+                                      "Experimental. Can be combined with Subsurface SNEE.");
                 if (ImGui::Checkbox("Subsurface SNEE", &subsurfaceSnee)) redrawView(window);
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Extra directional light samples for rough SSS spheres and closed meshes.\n"
@@ -3741,7 +3746,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                   << " expensive=" << viewport.selfReflection
                   << " reflectionGrid=" << viewport.reflectionGrid().width << 'x' << viewport.reflectionGrid().height
                   << " rasterfresnel=" << (rasterBelcour ? "belcour" : "schlick")
-                  << " snee=" << subsurfaceSnee << " metalms=" << metalScatteringIds[static_cast<int>(metalScattering)]
+                  << " snee=" << subsurfaceSnee << " sssrgb=" << subsurfaceRgb
+                  << " metalms=" << metalScatteringIds[static_cast<int>(metalScattering)]
                   << " metalfresnel=" << (metalFresnel == waltzkin::MetalFresnel::Exact ? "exact" : "approx")
                   << " shadows=" << shadowsEnabled << " skybox=" << skyboxVisible
                   << " actualsize=" << actualSize

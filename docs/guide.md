@@ -56,6 +56,8 @@ HDRIの変換結果、ラスタ用の事前積分済み環境光、BRDF LUTは `
 
 **Spheres → Subsurface** は左から Marble、Apple、Potato、Skin 1、上から粗さ 0.1、0.5、0.9 です。**Debug → Subsurface** で内部散乱した光を、**Transmission** で内部散乱せずに出た光を確認できます。**Inter-object bounces** がオフでも物体内部の散乱は続きます。ラスタでは不透明な代替表示になります。
 
+**Path Tracing → Subsurface RGB sharing**（実験用、既定オフ）は RGB で散乱位置を共有し、色ごとの重みを補正します。切り替えると再集積します。SNEE と独立に設定できます。[併用試験](research/subsurface.md#rgb経路共有とsneeの統合)では色むらが減りましたが、明暗の粒は残ります。
+
 **Path Tracing → Subsurface SNEE**（既定オフ）は、カメラから直接見える粗面の SSS 解析球と閉じた均質メッシュで、内部散乱から指向性ライトへつながる経路を追加でサンプルします。切り替えると再集積します。1 spp の処理時間が増え、[同じ時間での画質](research/subsurface.md#粗さ別のsnee接続確率)は照明によって変わります。[メッシュでの検証](research/subsurface.md#メッシュへのsnee)には Dragon を使用しました。開いた面や非多様体は対象外です。滑面や指向性ライトのない環境では通常の追跡を続けます。
 
 CPU パストレで **Sheet** を選ぶと、平面に Thin Glass が適用されます。**Materials → Preset** で Thin Glass（無色）と Green Thin Glass（緑）をそれぞれ Roughness 0、0.1、0.25、0.5 から選べます。0 では背景が直進透過し、粗面では表裏で散乱してぼけます。Debug の **Transmission** で透過光を確認できます。反射は **Indirect Specular** に入り、粗面で指向性ライトを直接反射する単一散乱分は **Direct Specular** に入ります。板越しに別の物体を見るには **Inter-object bounces** をオンにしてください。
@@ -162,6 +164,8 @@ Waltzkinのウィンドウを開いた状態で、リポジトリのルートか
 .\control.ps1 materials reset
 .\control.ps1 metalfresnel approx
 .\control.ps1 metalfresnel exact
+.\control.ps1 sssrgb 1
+.\control.ps1 sssrgb 0
 .\control.ps1 snee 1
 .\control.ps1 snee 0
 .\control.ps1 metalms approx

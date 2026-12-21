@@ -198,6 +198,80 @@ bool compare(Case test, double ref, double drift, int batches, unsigned seed, fl
     return ok;
 }
 
+// Compare shared forward and reverse flights to three scalar quadratures.
+// Start uniformly in volume so the connection rate varies with depth.
+bool checkShared()
+{
+    Sphere s{{},1,{}};
+    auto& mat=s.material;
+    mat.ior=1.3f;
+    mat.meanFreePath={.6f,.3f,.15f};
+    mat.scatteringAlbedo={.93f,.77f,.51f};
+    const V start{.6f,.8f,1};
+    const float inv=1/mat.ior;
+    DirectLight light{{0,0,1},{1,0,0},{0,1,0},{1000,1000,1000}};
+    constexpr int batches=64;
+    bool passed=true;
+    for (float rough : {.1f,.5f,.9f}) {
+        mat.roughness=rough;
+        const float alpha=rough*rough;
+        const float rate=snee::connectionRate(s,light,subsurfaceComponent);
+        double rows[batches][3]{};
+        lut::parallel(batches,[&](int index){
+            rgbWalk::enabled=true;
+            std::mt19937 seeds(45820+index);
+            for (int trial=0;trial<count/4;++trial) {
+                std::uint32_t rng=seeds();
+                snee::Sampler sampler{rate,static_cast<unsigned>(seeds()),true};
+                const float radius=std::cbrt(random01(rng));
+                const V i=snee::advance({},direction(rng),radius);
+                V out{};
+                snee::connect(sampler,s,i,start,.6f,alpha,inv*inv,light,{},out);
+                auto forward=[&]() {
+                    V weight=start;
+                    const float r=rgbWalk::sample(mat,2,weight,rng);
+                    const V j=snee::advance(i,direction(rng),r);
+                    if (dot(j,j)>=1) return;
+                    weight=product(weight,mat.scatteringAlbedo);
+                    const V v=direction(rng);
+                    const float b=dot(j,v), t=b+std::sqrt(b*b+1-dot(j,j));
+                    if (rgbWalk::sample(mat,t,weight,rng)<t) return;
+                    const V k=snee::advance(j,v,-t), n=unitVector(k);
+                    const float u=random01(rng), az=random01(rng);
+                    float axial;
+                    const V l=light.sample(u,az,axial);
+                    if (dot(n,l)<=0) return;
+                    DielectricLightSample ls{l};
+                    sampleDielectricBoundary({-n.x,-n.y,-n.z},v,alpha,inv,rng,&ls);
+                    const double w=snee::forwardWeight(rate,s,i,k,n,v,l,r,t,.6f,alpha,false,start);
+                    out=snee::advance(out,weight,float(w*ls.firstDensity/axial));
+                };
+                forward();
+                int c=0;
+                for (float value:{out.x,out.y,out.z}) rows[index][c++]+=double(value)/(count/4);
+            }
+            rgbWalk::enabled=false;
+        });
+        const V scale=product(start,mat.scatteringAlbedo);
+        const float lengths[]={mat.meanFreePath.x,mat.meanFreePath.y,mat.meanFreePath.z};
+        int c=0;
+        for (float factor:{scale.x,scale.y,scale.z}) {
+            const Case test{mat.ior,rough,lengths[c],true};
+            const double ref=factor*reference(test,128);
+            const double drift=std::abs(ref-factor*reference(test,64));
+            double mean=0,sq=0;
+            for (auto& row:rows) mean+=row[c]/batches;
+            for (auto& row:rows) sq+=std::pow(row[c]-mean,2);
+            const double se=std::sqrt(sq/(batches*(batches-1)));
+            printf("rough %.1f ch %d ref %.8g mean %.8g SE %.6g z %+.3f drift %.6g%%\n",
+                   rough,c,ref,mean,se,(mean-ref)/se,100*drift/ref);
+            passed &= se>0 && drift<.001*ref && std::abs(mean-ref)<=5*se+drift;
+            ++c;
+        }
+    }
+    return passed;
+}
+
 bool check()
 {
     bool ok=true;

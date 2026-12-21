@@ -9,7 +9,7 @@ struct Sampler {
     std::uint32_t stream;
     bool checkVisibility;
 #ifdef WALTZKIN_SSS_EXIT_TEST
-    V added{}, removed{};
+    V added{}, removed{}, retained{};
 #endif
 };
 
@@ -23,7 +23,7 @@ float connectionRate(const Sphere& sphere, const DirectLight& light, unsigned ac
 }
 
 struct Segment {
-    V previous{},last{};
+    V previous{},last{},previousWeight{},lastWeight{};
     unsigned hits=0;
     float flight=0;
 };
@@ -59,7 +59,7 @@ bool clearSegment(const Sphere& s,V i,V j)
 // Compare densities in dV(j) dA(k). The light and height samples are shared.
 // Common t^-2 cancels. v points from k towards j, n is the outward normal.
 double forwardWeight(float rate,const Sphere& s,V i,V k,V n,V v,V l,double r,double t,
-                     float m,float alpha,bool sampledExit=false)
+                     float m,float alpha,bool sampledExit=false, V startWeight={}, V* connection=nullptr)
 {
     const V delta=sub(i,k);
     const double d2=dot(delta,delta);
@@ -77,9 +77,11 @@ double forwardWeight(float rate,const Sphere& s,V i,V k,V n,V v,V l,double r,dou
     if (s.mesh && !sampledExit &&
         !firstBoundary(s,i,unitVector(sub(k,i)),float(std::sqrt(d2)))) return 1;
     // Distance is exponential from k, rejected beyond the opposite wall.
-    // Cancel exp(-t/m)/m and one uniform direction from both techniques.
-    const double f=uniform*cv*std::exp(-r/m)/(r*r);
     const double b=probability(rate,s,i,m)*ck/(d2*std::sqrt(d2))*pdfV;
+    if (rgbWalk::enabled)
+        return rgbWalk::balance(s.material,startWeight,r,t,uniform*cv/(r*r),b,connection);
+    // Only scalar flights can cancel exp(-t/m)/m from both densities.
+    const double f=uniform*cv*std::exp(-r/m)/(r*r);
     return b>0 ? f/(f+b) : 1;
 }
 
@@ -117,12 +119,21 @@ void connect(Sampler& sampler,const Sphere& s,V i,V attenuation,float m,float al
     const float scale=inv*cosL-std::sqrt(1-inv*inv*(1-cosL*cosL));
     const V v=unitVector({scale*h.x-inv*l.x,scale*h.y-inv*l.y,scale*h.z-inv*l.z});
     const float cv=-dot(n,v);
-    const float t=-m*std::log1p(-u());
+    float reverseM=m;
+    if (rgbWalk::enabled)
+        reverseM=rgbWalk::mixture(s.material,attenuation).choose(s.material.meanFreePath,u());
+    const float t=-reverseM*std::log1p(-u());
     if (t<=0 || cv<=0 || (!s.mesh && t>=2*s.radius*cv)) return;
     const V j=advance(k,v,t), delta=sub(j,i);
     if (s.mesh && (!clearSegment(s,i,j) || !firstBoundary(s,j,{-v.x,-v.y,-v.z},t))) return;
     const double r=std::sqrt(dot(delta,delta));
-    const double w=forwardWeight(sampler.rate,s,i,k,n,v,l,r,t,m,alpha,true);
+    V connection{};
+    double w=forwardWeight(sampler.rate,s,i,k,n,v,l,r,t,m,alpha,true,attenuation,&connection);
+    if (rgbWalk::enabled) {
+        attenuation=connection;
+        if (!hasEnergy(attenuation)) return;
+        w=1;
+    }
     if (w<=0) return;
     const double height=std::pow(std::max(1.e-12,double(u())),
         2.*cv/(cv+std::sqrt(cv*cv+alpha*alpha*std::max(0.f,1-cv*cv))));
