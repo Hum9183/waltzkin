@@ -3288,7 +3288,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 }
                 if (ImGui::Checkbox("Subsurface SNEE", &subsurfaceSnee)) redrawView(window);
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Extra directional light samples for rough subsurface spheres.\n"
+                    ImGui::SetTooltip("Extra directional light samples for rough SSS spheres and closed meshes.\n"
                                       "Slower per sample. Noise reduction depends on lighting.");
                 if (lookdevTreeNode(Section::metal, "Metal")) {
                     int fresnel = static_cast<int>(metalFresnel);

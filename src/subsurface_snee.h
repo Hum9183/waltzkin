@@ -1,4 +1,4 @@
-// Top-down subdivision estimator for a convex homogeneous sphere.
+// Top-down subdivision for a closed homogeneous sphere or triangle mesh.
 // Koerner et al. (2016), sections 4-5. The terminal event is one GGX facet.
 namespace snee {
 using V = waltzkin::Vec3;
@@ -16,7 +16,7 @@ struct Sampler {
 float connectionRate(const Sphere& sphere, const DirectLight& light, unsigned active)
 {
     const auto& m = sphere.material;
-    if (!(active & subsurfaceComponent) || sphere.mesh || m.thinWalled ||
+    if (!(active & subsurfaceComponent) || m.thinWalled ||
         m.meanFreePath.x <= 0 || m.ior <= 1 || !roughDielectric(m) || !light.enabled())
         return 0;
     return m.roughness < .3f ? 1.f : m.roughness < .7f ? .5f : .25f;
@@ -31,15 +31,35 @@ constexpr double uniform=1.0/(4*pi);
 
 double probability(float rate,const Sphere& s,V i,float m)
 {
+    // Distance to the bounding sphere is not a lower bound on mesh depth.
+    if (s.mesh) return rate;
     const V v=sub(i,s.center);
     const double depth=std::max(0.f,s.radius-std::sqrt(dot(v,v)));
     return rate*std::exp(-depth/m);
 }
 
+// Trace from the interior, avoiding a ray starting exactly on a triangle.
+// Both proposals must see the same first boundary, including in concavities.
+bool firstBoundary(const Sphere& s,V origin,V direction,float distance)
+{
+    V normal;
+    float hit=std::numeric_limits<float>::infinity();
+    return s.mesh->intersect(origin,direction,hit,normal) &&
+           std::abs(hit-distance)<=s.radius*2.e-6f;
+}
+
+bool clearSegment(const Sphere& s,V i,V j)
+{
+    const V delta=sub(j,i);
+    V normal;
+    float limit=1;
+    return !s.mesh->intersect(i,delta,limit,normal);
+}
+
 // Compare densities in dV(j) dA(k). The light and height samples are shared.
 // Common t^-2 cancels. v points from k towards j, n is the outward normal.
 double forwardWeight(float rate,const Sphere& s,V i,V k,V n,V v,V l,double r,double t,
-                     float m,float alpha)
+                     float m,float alpha,bool sampledExit=false)
 {
     const V delta=sub(i,k);
     const double d2=dot(delta,delta);
@@ -54,6 +74,8 @@ double forwardWeight(float rate,const Sphere& s,V i,V k,V n,V v,V l,double r,dou
     const double denom=dot(tangent,tangent)+a2*ch*ch;
     const double jac=eta*eta*vh/((lh+eta*vh)*(lh+eta*vh));
     const double pdfV=ch*a2/(pi*denom*denom)*jac;
+    if (s.mesh && !sampledExit &&
+        !firstBoundary(s,i,unitVector(sub(k,i)),float(std::sqrt(d2)))) return 1;
     // Distance is exponential from k, rejected beyond the opposite wall.
     // Cancel exp(-t/m)/m and one uniform direction from both techniques.
     const double f=uniform*cv*std::exp(-r/m)/(r*r);
@@ -68,11 +90,20 @@ void connect(Sampler& sampler,const Sphere& s,V i,V attenuation,float m,float al
     if (u()>=probability(sampler.rate,s,i,m)) return;
     const float z=2*u()-1, phi=2*pi*u(), radial=std::sqrt(std::max(0.f,1-z*z));
     const V probe{radial*std::cos(phi),radial*std::sin(phi),z};
-    const V p=sub(i,s.center);
-    const float b=dot(p,probe);
-    const float d=std::sqrt(std::max(0.f,b*b+s.radius*s.radius-dot(p,p)))-b;
-    if (!(d>0)) return;
-    const V k=advance(i,probe,d), n=unitVector(sub(k,s.center));
+    V k,n;
+    if (s.mesh) {
+        float d=std::numeric_limits<float>::infinity();
+        if (!s.mesh->intersect(i,probe,d,n)) return;
+        k=advance(i,probe,d);
+        n={-n.x,-n.y,-n.z}; // intersect returns the ray-facing geometric normal.
+    } else {
+        const V p=sub(i,s.center);
+        const float b=dot(p,probe);
+        const float d=std::sqrt(std::max(0.f,b*b+s.radius*s.radius-dot(p,p)))-b;
+        if (!(d>0)) return;
+        k=advance(i,probe,d);
+        n=unitVector(sub(k,s.center));
+    }
     float axial;
     const float x=u(), y=u();
     const V l=light.sample(x,y,axial);
@@ -87,10 +118,11 @@ void connect(Sampler& sampler,const Sphere& s,V i,V attenuation,float m,float al
     const V v=unitVector({scale*h.x-inv*l.x,scale*h.y-inv*l.y,scale*h.z-inv*l.z});
     const float cv=-dot(n,v);
     const float t=-m*std::log1p(-u());
-    if (t<=0 || t>=2*s.radius*cv) return;
+    if (t<=0 || cv<=0 || (!s.mesh && t>=2*s.radius*cv)) return;
     const V j=advance(k,v,t), delta=sub(j,i);
+    if (s.mesh && (!clearSegment(s,i,j) || !firstBoundary(s,j,{-v.x,-v.y,-v.z},t))) return;
     const double r=std::sqrt(dot(delta,delta));
-    const double w=forwardWeight(sampler.rate,s,i,k,n,v,l,r,t,m,alpha);
+    const double w=forwardWeight(sampler.rate,s,i,k,n,v,l,r,t,m,alpha,true);
     if (w<=0) return;
     const double height=std::pow(std::max(1.e-12,double(u())),
         2.*cv/(cv+std::sqrt(cv*cv+alpha*alpha*std::max(0.f,1-cv*cv))));

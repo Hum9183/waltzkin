@@ -223,7 +223,7 @@ bool checkTintedSheet(EnvironmentLighting& env)
     return true;
 }
 
-Sphere furnaceCube()
+Sphere furnaceCube(bool dent = false)
 {
     // The center of the top face approximates a half-space. Record leakage separately.
     const auto path = std::filesystem::temp_directory_path() /
@@ -232,7 +232,10 @@ Sphere furnaceCube()
         std::ofstream file(path);
         file << "v -1 -1 -1\nv 1 -1 -1\nv 1 1 -1\nv -1 1 -1\n"
                 "v -1 -1 1\nv 1 -1 1\nv 1 1 1\nv -1 1 1\n"
-                "f 4 3 2 1\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n";
+                "f 4 3 2 1\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n";
+        if (dent)
+            file << "v 0 0 -0.4\nf 5 6 9\nf 6 7 9\nf 7 8 9\nf 8 5 9\n";
+        else file << "f 5 6 7 8\n";
     }
     Sphere cube{{},std::sqrt(3.f),{}};
     cube.mesh = waltzkin::Mesh::load(path,{},cube.radius);
@@ -262,6 +265,67 @@ bool loadUniformSky(EnvironmentLighting& env)
 #include "subsurface_images.h"
 #include "subsurface_integral.h"
 #include "subsurface_angles.h"
+
+bool checkMeshSnee(EnvironmentLighting& env)
+{
+    env.direct={{1,0,0},{0,0,-1},{0,1,0},{1000,1000,1000}};
+    bool passed=true;
+    for (bool dent : {false,true}) {
+        auto cube=furnaceCube(dent);
+        if (!cube.mesh) return false;
+        const snee::V i{-.75f,0,.2f}, j{.75f,0,.2f};
+        if (snee::clearSegment(cube,i,j)==dent ||
+            snee::firstBoundary(cube,i,{1,0,0},1.75f)==dent) return false;
+        auto& mat=cube.material;
+        mat.meanFreePath={.4f,.4f,.4f};
+        mat.ior=1.4f;
+        mat.scatteringAlbedo={.9f,.9f,.9f};
+        for (float rough : {.1f,.5f,.9f}) {
+            mat.roughness=rough;
+            const std::vector<Sphere> scene{cube};
+            const float rate=snee::connectionRate(cube,env.direct,subsurfaceComponent);
+            if (!rate || snee::connectionRate(cube,env.direct,transmissionComponent)) return false;
+            constexpr int samples=8192;
+            const int batches=rough<.2f ? 1024 : 32;
+            struct Pair { double base=0,delta=0,added=0; bool valid=true; };
+            std::vector<Pair> results(batches);
+            lut::parallel(batches,[&](int b){
+                auto& row=results[b];
+                std::mt19937 seeds(89301+b);
+                for (int k=0;k<samples;++k) {
+                    std::uint32_t a=seeds(), c=a;
+                    snee::Sampler sampler{rate,static_cast<std::uint32_t>(seeds()),true};
+                    const auto eval=[&](std::uint32_t& rng,snee::Sampler* extra) {
+                        const snee::V n{1,0,0};
+                        return traceSurface(env,scene,{1,.1f,.2f},n,n,n,cube,false,2,rng,
+                            false,true,MetalScattering::KullaConty,false,subsurfaceComponent,
+                            nullptr,true,extra).terms[subsurfaceTerm].x;
+                    };
+                    const double base=eval(a,nullptr), combined=eval(c,&sampler);
+                    const double delta=combined-base;
+                    row.valid &= a==c && std::isfinite(combined) && combined>=0 &&
+                        std::abs(delta-sampler.added.x+sampler.removed.x)<1.e-4*(1+base+combined);
+                    row.base+=base/samples;
+                    row.delta+=delta/samples;
+                    row.added+=sampler.added.x/samples;
+                }
+            });
+            double base=0,delta=0,added=0,var=0;
+            for (auto row:results) {
+                if (!row.valid) return false;
+                base+=row.base/batches;
+                delta+=row.delta/batches;
+                added+=row.added/batches;
+            }
+            for (auto row:results) var+=(row.delta-delta)*(row.delta-delta);
+            const double se=std::sqrt(var/(batches*(batches-1)));
+            printf("mesh dent %d rough %.1f base %.7f added %.7f delta %+.7f SE %.7f z %+.3f\n",
+                   dent,rough,base,added,delta,se,delta/se);
+            passed &= added>0 && se>0 && std::abs(delta)<5*se;
+        }
+    }
+    return passed;
+}
 
 bool checkSubsurfaceReflectance(const EnvironmentLighting& env)
 {
@@ -548,6 +612,7 @@ int main(int argc, char** argv)
         return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),argc==5) ? 0 : 1;
     EnvironmentLighting env{};
     if (!loadUniformSky(env)) return 2;
+    if (command=="--sss-mesh") return checkMeshSnee(env) ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-roulette") return lut::compareRoulette(env) ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-high") return lut::high::compareHigh(env) ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-lut") {
