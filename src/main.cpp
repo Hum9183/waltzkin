@@ -2036,6 +2036,9 @@ Lighting traceThinSheet(const EnvironmentLighting& lighting, const std::vector<S
 }
 
 #include "subsurface_snee.h"
+#ifdef WALTZKIN_SSS_EXIT_TEST
+#include "../tests/subsurface_rgb.h"
+#endif
 
 // Walk a closed homogeneous medium until the next boundary. Sampling the
 // extinction distance already accounts for transmittance on each segment.
@@ -2075,7 +2078,13 @@ bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p,
             distance = -b + std::sqrt(std::max(0.f,b*b + object.radius*object.radius - dot(v,v)));
             if (distance <= 0) return false;
         }
+#ifdef WALTZKIN_SSS_EXIT_TEST
+        const float flight = rgbWalk::enabled
+            ? rgbWalk::sample(m, distance, weight, rng)
+            : -meanFreePath * std::log(1.f - random01(rng));
+#else
         const float flight = -meanFreePath * std::log(1.f - random01(rng));
+#endif
         const auto start = p;
         const float t = std::min(flight,distance);
         p = {p.x + t*wi.x, p.y + t*wi.y, p.z + t*wi.z};
@@ -2386,6 +2395,13 @@ void traceDielectric(const EnvironmentLighting& lighting, const std::vector<Sphe
     }
     // Correlate the three walks without sharing a collision distance or roulette weight.
     auto red = randomBits(rng);
+#ifdef WALTZKIN_SSS_EXIT_TEST
+    if (rgbWalk::enabled) {
+        if (sampler) throw std::logic_error("Shared RGB requires SNEE off");
+        trace(m.x, {1,1,1}, red);
+        return;
+    }
+#endif
     auto green = red, blue = red;
     trace(m.x, {1,0,0}, red);
     trace(m.y, {0,1,0}, green);

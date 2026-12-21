@@ -1,14 +1,22 @@
 // Run from build. Export linear Beauty and SSS for paired RGB comparisons.
 bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool direct, bool probe=false,
                              bool subdivision=false, unsigned seedOffset=0, bool sweep=false, bool pilot=false,
-                             bool deepPilot=false)
+                             bool deepPilot=false, const std::string& rgbModel={})
 {
     if (size<64 || size>2048 || runs<2 || runs>64) return false;
     if (pilot && (runs<16 || runs%8 || size%4)) return false;
     assetsDirectory=std::filesystem::current_path().parent_path()/"assets";
-    if (!loadAssetSets() || !selectPreset(assetSets.front(),"subsurface")) return false;
-    const auto& scene=*assetSets.front().spheres;
-    if (scene.size()!=12) return false;
+    if (!loadAssetSets()) return false;
+    const bool rgb=!rgbModel.empty();
+    const auto model=std::find_if(assetSets.begin(),assetSets.end(),
+        [&](const auto& item){return item.id==(rgb ? rgbModel : "spheres");});
+    if (model==assetSets.end() || (model->id=="spheres" && !selectPreset(*model,"subsurface"))) return false;
+    auto scene=*model->spheres;
+    if (rgb && rgbModel!="spheres") {
+        const int skin=materialIndex("subsurface.skin-10");
+        if (skin<0 || scene.empty()) return false;
+        for (auto& object:scene) object.material=materialLibrary[skin].value;
+    } else if (scene.size()!=12) return false;
     EnvironmentLighting env;
     double exposure=1;
     if (pilot && id.rfind("uniform-",0)==0) {
@@ -71,7 +79,8 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
         const auto start=std::chrono::steady_clock::now();
         renderPixelRanges(pixelTotal,[&](size_t begin,size_t end) {
             const auto saved=walkPolicy;
-            walkPolicy=mode && !subdivision ? WalkPolicy::Early : WalkPolicy::Fixed;
+            rgbWalk::enabled=rgb && mode;
+            walkPolicy=mode && !subdivision && !rgb ? WalkPolicy::Early : WalkPolicy::Fixed;
             for (auto sampleIndex=begin;sampleIndex<end;++sampleIndex) {
                 const auto phase=(run/8*7)%16;
                 const auto i=sparse ? (4*(sampleIndex/(size/4))+phase/4)*size+
@@ -118,12 +127,14 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                 }
             }
             exitProbe=nullptr;
+            rgbWalk::enabled=false;
             walkPolicy=saved;
             return true;
         });
         const double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
-        const auto name=std::string(deepPilot?"deep-":sparse?"pilot-":pilot?"eval-":sweep?"rate-":subdivision?"snee-":probe?"exit-":"walk-")+
-            std::to_string(sequence)+"-"+std::to_string(mode)+".bin";
+        const std::string prefix = rgb ? "rgb-"+rgbModel+"-" :
+            deepPilot?"deep-":sparse?"pilot-":pilot?"eval-":sweep?"rate-":subdivision?"snee-":probe?"exit-":"walk-";
+        const auto name=prefix+std::to_string(sequence)+"-"+std::to_string(mode)+".bin";
         std::ofstream file(name,std::ios::binary);
         if (!file.write(reinterpret_cast<const char*>(pixels.data()),pixelTotal*sizeof(Pixel))) return false;
         if (probe && !file.write(reinterpret_cast<const char*>(probes.data()),probes.size()*sizeof(ExitProbe)))

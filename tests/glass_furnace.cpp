@@ -327,6 +327,57 @@ bool checkMeshSnee(EnvironmentLighting& env)
     return passed;
 }
 
+bool checkRgbWalk(const EnvironmentLighting& env)
+{
+    for (bool mesh : {false,true}) for (bool absorbing : {false,true}) {
+        Sphere s=mesh ? furnaceCube() : Sphere{{},1,{}};
+        if (mesh && !s.mesh) return false;
+        auto& m=s.material;
+        m.ior=absorbing ? 1.3f : 1.f;
+        m.roughness=.5f;
+        m.meanFreePath=absorbing ? waltzkin::Vec3{.129533679f,.095238095f,.067114094f}
+                                 : waltzkin::Vec3{2,1,.5f};
+        m.scatteringAlbedo=absorbing ? waltzkin::Vec3{.958549223f,.838095238f,.677852349f}
+                                     : waltzkin::Vec3{1,1,1};
+        constexpr int batches=64, samples=4096;
+        double rows[batches][2][6]{};
+        lut::parallel(batches,[&](int b){
+            std::mt19937 seeds(9821+b);
+            const waltzkin::Vec3 n{0,0,1};
+            for (int k=0;k<samples;++k) {
+                const auto seed=seeds();
+                for (int mode=0;mode<2;++mode) {
+                    rgbWalk::enabled=mode!=0;
+                    std::uint32_t rng=seed;
+                    const auto l=traceSurface(env,{},n,n,n,n,s,false,2,rng,false,true,
+                                              MetalScattering::KullaConty);
+                    const auto total=l.sum(allLightingComponents), straight=l.terms[transmissionTerm];
+                    int ch=0;
+                    for (float value:{total.x,total.y,total.z,straight.x,straight.y,straight.z})
+                        rows[b][mode][ch++]+=double(value)/samples;
+                }
+            }
+            rgbWalk::enabled=false;
+        });
+        for (int ch=0;ch<(absorbing?3:6);++ch) {
+            const double reference=ch<3 ? 1. : std::exp(-double(1<<(ch-3)));
+            double base=0,shared=0,mean=0,sq=0;
+            for (const auto& row:rows) {
+                base+=row[0][ch]/batches;
+                shared+=row[1][ch]/batches;
+                const double delta=row[1][ch]-(absorbing ? row[0][ch] : reference);
+                mean+=delta/batches;
+                sq+=delta*delta/batches;
+            }
+            const double se=std::sqrt(std::max(0.,sq-mean*mean)/(batches-1));
+            printf("mesh %d skin %d ch %d base %.6f shared %.6f error %+.6f SE %.6f\n",
+                   mesh,absorbing,ch,base,shared,mean,se);
+            if (!std::isfinite(shared) || std::abs(mean)>5*se+1.e-5) return false;
+        }
+    }
+    return true;
+}
+
 bool checkSubsurfaceReflectance(const EnvironmentLighting& env)
 {
     const auto limits = waltzkin::vanDeHulstAlbedo({0,1,.72f});
@@ -599,6 +650,9 @@ int main(int argc, char** argv)
     if (argc==2 && std::string(argv[1])=="--sss-angles") return integral::angles() ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-integral") return integral::check() ? 0 : 1;
     const std::string command=argc>1 ? argv[1] : "";
+    if (argc==7 && command=="--sss-rgb")
+        return compareSubsurfaceImages(argv[2],std::atoi(argv[4]),std::atoi(argv[5]),true,false,false,
+                                       std::strtoul(argv[6],nullptr,10),false,false,false,argv[3]) ? 0 : 1;
     if (argc==6 && command=="--sss-deep-pilot")
         return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,false,true,
                                        std::strtoul(argv[5],nullptr,10),false,true,true) ? 0 : 1;
@@ -612,6 +666,7 @@ int main(int argc, char** argv)
         return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),argc==5) ? 0 : 1;
     EnvironmentLighting env{};
     if (!loadUniformSky(env)) return 2;
+    if (command=="--sss-rgb-check") return checkRgbWalk(env) ? 0 : 1;
     if (command=="--sss-mesh") return checkMeshSnee(env) ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-roulette") return lut::compareRoulette(env) ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-high") return lut::high::compareHigh(env) ? 0 : 1;

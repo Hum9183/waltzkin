@@ -173,6 +173,26 @@ python tests/subsurface_pilot.py build/pilot.log --stops 2
 
 linear は線形 SSS の輝度分散で選ぶ方式です。linearSD は各画素の線形 SSS 輝度の標準偏差の RMS、omit は1組ずつ除いたときの最小・最大です。--stops は表示だけを変更し、線形指標にはログの基準倍率を使います。dense は予備判定後に全有効画素を使って複数の spp で通常と併用の表示ノイズを比較します。
 
+### RGB共通経路の検査
+
+[RGB 共通経路と MIS](research/subsurface.md#rgb共通経路の試験)は試験専用です。通常版のビルド後、白色炉と外部モデル不要の12球を次の順で実行します。画像比較には指向性ライトのある設定済みの Lighting ID と NumPy が必要です。
+
+```powershell
+.\tests\glass_furnace.cmd --sss-rgb-check
+cmd /c "cd build && glass_furnace.exe --sss-rgb ID spheres 128 16 272000 > rgb-spheres.log"
+python tests/subsurface_rgb.py build/rgb-spheres.log
+```
+
+Dragon はローカルにモデルを登録した場合に実行できます。モデル ID が spheres 以外なら全スロットに subsurface.skin-10 を適用します。引数は照明 ID、モデル ID、正方形の辺長、系列数（集計には4以上）、開始シードのオフセットです。同じモデルの出力は上書きするので条件ごとに別の出力先を使います。作業ディレクトリはリポジトリ直下の子フォルダにしてください。
+
+```powershell
+New-Item -ItemType Directory build-rgb-dragon-288
+cmd /c "cd build-rgb-dragon-288 && ..\build\glass_furnace.exe --sss-rgb ID dragon 288 8 274000 > rgb-dragon.log"
+python tests/subsurface_rgb.py build-rgb-dragon-288/rgb-dragon.log build/oidn/bin/oidnDenoise.exe
+```
+
+ログ名は rgb-モデルID.log とします。PNG の左は色別、右は共有で背景黒。末尾の実行ファイルを省略すると OIDN 比較を省きます。OIDN 版は指定 spp の最初の組を表示します。64-256 は左64 spp・右256 spp で、実測時間の比は別途確認してください。
+
 ### SNEEの高spp参照
 
 [参照画像との比較](research/subsurface.md#sneeの高spp参照)では、白色炉の実行ファイルをビルド後、リポジトリ直下で以下を実行します。初回用です。照明は side、front、back、weak から選びます。試験、参照2組、予備を異なるシード範囲で作ります。
