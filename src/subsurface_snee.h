@@ -10,6 +10,9 @@ struct Sampler {
     bool checkVisibility;
 #ifdef WALTZKIN_SSS_EXIT_TEST
     V added{}, removed{}, retained{};
+    // Ordinary exit samples after MIS. A subdivision always adds another
+    // collision to a segment that already has one.
+    V single{}, consecutive{}, other{};
 #endif
 };
 

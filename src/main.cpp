@@ -2266,9 +2266,13 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
                 exitComparison->refracted=snee::advance(exitComparison->refracted,rgb,weight);
                 exitComparison->diffuse=snee::advance(exitComparison->diffuse,rgb,diffuse);
             }
-            if (sampler && term==subsurfaceTerm)
-                sampler->retained=snee::advance(sampler->retained,
-                    product(attenuation,product(light.illuminanceLux,exitTransmission)),weight);
+            if (sampler && term==subsurfaceTerm) {
+                const auto rgb=product(attenuation,product(light.illuminanceLux,exitTransmission));
+                sampler->retained=snee::advance(sampler->retained,rgb,weight);
+                auto& group=spherePath.volumeHits-initialHits==1 ? sampler->single :
+                            path.hits>=2 ? sampler->consecutive : sampler->other;
+                group=snee::advance(group,rgb,weight);
+            }
             if (exitProbe && term==subsurfaceTerm) {
                 const auto record=[&](waltzkin::Vec3& a,float w) {
                     a.x+=light.illuminanceLux.x*w*attenuation.x*exitTransmission.x;

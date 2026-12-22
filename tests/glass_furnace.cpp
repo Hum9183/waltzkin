@@ -650,6 +650,9 @@ int main(int argc, char** argv)
     if (argc==2 && std::string(argv[1])=="--sss-angles") return integral::angles() ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-integral") return integral::check() ? 0 : 1;
     const std::string command=argc>1 ? argv[1] : "";
+    if (command=="--sss-orders" && argc==7)
+        return compareSubsurfaceImages(argv[2],std::atoi(argv[4]),std::atoi(argv[5]),true,false,false,
+                                       std::strtoul(argv[6],nullptr,10),false,false,false,argv[3],true,false,true) ? 0 : 1;
     if (command=="--sss-boundary" && argc==7)
         return compareSubsurfaceImages(argv[2],std::atoi(argv[4]),std::atoi(argv[5]),true,false,false,
                                        std::strtoul(argv[6],nullptr,10),false,false,false,argv[3],false,true) ? 0 : 1;

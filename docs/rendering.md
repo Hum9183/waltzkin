@@ -223,6 +223,25 @@ python tests/subsurface_rgb.py build/rgb-snee-spheres.log
 
 Dragon は `spheres 96` を `dragon 64` に、ログ名を `rgb-snee-dragon.log` に変更します。両方式で SNEE を有効にし、左が色別、右が共有です。通常の画像に加え、出口の指向性ライトの寄与を32 spp の合計で `direct-rgb-snee-*.bin` に保存します。exit direct はこれを平均した値、remaining は線形 SSS からの差し引きです。同名の出力は再実行時に上書きします。
 
+### Dragonの散乱回数とノイズ
+
+[経路別の分散](research/subsurface.md#dragonの散乱回数とノイズ)を調べるには、上記の試験用実行ファイルを再ビルドし、ID を指向性ライトが有効な照明に置き換えます。ローカルの Dragon、NumPy、デノイズ比較には OIDN が必要です。
+
+```powershell
+$logs = foreach ($seed in 361000,371000,381000,391000) {
+    $dir = New-Item -ItemType Directory "build-orders-$seed" -ErrorAction Stop
+    Push-Location $dir
+    try {
+        ..\build\glass_furnace.exe --sss-orders ID dragon 64 64 $seed > orders-dragon.log
+        if ($LASTEXITCODE) { throw "Failed at $seed" }
+        (Resolve-Path orders-dragon.log).Path
+    } finally { Pop-Location }
+}
+python tests/subsurface_orders.py @logs --oidn build/oidn/bin/oidnDenoise.exe
+```
+
+RGB 共有と SNEE を有効にして測定します。ログは同じモデル・照明・解像度・系列数、異なるシード範囲で揃えます。OIDN がない場合は `--oidn` とその引数を省きます。画像と出口直接光に加え、`classes-*.bin` に通常側の単一散乱・連続散乱・その他、追加接続、通常側からの減算分を画素ごとに RGB で記録します。off reconstructed は連続散乱の追加接続を減算分と入れ替えた値です。shares は順に単一、連続、その他、SSS 全体の集計ではさらに残りの成分を表します。fixed は −1 が元画像、0〜3 がその順の成分だけ系列平均に固定した Beauty です。
+
 ### Dragonの出口応答の比較
 
 [初回の境界での比較](research/subsurface.md#dragonの出口応答の比較)。前節の試験用実行ファイルをビルド後、ID を指向性ライトのある照明に置き換え、ローカルの Dragon で実行します。

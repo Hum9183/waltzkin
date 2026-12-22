@@ -1,7 +1,8 @@
 // Run from build. Export linear Beauty and SSS for paired RGB comparisons.
 bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool direct, bool probe=false,
                              bool subdivision=false, unsigned seedOffset=0, bool sweep=false, bool pilot=false,
-                             bool deepPilot=false, const std::string& rgbModel={}, bool rgbSnee=false, bool compareExit=false)
+                             bool deepPilot=false, const std::string& rgbModel={}, bool rgbSnee=false, bool compareExit=false,
+                             bool orders=false)
 {
     if (size<64 || size>2048 || runs<2 || runs>64) return false;
     if (pilot && (runs<16 || runs%8 || size%4)) return false;
@@ -59,6 +60,9 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
     std::vector<ExitProbe> probes(probe ? pixels.size() : 0);
     std::vector<waltzkin::Vec3> delta(subdivision?pixels.size()*2:0);
     std::vector<waltzkin::Vec3> directExit(rgbSnee ? pixels.size() : 0);
+    using Orders = std::array<waltzkin::Vec3,5>;
+    static_assert(sizeof(Orders)==15*sizeof(float));
+    std::vector<Orders> classes(orders ? pixels.size() : 0);
     constexpr int spp=32;
     // Multipliers of the existing depth-dependent probability, by roughness.
     constexpr float rates[][3]={{0,0,0},{1,1,1},{.5f,.5f,.5f},{.25f,.25f,.25f},
@@ -73,6 +77,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
         const int run=deepPilot ? pass/4*8 : pass;
         const bool sparse=j<0;
         const int mode=sparse ? pilotMode[j+6] : (run+j)%modes;
+        if (orders && !mode) continue; // Only the shared RGB walk.
         const auto& profile=rates[pilot && mode ? 5 : mode];
         const auto pixelTotal=sparse ? pixels.size()/16 : pixels.size();
         const int repeat=deepPilot ? (pass%4)*(runs/2) : 0;
@@ -128,6 +133,9 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                 }
                 out.beauty=sum.sum(allLightingComponents);
                 out.sss=sum.terms[subsurfaceTerm];
+                if (orders)
+                    classes[sampleIndex]={sampler.single,sampler.consecutive,sampler.other,
+                                          sampler.added,sampler.removed};
                 if (rgbSnee)
                     directExit[sampleIndex]=snee::advance(sampler.retained,sampler.added,1);
                 if (subdivision) {
@@ -142,11 +150,16 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
             return true;
         });
         const double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
-        const std::string prefix = compareExit ? "boundary-"+rgbModel+"-" : rgb ? (rgbSnee ? "rgb-snee-" : "rgb-")+rgbModel+"-" :
+        const std::string prefix = orders ? "orders-"+rgbModel+"-" :
+            compareExit ? "boundary-"+rgbModel+"-" : rgb ? (rgbSnee ? "rgb-snee-" : "rgb-")+rgbModel+"-" :
             deepPilot?"deep-":sparse?"pilot-":pilot?"eval-":sweep?"rate-":subdivision?"snee-":probe?"exit-":"walk-";
         const auto name=prefix+std::to_string(sequence)+"-"+std::to_string(mode)+".bin";
         std::ofstream file(name,std::ios::binary);
         if (!file.write(reinterpret_cast<const char*>(pixels.data()),pixelTotal*sizeof(Pixel))) return false;
+        if (orders) {
+            std::ofstream groups("classes-"+name,std::ios::binary);
+            if (!groups.write(reinterpret_cast<const char*>(classes.data()),pixelTotal*sizeof(Orders))) return false;
+        }
         if (compareExit && !file.write(reinterpret_cast<const char*>(comparisons.data()),
                                       pixelTotal*sizeof(ExitComparison))) return false;
         if (probe && !file.write(reinterpret_cast<const char*>(probes.data()),probes.size()*sizeof(ExitProbe)))
