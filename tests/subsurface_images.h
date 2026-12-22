@@ -63,6 +63,9 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
     using Orders = std::array<waltzkin::Vec3,5>;
     static_assert(sizeof(Orders)==15*sizeof(float));
     std::vector<Orders> classes(orders ? pixels.size() : 0);
+    using SinglePaths = decltype(snee::Sampler::singlePaths);
+    static_assert(sizeof(SinglePaths)==24*sizeof(float));
+    std::vector<SinglePaths> paths(orders ? pixels.size() : 0);
     constexpr int spp=32;
     // Multipliers of the existing depth-dependent probability, by roughness.
     constexpr float rates[][3]={{0,0,0},{1,1,1},{.5f,.5f,.5f},{.25f,.25f,.25f},
@@ -133,9 +136,11 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                 }
                 out.beauty=sum.sum(allLightingComponents);
                 out.sss=sum.terms[subsurfaceTerm];
-                if (orders)
+                if (orders) {
+                    paths[sampleIndex]=sampler.singlePaths;
                     classes[sampleIndex]={sampler.single,sampler.consecutive,sampler.other,
                                           sampler.added,sampler.removed};
+                }
                 if (rgbSnee)
                     directExit[sampleIndex]=snee::advance(sampler.retained,sampler.added,1);
                 if (subdivision) {
@@ -157,6 +162,8 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
         std::ofstream file(name,std::ios::binary);
         if (!file.write(reinterpret_cast<const char*>(pixels.data()),pixelTotal*sizeof(Pixel))) return false;
         if (orders) {
+            std::ofstream singles("single-"+name,std::ios::binary);
+            if (!singles.write(reinterpret_cast<const char*>(paths.data()),pixelTotal*sizeof(SinglePaths))) return false;
             std::ofstream groups("classes-"+name,std::ios::binary);
             if (!groups.write(reinterpret_cast<const char*>(classes.data()),pixelTotal*sizeof(Orders))) return false;
         }

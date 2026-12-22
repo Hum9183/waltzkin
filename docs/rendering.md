@@ -238,9 +238,12 @@ $logs = foreach ($seed in 361000,371000,381000,391000) {
     } finally { Pop-Location }
 }
 python tests/subsurface_orders.py @logs --oidn build/oidn/bin/oidnDenoise.exe
+python tests/subsurface_single.py @logs
 ```
 
 RGB 共有と SNEE を有効にして測定します。ログは同じモデル・照明・解像度・系列数、異なるシード範囲で揃えます。OIDN がない場合は `--oidn` とその引数を省きます。画像と出口直接光に加え、`classes-*.bin` に通常側の単一散乱・連続散乱・その他、追加接続、通常側からの減算分を画素ごとに RGB で記録します。off reconstructed は連続散乱の追加接続を減算分と入れ替えた値です。shares は順に単一、連続、その他、SSS 全体の集計ではさらに残りの成分を表します。fixed は −1 が元画像、0〜3 がその順の成分だけ系列平均に固定した Beauty です。
+
+[単一散乱の内訳](research/subsurface.md#dragonの単一散乱と内部反射)を調べる場合は、新しい空の出力先を使います。再ビルドした同じ計測で `single-*.bin` に8分類の RGB を記録します。添字は「散乱前の内部反射あり × 4 ＋ 散乱後の内部反射あり × 2 ＋ 出口の2回目以降の微小面 × 1」です。各フラグは0か1。追加の集計は OIDN 不要です。no reflections は添字0と1、eligible は0と4を合算した後に分散を求めます。両者は重複します。shares は各分類と単一散乱、出口直接光、SSS 全体の共分散をそれぞれの総分散で割った百分率です。Omit は単一散乱の分散が最大の1画素を除いた感度検査です。
 
 ### Dragonの出口応答の比較
 

@@ -2170,6 +2170,7 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
     // The counter is shared across paths. Measure deltas per channel and segment.
     const unsigned initialHits=spherePath.volumeHits;
     unsigned segmentHits=initialHits;
+    bool reflectedBeforeScatter=false;
 #endif
     for (int boundary = 0; ; ++boundary) {
         bool checkBoundary = boundary >= rouletteStart;
@@ -2272,6 +2273,16 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
                 auto& group=spherePath.volumeHits-initialHits==1 ? sampler->single :
                             path.hits>=2 ? sampler->consecutive : sampler->other;
                 group=snee::advance(group,rgb,weight);
+                if (spherePath.volumeHits-initialHits==1) {
+                    const bool before=reflectedBeforeScatter;
+                    const bool after=spherePath.volumeHits==segmentHits;
+                    const int index=4*int(before)+2*int(after);
+                    auto& bins=sampler->singlePaths;
+                    const double scale=throughput/(relativeIor*relativeIor*sceneUnitLuminance*axialCosine);
+                    bins[index]=snee::advance(bins[index],rgb,float(scale*exitLight->firstDensity));
+                    bins[index+1]=snee::advance(bins[index+1],rgb,
+                        float(scale*(exitLight->escapeDensity-exitLight->firstDensity)));
+                }
             }
             if (exitProbe && term==subsurfaceTerm) {
                 const auto record=[&](waltzkin::Vec3& a,float w) {
@@ -2314,6 +2325,7 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
             if (transmit) normal = {-normal.x,-normal.y,-normal.z};
 #ifdef WALTZKIN_SSS_EXIT_TEST
             segmentHits=spherePath.volumeHits;
+            if (boundary>0 && segmentHits==initialHits) reflectedBeforeScatter=true;
 #endif
             if (!walkSubsurface(sphere,meanFreePath,position,normal,wi,attenuation,term,active,rng,
                                 alpha,throughput,light,spheres,color.terms[subsurfaceTerm],path,sampler)) return;

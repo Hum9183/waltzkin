@@ -13,6 +13,8 @@ struct Sampler {
     // Ordinary exit samples after MIS. A subdivision always adds another
     // collision to a segment that already has one.
     V single{}, consecutive{}, other{};
+    // Boundary reflections before/after the single collision, then exit facet.
+    std::array<V,8> singlePaths{};
 #endif
 };
 
