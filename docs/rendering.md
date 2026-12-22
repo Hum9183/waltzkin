@@ -223,6 +223,25 @@ python tests/subsurface_rgb.py build/rgb-snee-spheres.log
 
 Dragon は `spheres 96` を `dragon 64` に、ログ名を `rgb-snee-dragon.log` に変更します。両方式で SNEE を有効にし、左が色別、右が共有です。通常の画像に加え、出口の指向性ライトの寄与を32 spp の合計で `direct-rgb-snee-*.bin` に保存します。exit direct はこれを平均した値、remaining は線形 SSS からの差し引きです。同名の出力は再実行時に上書きします。
 
+### DragonのRGB共有とSNEEの高spp比較
+
+[収束の検証](research/subsurface.md#dragonのrgb共有とsneeの高spp比較)は両方式で SNEE を有効にしたまま、32 spp の対を64組ずつ8回計測します。前節と同じ実行ファイルとローカルの照明 ID、Dragon が必要です。出力フォルダを新規作成します。
+
+```powershell
+$logs = foreach ($seed in 361000,371000,381000,391000,401000,411000,421000,431000) {
+    $dir = New-Item -ItemType Directory "build-rgb-snee-$seed" -ErrorAction Stop
+    Push-Location $dir
+    try {
+        ..\build\glass_furnace.exe --sss-rgb-snee ID dragon 64 64 $seed > rgb-snee-dragon.log
+        if ($LASTEXITCODE) { throw "Failed at $seed" }
+        (Resolve-Path rgb-snee-dragon.log).Path
+    } finally { Pop-Location }
+}
+python tests/subsurface_rgb_convergence.py @logs
+```
+
+系列順にログを渡します。各時点の平均に全系列共通の画素を使います。block は各ログ単独、excluding first log は最初のログを除いた集計です。paired bootstrap は32 spp の画像対を単位に復元抽出し、共有平均 / 色別平均 − 1 の百分率の2.5、97.5パーセンタイルを出します。各項目20,000回、乱数シード71391。omit-log はログを1つずつ除いた相対差の範囲です。
+
 ### SNEEの高spp参照
 
 [参照画像との比較](research/subsurface.md#sneeの高spp参照)では、白色炉の実行ファイルをビルド後、リポジトリ直下で以下を実行します。初回用です。照明は side、front、back、weak から選びます。試験、参照2組、予備を異なるシード範囲で作ります。

@@ -19,6 +19,29 @@ def summarize(label, pairs):
           "percent", 100*(shared/base-1), "omit-one %", ratio.min(), ratio.max())
 
 
+def paired_interval(label, pairs):
+    """Resample whole 32 spp frames, keeping the two estimators paired."""
+    if np.any(pairs.mean(axis=0) <= 0):
+        return
+    rng = np.random.default_rng(71391)
+    estimates = []
+    for _ in range(100):
+        indices = rng.integers(len(pairs), size=(200, len(pairs)))
+        means = pairs[indices].mean(axis=1)
+        if np.any(means[:, 0] <= 0):
+            print(label, "undefined bootstrap ratio")
+            return
+        estimates.append(100*(means[:, 1]/means[:, 0]-1))
+    lo, hi = np.percentile(np.concatenate(estimates), [2.5, 97.5])
+    print(label, f"paired bootstrap 95% [{lo:+.3f}, {hi:+.3f}]%")
+    if len(pairs) >= 128:
+        # Sensitivity to an entire seed range, not an additional confidence interval.
+        leave = pairs.sum(axis=0) - pairs.reshape(-1, 64, 2).sum(axis=1)
+        if np.all(leave[:, 0] > 0):
+            ratio = 100*(leave[:, 1]/leave[:, 0]-1)
+            print(label, f"omit-log [{ratio.min():+.3f}, {ratio.max():+.3f}]%")
+
+
 def analyze(logs):
     paths = [p.resolve() for p in logs]
     if len(set(paths)) != len(paths) or len({p.stem for p in paths}) != 1:
@@ -55,8 +78,18 @@ def analyze(logs):
             if n < len(y):
                 summarize(f"{label} {32*n}", y[:n])
         summarize(label, y)
+        paired_interval(label, y)
+        if len(y) > 64:
+            summarize(label+" excluding first log", y[64:])
+            paired_interval(label+" excluding first log", y[64:])
         for i, c in enumerate("RGB"):
             summarize(label+" channel "+c, rgb[..., i])
+            paired_interval(label+" channel "+c, rgb[..., i])
+        if label == "SSS" and len(y) > 64:
+            summarize("Blue excluding first log", rgb[64:, :, 2])
+            paired_interval("Blue excluding first log", rgb[64:, :, 2])
+            for i in range(0, len(y), 64):
+                summarize(f"SSS block {i//64+1}", y[i:i+64])
         a, b = np.split(x, 2)
         for part, data in [("A", a), ("B", b)]:
             summarize(label+" half "+part, data.mean(axis=2) @ LUMA)
@@ -76,6 +109,10 @@ def analyze(logs):
                 for name, term in [("exit direct", direct), ("remaining", x-direct)]:
                     means = term.mean(axis=2) @ LUMA
                     summarize(name, means)
+                    paired_interval(name, means)
+                    blue = term[..., 2].mean(axis=2)
+                    summarize(name+" blue", blue)
+                    paired_interval(name+" blue", blue)
                     print(name, "SD of paired differences", np.diff(means, axis=1).std(ddof=1))
             # Describe the high-energy tail without removing it from the estimate.
             for mode in range(2):
@@ -85,6 +122,7 @@ def analyze(logs):
                       np.partition(samples, -count)[-count:].sum()/samples.sum())
             all_y = images[..., 3:6].mean(axis=2, dtype=float) @ LUMA
             summarize("SSS with edges", all_y*exposure)
+            paired_interval("SSS with edges", all_y*exposure)
             if paths[0].stem.endswith("-spheres"):
                 assert set(slots[valid]) == set(range(12))
                 for row in range(3):
