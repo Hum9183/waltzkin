@@ -136,7 +136,9 @@ struct Guide {
     }
 };
 
-bool check()
+#include "subsurface_inside.h"
+
+bool check(bool inside=false)
 {
     auto scene=foldTest::make();
     constexpr int n=1<<18;
@@ -148,7 +150,11 @@ bool check()
         const auto a=foldTest::integrate(256,scene.faces[0],0,.5);
         const auto b=foldTest::integrate(256,scene.faces[1],1,.5);
         const double ref=a.mean+b.mean;
-        for (int mode=0;mode<5;++mode) {
+        for (int test=0;test<(inside ? 4 : 5);++test) {
+            const int mode=inside ? (test==3 ? 4 : 2) : test;
+            const bool conditional=inside && (test==1 || test==2);
+            long long attempts=0;
+            int rounded=0;
             const auto begin=std::chrono::steady_clock::now();
             double checksum=0;
             constexpr int queries=1024;
@@ -185,7 +191,8 @@ bool check()
                     const auto& f=scene.faces[id];
                     const V d=f.local(v);
                     const auto sel=guide.select(0,index(f,id,v,t));
-                    const double q=sel.probability*triangleTest::reversePdf(d,f.light(),f.alpha);
+                    const double q=sel.probability*(conditional ? Inside(f,sel.id,test==1).pdf(d)
+                                                                 : triangleTest::reversePdf(d,f.light(),f.alpha));
                     const double p=phase*std::exp(-double(t));
                     value=response(d,f.light(),f.alpha,walk)*p/(p+q);
                     if (id) termB+=value;
@@ -195,11 +202,24 @@ bool check()
                 const int k=sel.id/(count/2);
                 drawnB+=k;
                 const auto& f=scene.faces[k];
-                const auto [d,pdf]=propose(f.light(),f.alpha,light);
+                const auto [d,pdf]=conditional ? Inside(f,sel.id,test==1).draw(light,attempts)
+                                               : propose(f.light(),f.alpha,light);
                 const V world=f.world(d);
                 const double distance=f.b/(world.z-f.m*world.x);
-                if (pdf>0 && distance>0 && distance*world.x>=f.start && distance*world.x<=f.end &&
-                    std::abs(distance*world.y)<=2 && (mode>=3 || index(f,k,world,float(distance))==sel.id)) {
+                if (conditional) {
+                    // Check containment in barycentric coordinates after
+                    // float world/local conversion, including edge rounding.
+                    const double x=((distance*world.x-f.start)/(f.end-f.start))*side-sel.id/2%side;
+                    const double y=(distance*world.y+2)*side/4-sel.id/(2*side)%side;
+                    const double margin=sel.id%2 ? std::min({1-x,1-y,x+y-1}) : std::min({x,y,1-x-y});
+                    if (margin<0) ++rounded;
+                    ok &= margin>=-1.e-5 && pdf>0 && std::isfinite(pdf);
+                    const auto local=f.local(world);
+                    const double other=Inside(f,sel.id,test==1).pdf(local);
+                    ok &= std::abs(other/pdf-1)<.001;
+                }
+                if (conditional || (pdf>0 && distance>0 && distance*world.x>=f.start && distance*world.x<=f.end &&
+                    std::abs(distance*world.y)<=2 && (mode>=3 || index(f,k,world,float(distance))==sel.id))) {
                     ++matched;
                     if (scene.trace(world,k,t)==k) {
                         ++accepted;
@@ -218,6 +238,7 @@ bool check()
             const double zB=(drawnB-n*massB)/std::sqrt(n*massB*(1-massB));
             printf("SLOPE %.1f %.1f %d B %.6g matched %d accepted %d ref %.8g mean %.8g z %.4g var %.7g ms %.4g cold %.4g avgB %.8g zB %.4g\n",
                 rough.first,rough.second,mode,massB,matched,accepted,ref,mean,z,var,ms,us,termB/n,zB);
+            if (inside) printf("INSIDE %d attempts %.6g rounded %d\n",test,double(attempts)/n,rounded);
             ok &= std::abs(z)<5 && std::abs(zB)<5;
         }
     }
