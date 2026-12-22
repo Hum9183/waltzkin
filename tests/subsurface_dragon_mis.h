@@ -139,7 +139,7 @@ struct Integral : Query::Observer {
             if (len(sub(t.a,q.x))<=14*m+len(sub(t.a,t.b))+len(sub(t.a,t.c))) q.reference(i,step);
         }
     }
-    void record(unsigned id,V d,double dist,double first,double sq) override {
+    void record(unsigned id,V d,double dist,double first,double sq,double) override {
         const double w=guide.weight(id,d,dist/m);
         mean+=first;
         second+=sq;

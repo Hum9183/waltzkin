@@ -93,22 +93,21 @@ struct Query {
     // a bounding ball around each patch. Evaluate the actual first-facet
     // response and both visibility segments at the integration points.
     struct Observer {
-        virtual void record(unsigned id,V d,double dist,double mean,double second)=0;
+        virtual void record(unsigned id,V d,double dist,double mean,double second,double flightMass)=0;
     };
     Observer* observer=nullptr;
-    double integrate(unsigned id,Tri t,V n,V peak,double width,double step,int depth) const {
+    double integrate(unsigned id,Tri t,V n,V peak,double width,double step,int depth,double area) const {
         const V center=advance(t.a,sub(mid(t.b,t.c),t.a),2.f/3);
-        const V delta=sub(center,x);
-        const double dist=len(delta);
+        const double dist=len(center);
         const double radius=std::max({len(sub(t.a,center)),len(sub(t.b,center)),len(sub(t.c,center))});
-        const double axial=std::max(0.f,dot(peak,delta));
-        const double gap=len(advance(delta,peak,-float(axial)));
+        const double axial=std::max(0.f,dot(peak,center));
+        const double gap=len(advance(center,peak,-float(axial)));
         if (depth<15 && radius>step*(width*dist+std::max(0.,gap-radius))) {
             const auto a=mid(t.b,t.c),b=mid(t.a,t.c),c=mid(t.a,t.b);
-            const auto part=[&](Tri q){return integrate(id,q,n,peak,width,step,depth+1);};
+            const auto part=[&](Tri q){return integrate(id,q,n,peak,width,step,depth+1,area*.25);};
             return part({t.a,b,c})+part({t.b,c,a})+part({t.c,a,b})+part({a,b,c});
         }
-        const auto v=unitVector(delta);
+        const auto v=unitVector(center);
         const double z=dot(v,n), c=dot(l,n), vl=dot(v,l);
         if (z<=eta*c || vl<=eta) return 0;
         const V h=advance(v,l,-float(eta));
@@ -121,17 +120,17 @@ struct Query {
         const auto shape=[&](double u){return .5*(1+std::sqrt(1+alpha*alpha*(1/(u*u)-1)));};
         const double a=shape(z),b=shape(c);
         const double beta=std::exp(std::lgamma(a)+std::lgamma(b)-std::lgamma(a+b));
-        const double area=.5*len(cross(sub(t.b,t.a),sub(t.c,t.a)));
         const double value=plane::phase*std::exp(-dist/m)*area/(dist*dist)*D*
                            (1-.5*(rs*rs+rp*rp))*vh*lh*beta/h2;
         if (value<1.e-15 || !snee::firstBoundary(obj,x,v,float(dist))) return 0;
         V normal;
         float farT=100;
-        if (obj.mesh->intersect(advance(center,l,.0001f),l,farT,normal)) return 0;
+        if (obj.mesh->intersect(advance(advance(x,center,1),l,.0001f),l,farT,normal)) return 0;
         if (observer) {
             const double beta2=std::exp(std::lgamma(a)+std::lgamma(2*b-1)-std::lgamma(a+2*b-1));
             const double amplitude=D*(1-.5*(rs*rs+rp*rp))*vh*lh/(z*a*h2);
-            observer->record(id,v,dist,value,value*amplitude*beta2/beta);
+            observer->record(id,v,dist,value,value*amplitude*beta2/beta,
+                             plane::phase*std::exp(-dist/m)*area*z/(dist*dist));
         }
         return value;
     }
@@ -142,13 +141,17 @@ struct Query {
         const auto t=tri(i);
         const double k=std::sqrt(1-eta*eta*(1-c*c))-eta*c;
         const auto peak=advance(advance({},l,float(eta)),n,float(k));
-        return integrate(i,t,n,peak,alpha*k,step,0);
+        // Work relative to the scatter point and conserve area across
+        // subdivisions, even when world coordinates dwarf a leaf.
+        const double area=.5*len(cross(sub(t.b,t.a),sub(t.c,t.a)));
+        return integrate(i,{sub(t.a,x),sub(t.b,x),sub(t.c,x)},n,peak,alpha*k,step,0,area);
     }
 };
 
 #include "subsurface_dragon_mis.h"
+#include "subsurface_dragon_split.h"
 
-bool check(const std::string& id,bool mis=false)
+bool check(const std::string& id,bool mis=false,bool split=false)
 {
     assetsDirectory=std::filesystem::current_path().parent_path()/"assets";
     if (!loadAssetSets() || !loadEnvironmentPresets()) return false;
@@ -169,6 +172,7 @@ bool check(const std::string& id,bool mis=false)
     printf("mesh %u nodes %zu L %.6g %.6g %.6g m %.7g\n",tree[0].count,tree.size(),l.x,l.y,l.z,m);
     int cases=0;
     for (int row=1;row<=5;++row) for (int col=1;col<=5;++col) {
+        if (split && (row!=4 || col!=1)) continue;
         const V start{tree[0].low.x+col*(tree[0].high.x-tree[0].low.x)/6,
                       tree[0].low.y+row*(tree[0].high.y-tree[0].low.y)/6,9};
         float t=100;
@@ -192,6 +196,7 @@ bool check(const std::string& id,bool mis=false)
         printf("POINT %d %d %.7g %.7g %.7g\n",row,col,point.x,point.y,point.z);
         for (double rough : {.1,.5}) {
             Query q{obj,verts,point,l,m,rough*rough};
+            if (split) return diagnose(q);
             if (mis) {
                 if (!compare(q,row*10+col)) return false;
                 ++cases;
