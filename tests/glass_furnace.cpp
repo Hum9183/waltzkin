@@ -3,6 +3,7 @@
 #define WALTZKIN_COMPARE_SPHERES
 #include "../src/main.cpp"
 #include <random>
+#include <queue>
 
 namespace {
 constexpr int bands = 4;
@@ -270,6 +271,7 @@ bool loadUniformSky(EnvironmentLighting& env)
 #include "subsurface_faces.h"
 #include "subsurface_fold.h"
 #include "subsurface_slope.h"
+#include "subsurface_dragon.h"
 
 bool checkMeshSnee(EnvironmentLighting& env)
 {
@@ -652,6 +654,7 @@ bool checkReciprocity(float ior, float rough)
 int main(int argc, char** argv)
 {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
+    if (argc==3 && std::string(argv[1])=="--sss-dragon-search") return dragonSearch::check(argv[2]) ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-inside") return slopeTest::check(true) ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-slope") return slopeTest::check() ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-fold") return foldTest::check() ? 0 : 1;
