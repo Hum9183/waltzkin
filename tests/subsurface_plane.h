@@ -60,7 +60,8 @@ Moments reference(int count,double angle,double alpha,double tau)
 
 // Sample a visible GGX facet from outside (spherical cap), then refract.
 // No exit point search is necessary on the plane. Report density per sr of V.
-double reverse(V l,float alpha,double tau,std::uint32_t& rng)
+struct Proposal { V v; double pdf; };
+Proposal propose(V l,float alpha,std::uint32_t& rng)
 {
     const auto stretched=unitVector({alpha*l.x,alpha*l.y,l.z});
     const float z=1-(1-random01(rng))*(1+stretched.z);
@@ -68,17 +69,30 @@ double reverse(V l,float alpha,double tau,std::uint32_t& rng)
     const auto h=unitVector({alpha*(stretched.x+r*std::cos(phi)),
                              alpha*r*std::sin(phi),stretched.z+z});
     const double lh=dot(l,h);
-    if (lh<=0 || h.z<=0) return 0;
+    if (lh<=0 || h.z<=0) return {};
     const double e=inv, a2=double(alpha)*alpha;
     const double vh=std::sqrt(1-e*e*(1-lh*lh)), k=vh-e*lh;
     const auto v=unitVector({float(e*l.x+k*h.x),float(k*h.y),float(e*l.z+k*h.z)});
     const double area=.5*(l.z+std::hypot(l.z,alpha*l.x));
     const double d=h.x*h.x+h.y*h.y+a2*h.z*h.z;
     const double pdf=a2*lh/(circlePi*d*d*area)*vh/(k*k);
+    return {v,pdf};
+}
+
+double response(V v,V l,float alpha,std::uint32_t& rng)
+{
+    const double a2=double(alpha)*alpha, e=inv;
     const double height=std::pow(std::max(1.e-12,double(random01(rng))),
         2.*v.z/(v.z+std::sqrt(v.z*v.z+a2*std::max(0.f,1-v.z*v.z))));
     const double density=dielectricEscapeDensity(v,{-l.x,0,-l.z},alpha,inv,height);
-    return phase*std::exp(-tau/v.z)*density/(e*e*pdf);
+    return density/(e*e);
+}
+
+double reverse(V l,float alpha,double tau,std::uint32_t& rng)
+{
+    const auto [v,pdf]=propose(l,alpha,rng);
+    if (pdf<=0) return 0;
+    return phase*std::exp(-tau/v.z)*response(v,l,alpha,rng)/pdf;
 }
 
 bool check()
