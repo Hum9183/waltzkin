@@ -8,7 +8,7 @@ class Mesh {
 public:
     static std::shared_ptr<const Mesh> load(const std::filesystem::path& file, Vec3 center, float radius);
     bool intersect(Vec3 origin, Vec3 direction, float& distance, Vec3& normal, unsigned* slot = nullptr,
-                   Vec3* shading = nullptr) const;
+                   Vec3* shading = nullptr, unsigned* triangleId = nullptr) const;
     const std::vector<std::string>& slots() const { return names; }
     struct RasterVertex { Vec3 position, normal, geometric; unsigned slot; };
     struct SharedVertex { Vec3 position, normal; unsigned slot; };

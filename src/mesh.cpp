@@ -206,7 +206,7 @@ unsigned Mesh::build(unsigned start, unsigned count)
     return index;
 }
 
-bool Mesh::intersect(Vec3 origin, Vec3 direction, float& distance, Vec3& normal, unsigned* slot, Vec3* shading) const
+bool Mesh::intersect(Vec3 origin, Vec3 direction, float& distance, Vec3& normal, unsigned* slot, Vec3* shading, unsigned* triangleId) const
 {
     // Median splits bound depth by the bit width of the triangle count.
     unsigned stack[34]{}, top = 1;
@@ -248,6 +248,7 @@ bool Mesh::intersect(Vec3 origin, Vec3 direction, float& distance, Vec3& normal,
             if (!(t>0 && t<distance)) continue;
             distance = t;
             if (slot) *slot = tri.slot;
+            if (triangleId) *triangleId = i;
             const float side = dot3(tri.normal,direction)>0 ? -1.f : 1.f;
             normal = scale(tri.normal,side);
             if (shading) {

@@ -654,6 +654,7 @@ bool checkReciprocity(float ior, float rough)
 int main(int argc, char** argv)
 {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
+    if (argc==3 && std::string(argv[1])=="--sss-dragon-mis") return dragonSearch::check(argv[2],true) ? 0 : 1;
     if (argc==3 && std::string(argv[1])=="--sss-dragon-search") return dragonSearch::check(argv[2]) ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-inside") return slopeTest::check(true) ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-slope") return slopeTest::check() ? 0 : 1;

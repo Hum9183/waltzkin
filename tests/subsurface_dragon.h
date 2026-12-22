@@ -92,7 +92,11 @@ struct Query {
     // Independent area integration. Refine near the smooth lobe, using
     // a bounding ball around each patch. Evaluate the actual first-facet
     // response and both visibility segments at the integration points.
-    double integrate(Tri t,V n,V peak,double width,double step,int depth) const {
+    struct Observer {
+        virtual void record(unsigned id,V d,double dist,double mean,double second)=0;
+    };
+    Observer* observer=nullptr;
+    double integrate(unsigned id,Tri t,V n,V peak,double width,double step,int depth) const {
         const V center=advance(t.a,sub(mid(t.b,t.c),t.a),2.f/3);
         const V delta=sub(center,x);
         const double dist=len(delta);
@@ -101,7 +105,7 @@ struct Query {
         const double gap=len(advance(delta,peak,-float(axial)));
         if (depth<15 && radius>step*(width*dist+std::max(0.,gap-radius))) {
             const auto a=mid(t.b,t.c),b=mid(t.a,t.c),c=mid(t.a,t.b);
-            const auto part=[&](Tri q){return integrate(q,n,peak,width,step,depth+1);};
+            const auto part=[&](Tri q){return integrate(id,q,n,peak,width,step,depth+1);};
             return part({t.a,b,c})+part({t.b,c,a})+part({t.c,a,b})+part({a,b,c});
         }
         const auto v=unitVector(delta);
@@ -124,6 +128,11 @@ struct Query {
         V normal;
         float farT=100;
         if (obj.mesh->intersect(advance(center,l,.0001f),l,farT,normal)) return 0;
+        if (observer) {
+            const double beta2=std::exp(std::lgamma(a)+std::lgamma(2*b-1)-std::lgamma(a+2*b-1));
+            const double amplitude=D*(1-.5*(rs*rs+rp*rp))*vh*lh/(z*a*h2);
+            observer->record(id,v,dist,value,value*amplitude*beta2/beta);
+        }
         return value;
     }
     double reference(unsigned i,double step) const {
@@ -133,11 +142,13 @@ struct Query {
         const auto t=tri(i);
         const double k=std::sqrt(1-eta*eta*(1-c*c))-eta*c;
         const auto peak=advance(advance({},l,float(eta)),n,float(k));
-        return integrate(t,n,peak,alpha*k,step,0);
+        return integrate(i,t,n,peak,alpha*k,step,0);
     }
 };
 
-bool check(const std::string& id)
+#include "subsurface_dragon_mis.h"
+
+bool check(const std::string& id,bool mis=false)
 {
     assetsDirectory=std::filesystem::current_path().parent_path()/"assets";
     if (!loadAssetSets() || !loadEnvironmentPresets()) return false;
@@ -181,6 +192,11 @@ bool check(const std::string& id)
         printf("POINT %d %d %.7g %.7g %.7g\n",row,col,point.x,point.y,point.z);
         for (double rough : {.1,.5}) {
             Query q{obj,verts,point,l,m,rough*rough};
+            if (mis) {
+                if (!compare(q,row*10+col)) return false;
+                ++cases;
+                continue;
+            }
             std::vector<double> weights(tree[0].count);
             double total=0,coarse=0;
             unsigned best=0;
