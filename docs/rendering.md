@@ -223,6 +223,17 @@ python tests/subsurface_rgb.py build/rgb-snee-spheres.log
 
 Dragon は `spheres 96` を `dragon 64` に、ログ名を `rgb-snee-dragon.log` に変更します。両方式で SNEE を有効にし、左が色別、右が共有です。通常の画像に加え、出口の指向性ライトの寄与を32 spp の合計で `direct-rgb-snee-*.bin` に保存します。exit direct はこれを平均した値、remaining は線形 SSS からの差し引きです。同名の出力は再実行時に上書きします。
 
+### Dragonの出口応答の比較
+
+[初回の境界での比較](research/subsurface.md#dragonの出口応答の比較)。前節の試験用実行ファイルをビルド後、ID を指向性ライトのある照明に置き換え、ローカルの Dragon で実行します。
+
+```powershell
+cmd /c "cd build && glass_furnace.exe --sss-boundary ID dragon 64 32 361000 > boundary-dragon.log"
+python tests/subsurface_boundary.py build/boundary-dragon.log
+```
+
+開始値を371000に変えて再測定する前に集計してください。同名のバイナリを上書きします。各ファイルの先頭は通常の RGB 比較の画像、後半は同じ経路の初回出口で記録した屈折と拡散の直接光 RGB の合計です。どちらも SNEE は無効です。
+
 ### DragonのRGB共有とSNEEの高spp比較
 
 [収束の検証](research/subsurface.md#dragonのrgb共有とsneeの高spp比較)は両方式で SNEE を有効にしたまま、32 spp の対を64組ずつ8回計測します。前節と同じ実行ファイルとローカルの照明 ID、Dragon が必要です。出力フォルダを新規作成します。

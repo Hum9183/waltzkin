@@ -1,7 +1,7 @@
 // Run from build. Export linear Beauty and SSS for paired RGB comparisons.
 bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool direct, bool probe=false,
                              bool subdivision=false, unsigned seedOffset=0, bool sweep=false, bool pilot=false,
-                             bool deepPilot=false, const std::string& rgbModel={}, bool rgbSnee=false)
+                             bool deepPilot=false, const std::string& rgbModel={}, bool rgbSnee=false, bool compareExit=false)
 {
     if (size<64 || size>2048 || runs<2 || runs>64) return false;
     if (pilot && (runs<16 || runs%8 || size%4)) return false;
@@ -53,7 +53,8 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
     struct Pixel { waltzkin::Vec3 beauty,sss; float slot; };
     static_assert(sizeof(Pixel)==7*sizeof(float));
     std::vector<Pixel> pixels(size*size);
-    if ((probe || subdivision || rgbSnee) && !env.direct.enabled()) return false;
+    std::vector<ExitComparison> comparisons(compareExit ? pixels.size() : 0);
+    if ((probe || subdivision || rgbSnee || compareExit) && !env.direct.enabled()) return false;
     static_assert(sizeof(ExitProbe)==21*sizeof(float));
     std::vector<ExitProbe> probes(probe ? pixels.size() : 0);
     std::vector<waltzkin::Vec3> delta(subdivision?pixels.size()*2:0);
@@ -88,6 +89,10 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                     4*(sampleIndex%(size/4))+phase%4 : sampleIndex;
                 const auto seed=std::uint32_t(i) ^ (0x27d4eb2du*index);
                 snee::Sampler sampler{0,seed^0x73bca452u,true};
+                if (compareExit) {
+                    comparisons[i]={};
+                    exitComparison=&comparisons[i];
+                }
                 if (probe) {
                     probes[i]={};
                     exitProbe=&probes[i];
@@ -130,17 +135,20 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                     delta[2*sampleIndex+1]=sampler.removed;
                 }
             }
+            exitComparison=nullptr;
             exitProbe=nullptr;
             rgbWalk::enabled=false;
             walkPolicy=saved;
             return true;
         });
         const double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
-        const std::string prefix = rgb ? (rgbSnee ? "rgb-snee-" : "rgb-")+rgbModel+"-" :
+        const std::string prefix = compareExit ? "boundary-"+rgbModel+"-" : rgb ? (rgbSnee ? "rgb-snee-" : "rgb-")+rgbModel+"-" :
             deepPilot?"deep-":sparse?"pilot-":pilot?"eval-":sweep?"rate-":subdivision?"snee-":probe?"exit-":"walk-";
         const auto name=prefix+std::to_string(sequence)+"-"+std::to_string(mode)+".bin";
         std::ofstream file(name,std::ios::binary);
         if (!file.write(reinterpret_cast<const char*>(pixels.data()),pixelTotal*sizeof(Pixel))) return false;
+        if (compareExit && !file.write(reinterpret_cast<const char*>(comparisons.data()),
+                                      pixelTotal*sizeof(ExitComparison))) return false;
         if (probe && !file.write(reinterpret_cast<const char*>(probes.data()),probes.size()*sizeof(ExitProbe)))
             return false;
         if (rgbSnee) {

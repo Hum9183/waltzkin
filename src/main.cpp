@@ -1745,6 +1745,7 @@ struct Lighting {
     }
 };
 
+constexpr int maxBounces = 8;
 namespace snee { struct Sampler; }
 
 Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sphere>& spheres,
@@ -2130,6 +2131,8 @@ struct ExitProbe {
     waltzkin::Vec3 direct{}, firstFacet{}, firstBoundary{}, extra{}, aligned{}, single{}, consecutive{};
 };
 thread_local ExitProbe* exitProbe = nullptr;
+struct ExitComparison { waltzkin::Vec3 refracted{}, diffuse{}; };
+thread_local ExitComparison* exitComparison = nullptr;
 #endif
 
 void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
@@ -2254,6 +2257,15 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
             result.y += light.illuminanceLux.y * weight * attenuation.y * exitTransmission.y;
             result.z += light.illuminanceLux.z * weight * attenuation.z * exitTransmission.z;
 #ifdef WALTZKIN_SSS_EXIT_TEST
+            // Same first interior boundary, incident path, light sample and visibility.
+            // Compare angular responses only, without changing any continuation.
+            if (exitComparison && depth==maxBounces && boundary==1 && term==subsurfaceTerm) {
+                const auto rgb=product(attenuation,product(light.illuminanceLux,exitTransmission));
+                const float diffuse=static_cast<float>(-dot(normal,exitLight->direction)/
+                                                       (pi*sceneUnitLuminance*axialCosine));
+                exitComparison->refracted=snee::advance(exitComparison->refracted,rgb,weight);
+                exitComparison->diffuse=snee::advance(exitComparison->diffuse,rgb,diffuse);
+            }
             if (sampler && term==subsurfaceTerm)
                 sampler->retained=snee::advance(sampler->retained,
                     product(attenuation,product(light.illuminanceLux,exitTransmission)),weight);
@@ -2574,7 +2586,6 @@ Lighting sampleSurface(const EnvironmentLighting& lighting, const std::vector<Sp
                             unsigned cameraSample = 0, unsigned cameraSampleCount = 1,
                             snee::Sampler* sampler = nullptr)
 {
-    constexpr int maxBounces = 8;
     Lighting sum{};
     const bool hasEnvironment = lighting.sky.hasImportanceDistribution();
     for (int sample = 0; sample < sampleCount; ++sample) {
