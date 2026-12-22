@@ -269,6 +269,7 @@ bool loadUniformSky(EnvironmentLighting& env)
 #include "subsurface_triangle.h"
 #include "subsurface_faces.h"
 #include "subsurface_fold.h"
+#include "subsurface_slope.h"
 
 bool checkMeshSnee(EnvironmentLighting& env)
 {
@@ -651,6 +652,7 @@ bool checkReciprocity(float ior, float rough)
 int main(int argc, char** argv)
 {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
+    if (argc==2 && std::string(argv[1])=="--sss-slope") return slopeTest::check() ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-fold") return foldTest::check() ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-faces") return faceTest::check() ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-triangle") return triangleTest::check() ? 0 : 1;
