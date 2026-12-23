@@ -57,12 +57,13 @@ struct Query {
         return mass*c*std::exp(-d/m);
     }
     // Best first by shortest possible optical distance. No visibility oracle.
-    std::vector<Rank> search(unsigned budget,unsigned& visited,bool distanceOnly) const {
+    std::vector<Rank> search(unsigned budget,unsigned& visited,bool distanceOnly,std::vector<unsigned>* order=nullptr) const {
         std::vector<Rank> result;
         const auto& tree=obj.mesh->hierarchy();
         visited=0;
         const auto leaf=[&](unsigned i) {
             ++visited;
+            if (order) order->push_back(i);
             const auto a=tri(i);
             const double s=distanceOnly ? (dot(normal(i),l)>0 ? 1./len(sub(advance(a.a,sub(mid(a.b,a.c),a.a),2.f/3),x)) : 0.) : score(i);
             if (s>0) result.push_back({s,i});
@@ -162,9 +163,10 @@ struct Query {
     }
 };
 
-enum class Mode { Search, Mis, Split, Mass, Peak };
+enum class Mode { Search, Mis, Split, Mass, Peak, Coverage };
 #include "subsurface_dragon_mis.h"
 #include "subsurface_dragon_split.h"
+#include "subsurface_dragon_coverage.h"
 
 bool check(const std::string& id,Mode mode=Mode::Search)
 {
@@ -211,6 +213,12 @@ bool check(const std::string& id,Mode mode=Mode::Search)
         printf("POINT %d %d %.7g %.7g %.7g\n",row,col,point.x,point.y,point.z);
         for (double rough : {.1,.5}) {
             Query q{obj,verts,point,l,m,rough*rough};
+            if (mode==Mode::Coverage) {
+                if (rough==.1) continue;
+                if (!coverage(q,row*10+col)) return false;
+                ++cases;
+                continue;
+            }
             if (mode==Mode::Split) return diagnose(q);
             if (mode!=Mode::Search) {
                 if (!compare(q,row*10+col,mode)) return false;

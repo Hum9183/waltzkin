@@ -77,17 +77,18 @@ struct Patch : Frame {
 struct Guide {
     std::vector<Patch> patches;
     double originalSum=0;
-    explicit Guide(const Query& q) {
+    explicit Guide(const Query& q,unsigned budget=128,size_t limit=16) {
+        if (limit==0 || limit>64) throw std::invalid_argument("Expected 1 to 64 faces");
         unsigned visited;
-        const auto ranks=q.search(128,visited,false);
+        const auto ranks=q.search(budget,visited,false);
         double total=0;
-        patches.reserve(16);
+        patches.reserve(limit);
         for (auto r:ranks) {
             Patch p(q,r);
             if (!(std::abs(p.det)>0 && std::isfinite(p.det))) continue;
             patches.push_back(p);
             total+=r.score;
-            if (patches.size()==16) break;
+            if (patches.size()==limit) break;
         }
         originalSum=total;
         for (auto& p:patches) p.prob/=total;
@@ -95,7 +96,8 @@ struct Guide {
     // Keep the original ranking and support. Only redistribute probability.
     void redistribute(const Query& q,bool onlyMismatch=false,int point=0) {
         bool changed=false;
-        double total=0,weights[16]{};
+        double total=0;
+        double weights[64]{};
         size_t i=0;
         for (const auto& p:patches) {
             if (onlyMismatch) {
