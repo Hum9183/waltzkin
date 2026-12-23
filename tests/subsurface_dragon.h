@@ -163,7 +163,7 @@ struct Query {
     }
 };
 
-enum class Mode { Search, Mis, Split, Mass, Peak, Coverage };
+enum class Mode { Search, Mis, Split, Mass, Peak, Coverage, CoveragePeak };
 #include "subsurface_dragon_mis.h"
 #include "subsurface_dragon_split.h"
 #include "subsurface_dragon_coverage.h"
@@ -213,9 +213,9 @@ bool check(const std::string& id,Mode mode=Mode::Search)
         printf("POINT %d %d %.7g %.7g %.7g\n",row,col,point.x,point.y,point.z);
         for (double rough : {.1,.5}) {
             Query q{obj,verts,point,l,m,rough*rough};
-            if (mode==Mode::Coverage) {
+            if (mode==Mode::Coverage || mode==Mode::CoveragePeak) {
                 if (rough==.1) continue;
-                if (!coverage(q,row*10+col)) return false;
+                if (!coverage(q,row*10+col,mode==Mode::CoveragePeak)) return false;
                 ++cases;
                 continue;
             }

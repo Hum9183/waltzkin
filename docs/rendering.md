@@ -384,6 +384,18 @@ BLOCK は地点番号（行×10＋列）、粗さ、方式（0 通常、1 併用
 
 [探索範囲と採用面数の比較](research/subsurface.md#dragonの探索範囲と採用面数)は `tests\glass_furnace.cmd --sss-dragon-coverage ID` で粗さ0.5だけを計測します。GROUP は地点、分類（0 採用、1 訪問済み正スコアで未採用、2 訪問済み非正スコア、3 未訪問）、非ゼロ寄与面数、寄与合計、通常追跡の二次モーメント合計、同最大面の ID と値、訪問順と128面予算での順位、実訪問数。順序は1始まりで、該当なし・診断範囲外は0です。COVER は地点、探索予算、採用上限、採用数、平均、併用分散、候補外の二次モーメント、粗積分の併用分散、中央時間（µs）、固定試行の平均・分散です。
 
+[中間予算と部分補正](research/subsurface.md#dragonの探索予算12通りの比較)では探索予算128・256・384・512と採用上限16・32・64を全組み合わせで測ります。次の ID は手元の照明識別子に置き換えます。
+
+```bat
+cmd /c "tests\glass_furnace.cmd --sss-dragon-coverage ID > build\grid.log"
+cmd /c "tests\glass_furnace.cmd --sss-dragon-coverage-peak ID > build\grid-peak.log"
+python tests/subsurface_dragon_coverage.py build/grid.log
+python tests/subsurface_dragon_coverage.py build/grid-peak.log
+```
+
+[集計](../tests/subsurface_dragon_coverage.py)の score は各ログ内の128 / 16を100とする等時間換算分散合計です。wins は改善地点数、median_ratio と worst_ratio は地点別の倍率の中央値と最大値。1地点を除いて最小の組み合わせが変われば、その地点と新しい組み合わせを表示します。補正の有無で基準が変わるため、ログ間の比較には換算分散の合計そのものを使います。
+
+
 
 
 

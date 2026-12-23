@@ -1,5 +1,5 @@
 // Partition the missing second moment by actual leaf visits, including
-// triangles rejected before ranking. Measure both budgets independently.
+// triangles rejected before ranking. Vary the two budgets independently.
 struct Coverage : Query::Observer {
     struct Group {
         unsigned count=0,id=0;
@@ -13,11 +13,14 @@ struct Coverage : Query::Observer {
         double forward=0,mixed=0,tail=0;
         Trial(const Query& q,unsigned b,unsigned k):budget(b),limit(k),guide(q,b,k) {}
     };
-    Trial trials[4];
+    std::vector<Trial> trials;
     std::vector<unsigned char> kind;
     double mean=0,m;
-    Coverage(Query q,double step):trials{{q,128,16},{q,512,16},{q,128,64},{q,512,64}},
+    Coverage(Query q,double step,bool peak):
         kind(q.verts.size()/3,3),m(q.m) {
+        for (unsigned budget:{128u,256u,384u,512u})
+            for (unsigned limit:{16u,32u,64u}) trials.emplace_back(q,budget,limit);
+        if (peak) for (auto& trial:trials) trial.guide.redistribute(q,true);
         unsigned visited;
         std::vector<unsigned> order;
         q.search(128,visited,false,&order);
@@ -54,9 +57,9 @@ struct Coverage : Query::Observer {
     }
 };
 
-bool coverage(const Query& q,int point) {
-    const Coverage coarse(q,.0375);
-    Coverage fine(q,.01875);
+bool coverage(const Query& q,int point,bool peak) {
+    const Coverage coarse(q,.0375,peak);
+    Coverage fine(q,.01875,peak);
     const auto& base=fine.trials[0];
     const auto& groups=fine.group;
     if (!(fine.mean>0 && std::abs(groups[1].square+groups[2].square+groups[3].square-base.tail)
@@ -75,22 +78,23 @@ bool coverage(const Query& q,int point) {
             g.id,g.largest,g.count && it!=order.end()?int(it-start)+1:0,
             g.count && rank!=ranks.end()?int(rank-ranks.begin())+1:0,initial);
     }
-    Seed seeds[4]{};
-    for (auto& seed:seeds) seed=934723+point;
-    Samples samples[4];
-    for (int round=0;round<8;++round) for (int k=0;k<4;++k) {
-        const int j=(k+round)%4;
+    const int count=int(fine.trials.size());
+    std::vector<Seed> seeds(count,934723u+point);
+    std::vector<Samples> samples(count);
+    for (int round=0;round<8;++round) for (int k=0;k<count;++k) {
+        const int j=(k+5*round)%count;
         auto& t=fine.trials[j];
         const auto begin=Clock::now();
         for (int i=0;i<512;++i) {
-            const Guide dynamic(q,t.budget,t.limit);
+            Guide dynamic(q,t.budget,t.limit);
+            if (peak) dynamic.redistribute(q,true);
             const double a=trace(q,&dynamic,seeds[j],false);
             samples[j].add(a+trace(q,&dynamic,seeds[j],true));
         }
         const double us=std::chrono::duration<double,std::micro>(Clock::now()-begin).count()/512;
         if (round) t.times.push_back(us);
     }
-    for (int j=0;j<4;++j) {
+    for (int j=0;j<count;++j) {
         auto& t=fine.trials[j];
         std::sort(t.times.begin(),t.times.end());
         const double v=fine.variance(t);
