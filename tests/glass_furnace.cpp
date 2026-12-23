@@ -654,6 +654,9 @@ bool checkReciprocity(float ior, float rough)
 int main(int argc, char** argv)
 {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
+    if (argc==3 && std::string(argv[1])=="--sss-dragon-replay") return dragonSearch::check(argv[2],dragonSearch::Mode::Replay) ? 0 : 1;
+    if (argc==3 && std::string(argv[1])=="--sss-dragon-pixels-repeat") return dragonSearch::check(argv[2],dragonSearch::Mode::PixelsRepeat) ? 0 : 1;
+    if (argc==3 && std::string(argv[1])=="--sss-dragon-pixels") return dragonSearch::check(argv[2],dragonSearch::Mode::Pixels) ? 0 : 1;
     if (argc==3 && std::string(argv[1])=="--sss-dragon-random") return dragonSearch::check(argv[2],dragonSearch::Mode::Random) ? 0 : 1;
     if (argc==3 && std::string(argv[1])=="--sss-dragon-coverage-peak") return dragonSearch::check(argv[2],dragonSearch::Mode::CoveragePeak) ? 0 : 1;
     if (argc==3 && std::string(argv[1])=="--sss-dragon-coverage") return dragonSearch::check(argv[2],dragonSearch::Mode::Coverage) ? 0 : 1;

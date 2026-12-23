@@ -408,6 +408,22 @@ FLIGHT は系列、地点番号、抽選番号、散乱点 XYZ、平均自由行
 
 [集計](../tests/subsurface_dragon_random.py)の fixed_score は各点の分散×時間の平均、mixed_score は地点間分散を加えた分散×平均時間です。wins_vs_128 は fixed_score の地点別比較です。どちらも低いほど効率が良く、入口の費用は除いています。Break-even shared cost は通常と部分補正の mixed_score が並ぶ共通費用の試算です。
 
+### Dragonの画素別等時間試験
+
+[共通処理を含む画素別比較](research/subsurface.md#dragonの画素別等時間比較)では、上と同じ準備で2組の画素を測ります。ID は同じ照明の識別子に置き換えます。
+
+```bat
+cmd /c "tests\glass_furnace.cmd --sss-dragon-pixels ID > build\pixels-a.log"
+cmd /c "tests\glass_furnace.cmd --sss-dragon-pixels-repeat ID > build\pixels-b.log"
+python tests/subsurface_dragon_pixels.py build/pixels-a.log build/pixels-b.log
+```
+
+[集計](../tests/subsurface_dragon_pixels.py)には1組だけでも指定できます。PIXEL は画素 XY、区間番号（−1 は1,024試行固定）、方式（0 通常、1 従来128 / 16、2 部分補正384 / 64）、試行数、初回散乱数、実時間 µs、平均と標本分散です。timed_var は画素ごとの区間平均の標本分散を全画素で平均した値、fixed_var_us は固定試行での画素ごとの分散×1試行時間を平均した値です。
+
+`tests\glass_furnace.cmd --sss-dragon-replay ID` は2組目の画素 (521, 732)、区間3、方式2の先頭37試行を時間制限なしで再生します。REPLAY は寄与1以上の試行番号（0始まり）、通常側と接続側の値、通常側の命中面 ID、通常側の重み、探索面数、訪問順と上位128件内の順位（0 は該当なし）。PREFIX は37試行の平均と分散です。同じモデル、照明、乱数列での診断用です。
+
+
+
 
 
 
