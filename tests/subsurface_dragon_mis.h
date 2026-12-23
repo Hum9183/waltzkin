@@ -76,6 +76,7 @@ struct Patch : Frame {
 
 struct Guide {
     std::vector<Patch> patches;
+    double originalSum=0;
     explicit Guide(const Query& q) {
         unsigned visited;
         const auto ranks=q.search(128,visited,false);
@@ -88,19 +89,31 @@ struct Guide {
             total+=r.score;
             if (patches.size()==16) break;
         }
+        originalSum=total;
         for (auto& p:patches) p.prob/=total;
     }
     // Keep the original ranking and support. Only redistribute probability.
-    void redistribute(const Query& q) {
+    void redistribute(const Query& q,bool onlyMismatch=false,int point=0) {
+        bool changed=false;
         double total=0,weights[16]{};
         size_t i=0;
         for (const auto& p:patches) {
+            if (onlyMismatch) {
+                const bool old=q.slopes(p.id).containsPeak(),inside=p.contains({0,0,1});
+                if (old==inside) {
+                    weights[i]=p.prob*originalSum;
+                    total+=weights[i++];
+                    continue;
+                }
+                if (point) printf("CHANGE %d %.2f %u %d %d %.9g\n",point,std::sqrt(q.alpha),p.id,int(old),int(inside),p.prob);
+            }
+            changed=true;
             const auto t=q.tri(p.id);
             const auto center=advance(t.a,sub(mid(t.b,t.c),t.a),2.f/3);
             weights[i]=p.mass*p.c*std::exp(-len(sub(center,q.x))/q.m);
             total+=weights[i++];
         }
-        if (!(total>0 && std::isfinite(total))) return;
+        if (!changed || !(total>0 && std::isfinite(total))) return;
         for (size_t j=0;j<i;++j) patches[j].prob=weights[j]/total;
     }
     double weight(unsigned id,V d,double optical) const {
@@ -173,21 +186,23 @@ struct Samples {
     double variance() const {return (sq-sum*mean())/(n-1);}
 };
 
-bool compare(const Query& q,int point,bool reweight) {
+bool compare(const Query& q,int point,Mode test) {
     const Guide guide(q);
     Guide adjusted=guide;
     adjusted.redistribute(q);
-    const int modes=reweight?3:2;
+    const int modes=test==Mode::Peak?4:test==Mode::Mass?3:2;
+    Guide selective=guide;
+    if (modes==4) selective.redistribute(q,true,point);
     const Integral coarse(q,guide,.0375),fine(q,guide,.01875);
     // Evaluate both PDFs on exactly the same integration points.
-    Seed seeds[3]={356781u+point,934723u+point,934723u+point};
-    Samples samples[3],blocks[3];
-    std::vector<double> times[3];
-    int counts[3]{};
+    Seed seeds[4]={356781u+point,934723u+point,934723u+point,934723u+point};
+    Samples samples[4],blocks[4];
+    std::vector<double> times[4];
+    int counts[4]{};
     const auto sample=[&](int mode,Seed& rng) {
         if (!mode) return trace(q,nullptr,rng,false);
         Guide dynamic(q);
-        if (mode==2) dynamic.redistribute(q);
+        if (mode>=2) dynamic.redistribute(q,mode==3);
         const double v=trace(q,&dynamic,rng,false);
         return v+trace(q,&dynamic,rng,true);
     };
@@ -217,7 +232,7 @@ bool compare(const Query& q,int point,bool reweight) {
         for (auto& p:hi.guide.patches) if (p.flat) fallback+=p.prob;
         const auto& mis=samples[mode];
         printf("%s %d %.2f %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n",
-            mode==1?"MIS":"MASS",point,std::sqrt(q.alpha),hi.mean,hi.variance(),hi.mis(),hi.tail,fallback,
+            mode==1?"MIS":mode==2?"MASS":"SELECT",point,std::sqrt(q.alpha),hi.mean,hi.variance(),hi.mis(),hi.tail,fallback,
             lo.mean,lo.variance(),lo.mis(),a,b,samples[0].mean(),samples[0].variance(),mis.mean(),mis.variance(),
             hi.mis()*b/(hi.variance()*a));
         fflush(stdout);
@@ -225,7 +240,14 @@ bool compare(const Query& q,int point,bool reweight) {
             && std::abs(mis.mean()-hi.mean)<8*std::sqrt(hi.mis()/mis.n)+.02*hi.mean;
     };
     if (!report(1,coarse,fine)) return false;
-    if (!reweight) return true;
+    if (modes==2) return true;
     const Integral lo(q,adjusted,.0375),hi(q,adjusted,.01875);
-    return hi.mean==fine.mean && report(2,lo,hi);
+    if (hi.mean!=fine.mean || !report(2,lo,hi)) return false;
+    if (modes==3) return true;
+    bool identical=true;
+    for (size_t i=0;i<guide.patches.size();++i)
+        identical &= guide.patches[i].prob==selective.patches[i].prob;
+    if (identical) return samples[1].sum==samples[3].sum && samples[1].sq==samples[3].sq && report(3,coarse,fine);
+    const Integral a(q,selective,.0375),b(q,selective,.01875);
+    return b.mean==fine.mean && report(3,a,b);
 }

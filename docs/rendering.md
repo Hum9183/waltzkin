@@ -380,6 +380,9 @@ BLOCK は地点番号（行×10＋列）、粗さ、方式（0 通常、1 併用
 
 [17地点での面選択確率の再配分](research/subsurface.md#dragonの面選択確率の再配分)は同じ準備で `tests\glass_furnace.cmd --sss-dragon-mass ID` を実行します。BLOCK の方式2と MIS と同じ列順の MASS が再配分です。MIS と MASS で通常追跡の標本・時間を共有します。各方式の等時間換算値は分散×時間です。複数地点の比較は方式ごとに換算値を合計してから比を取ります。各地点の比の平均とは異なります。
 
+[屈折ピーク判定による部分補正](research/subsurface.md#dragonの屈折ピーク判定による部分補正)は `tests\glass_furnace.cmd --sss-dragon-peak ID` で4方式を比較します。BLOCK の方式3と SELECT が部分補正で、列は MASS と同じです。CHANGE は地点、粗さ、面 ID、従来と面内座標の内包判定（1 が内側）、補正前の面選択確率です。全確率が従来と同じ場合は固定試行の標本和と二乗和が一致することを確認し、積分結果は再利用します。
+
+
 
 
 

@@ -62,17 +62,9 @@ bool diagnose(const Query& q) {
     if (g.patches.size()!=16) return false;
     // Compare edge tests at the smooth peak in the two coordinate maps.
     for (const auto& p:g.patches) {
-        const auto t=q.tri(p.id);
-        const auto slope=[&](V pos) {
-            const V h=advance(unitVector(sub(pos,q.x)),q.l,-float(eta));
-            return Point{dot(h,p.u),dot(h,p.v),q.alpha*std::max(1.e-7,double(dot(h,p.n)))};
-        };
-        const auto a=slope(t.a),b=slope(t.b),c=slope(t.c);
-        const Point zero{0,0,1};
-        const auto x=Patch::side(a,b,zero),y=Patch::side(b,c,zero),z=Patch::side(c,a,zero);
-        const bool inside=std::min({x,y,z})>=0 || std::max({x,y,z})<=0;
-        printf("PEAK %u %d %d %.10g\n",p.id,int(inside),int(p.contains(zero)),
-               std::abs(slopeTest::edge(a,b)+slopeTest::edge(b,c)+slopeTest::edge(c,a))/(2*integral::circlePi));
+        const auto triangle=q.slopes(p.id);
+        printf("PEAK %u %d %d %.10g\n",p.id,int(triangle.containsPeak()),
+               int(p.contains({0,0,1})),triangle.mass());
     }
     const Split ref(q,g,.01875);
     if (!(ref.selected>0)) return false;

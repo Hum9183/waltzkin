@@ -25,6 +25,27 @@ struct Query {
         const auto n=verts[3*i].geometric;
         return dot(n,sub(verts[3*i].position,x))>0 ? n : sub({},n);
     }
+    struct SlopeTriangle {
+        Point a,b,g;
+        bool containsPeak() const {
+            const double ab=a.x*b.y-a.y*b.x,bg=b.x*g.y-b.y*g.x,ga=g.x*a.y-g.y*a.x;
+            return std::min({ab,bg,ga})>=0 || std::max({ab,bg,ga})<=0;
+        }
+        double mass() const {
+            return std::abs(slopeTest::edge(a,b)+slopeTest::edge(b,g)+slopeTest::edge(g,a))/(2*integral::circlePi);
+        }
+    };
+    SlopeTriangle slopes(unsigned i) const {
+        const auto n=normal(i);
+        const auto t=tri(i);
+        const auto u=unitVector(cross(n,std::abs(n.y)<.99f?V{0,1,0}:V{1,0,0}));
+        const auto v=cross(n,u);
+        const auto slope=[&](V p) {
+            const auto h=advance(unitVector(sub(p,x)),l,-float(eta));
+            return Point{dot(h,u),dot(h,v),alpha*std::max(1.e-7,double(dot(h,n)))};
+        };
+        return {slope(t.a),slope(t.b),slope(t.c)};
+    }
     double score(unsigned i) const {
         const auto n=normal(i);
         const double c=dot(n,l);
@@ -32,14 +53,7 @@ struct Query {
         const auto t=tri(i);
         const auto center=advance(t.a,sub(mid(t.b,t.c),t.a),2.f/3);
         const double d=len(sub(center,x));
-        const auto u=unitVector(cross(n,std::abs(n.y)<.99f?V{0,1,0}:V{1,0,0}));
-        const auto v=cross(n,u);
-        const auto slope=[&](V p) {
-            const auto h=advance(unitVector(sub(p,x)),l,-float(eta));
-            return Point{dot(h,u),dot(h,v),alpha*std::max(1.e-7,double(dot(h,n)))};
-        };
-        const auto a=slope(t.a),b=slope(t.b),g=slope(t.c);
-        const double mass=std::abs(slopeTest::edge(a,b)+slopeTest::edge(b,g)+slopeTest::edge(g,a))/(2*integral::circlePi);
+        const double mass=slopes(i).mass();
         return mass*c*std::exp(-d/m);
     }
     // Best first by shortest possible optical distance. No visibility oracle.
@@ -148,10 +162,10 @@ struct Query {
     }
 };
 
+enum class Mode { Search, Mis, Split, Mass, Peak };
 #include "subsurface_dragon_mis.h"
 #include "subsurface_dragon_split.h"
 
-enum class Mode { Search, Mis, Split, Mass };
 bool check(const std::string& id,Mode mode=Mode::Search)
 {
     assetsDirectory=std::filesystem::current_path().parent_path()/"assets";
@@ -199,7 +213,7 @@ bool check(const std::string& id,Mode mode=Mode::Search)
             Query q{obj,verts,point,l,m,rough*rough};
             if (mode==Mode::Split) return diagnose(q);
             if (mode!=Mode::Search) {
-                if (!compare(q,row*10+col,mode==Mode::Mass)) return false;
+                if (!compare(q,row*10+col,mode)) return false;
                 ++cases;
                 continue;
             }
