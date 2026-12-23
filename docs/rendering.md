@@ -395,6 +395,20 @@ python tests/subsurface_dragon_coverage.py build/grid-peak.log
 
 [集計](../tests/subsurface_dragon_coverage.py)の score は各ログ内の128 / 16を100とする等時間換算分散合計です。wins は改善地点数、median_ratio と worst_ratio は地点別の倍率の中央値と最大値。1地点を除いて最小の組み合わせが変われば、その地点と新しい組み合わせを表示します。補正の有無で基準が変わるため、ログ間の比較には換算分散の合計そのものを使います。
 
+### Dragonのランダム散乱点試験
+
+[ランダムな初回散乱の比較](research/subsurface.md#dragonのランダムな初回散乱)には上記と同じモデルと照明が必要です。ID を置き換えてリポジトリ直下から実行します。
+
+```bat
+cmd /c "tests\glass_furnace.cmd --sss-dragon-random ID > build\flights.log"
+python tests/subsurface_dragon_random.py build/flights.log
+```
+
+FLIGHT は系列、地点番号、抽選番号、散乱点 XYZ、平均自由行程単位の飛行距離、細・粗積分の平均。RISK は系列、地点番号、方式（0 通常追跡、1 従来128 / 16、2 384 / 64、3 384 / 64部分補正）、細・粗積分の分散、中央値時間（µs）、標本平均・分散、候補外二次モーメント。BATCH は系列、入射レイ数、命中数、透過数、出口なし・内外判定不一致の件数、採用数です。
+
+[集計](../tests/subsurface_dragon_random.py)の fixed_score は各点の分散×時間の平均、mixed_score は地点間分散を加えた分散×平均時間です。wins_vs_128 は fixed_score の地点別比較です。どちらも低いほど効率が良く、入口の費用は除いています。Break-even shared cost は通常と部分補正の mixed_score が並ぶ共通費用の試算です。
+
+
 
 
 
