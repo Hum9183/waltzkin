@@ -90,6 +90,19 @@ struct Guide {
         }
         for (auto& p:patches) p.prob/=total;
     }
+    // Keep the original ranking and support. Only redistribute probability.
+    void redistribute(const Query& q) {
+        double total=0,weights[16]{};
+        size_t i=0;
+        for (const auto& p:patches) {
+            const auto t=q.tri(p.id);
+            const auto center=advance(t.a,sub(mid(t.b,t.c),t.a),2.f/3);
+            weights[i]=p.mass*p.c*std::exp(-len(sub(center,q.x))/q.m);
+            total+=weights[i++];
+        }
+        if (!(total>0 && std::isfinite(total))) return;
+        for (size_t j=0;j<i;++j) patches[j].prob=weights[j]/total;
+    }
     double weight(unsigned id,V d,double optical) const {
         for (const auto& p:patches) if (p.id==id) {
             const double f=plane::phase*std::exp(-optical);
@@ -160,54 +173,59 @@ struct Samples {
     double variance() const {return (sq-sum*mean())/(n-1);}
 };
 
-bool compare(const Query& q,int point) {
+bool compare(const Query& q,int point,bool reweight) {
     const Guide guide(q);
+    Guide adjusted=guide;
+    adjusted.redistribute(q);
+    const int modes=reweight?3:2;
     const Integral coarse(q,guide,.0375),fine(q,guide,.01875);
-    Seed rng=356781+point,other=934723+point;
-    Samples raw,mis;
-    std::vector<double> times[2];
-    for (int j=0;j<8;++j) for (int k=0;k<2;++k) {
-        const bool paired=(j+k)%2!=0;
-        const int count=paired?512:8192;
+    // Evaluate both PDFs on exactly the same integration points.
+    Seed seeds[3]={356781u+point,934723u+point,934723u+point};
+    Samples samples[3],blocks[3];
+    std::vector<double> times[3];
+    int counts[3]{};
+    const auto sample=[&](int mode,Seed& rng) {
+        if (!mode) return trace(q,nullptr,rng,false);
+        Guide dynamic(q);
+        if (mode==2) dynamic.redistribute(q);
+        const double v=trace(q,&dynamic,rng,false);
+        return v+trace(q,&dynamic,rng,true);
+    };
+    for (int j=0;j<8;++j) for (int k=0;k<modes;++k) {
+        const int mode=(j+k)%modes,count=mode?512:8192;
         const auto start=Clock::now();
-        for (int i=0;i<count;++i) {
-            if (paired) {
-                const Guide dynamic(q);
-                const double a=trace(q,&dynamic,other,false);
-                mis.add(a+trace(q,&dynamic,other,true));
-            } else raw.add(trace(q,nullptr,rng,false));
-        }
+        for (int i=0;i<count;++i) samples[mode].add(sample(mode,seeds[mode]));
         const double us=std::chrono::duration<double,std::micro>(Clock::now()-start).count()/count;
-        if (j) times[paired].push_back(us);
+        if (j) times[mode].push_back(us);
     }
     for (auto& t:times) std::sort(t.begin(),t.end());
-    const double a=times[0][3],b=times[1][3];
-    double fallback=0;
-    for (auto& p:guide.patches) if (p.flat) fallback+=p.prob;
-    // Independent wall-clock blocks. Check the clock once per small batch.
-    Samples blocks[2];
-    int counts[2]{};
-    for (int j=0;j<32;++j) for (int k=0;k<2;++k) {
-        const bool paired=(j+k)%2!=0;
+    for (int j=0;j<32;++j) for (int k=0;k<modes;++k) {
+        const int mode=(j+k)%modes;
         const auto end=Clock::now()+std::chrono::milliseconds(4);
         Samples batch;
         do {
-            if (paired) {
-                const Guide dynamic(q);
-                const double v=trace(q,&dynamic,other,false);
-                batch.add(v+trace(q,&dynamic,other,true));
-            } else for (int i=0;i<32;++i) batch.add(trace(q,nullptr,rng,false));
+            for (int i=0;i<(mode?1:32);++i) batch.add(sample(mode,seeds[mode]));
         } while (Clock::now()<end);
-        counts[paired]+=batch.n;
-        blocks[paired].add(batch.mean());
+        counts[mode]+=batch.n;
+        blocks[mode].add(batch.mean());
     }
-    for (int k=0;k<2;++k)
+    for (int k=0;k<modes;++k)
         printf("BLOCK %d %.2f %d %d %.9g %.9g\n",point,std::sqrt(q.alpha),k,counts[k],blocks[k].mean(),blocks[k].variance());
-    printf("MIS %d %.2f %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n",
-        point,std::sqrt(q.alpha),fine.mean,fine.variance(),fine.mis(),fine.tail,fallback,
-        coarse.mean,coarse.variance(),coarse.mis(),a,b,raw.mean(),raw.variance(),mis.mean(),mis.variance(),
-        fine.mis()*b/(fine.variance()*a));
-    fflush(stdout);
-    return fine.mean>0 && fine.variance()>0 && fine.mis()>0 && std::isfinite(raw.sq+mis.sq)
-        && std::abs(mis.mean()-fine.mean)<8*std::sqrt(fine.mis()/mis.n)+.02*fine.mean;
+    const auto report=[&](int mode,const Integral& lo,const Integral& hi) {
+        const double a=times[0][3],b=times[mode][3];
+        double fallback=0;
+        for (auto& p:hi.guide.patches) if (p.flat) fallback+=p.prob;
+        const auto& mis=samples[mode];
+        printf("%s %d %.2f %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g\n",
+            mode==1?"MIS":"MASS",point,std::sqrt(q.alpha),hi.mean,hi.variance(),hi.mis(),hi.tail,fallback,
+            lo.mean,lo.variance(),lo.mis(),a,b,samples[0].mean(),samples[0].variance(),mis.mean(),mis.variance(),
+            hi.mis()*b/(hi.variance()*a));
+        fflush(stdout);
+        return hi.mean>0 && hi.variance()>0 && hi.mis()>0 && std::isfinite(samples[0].sq+mis.sq)
+            && std::abs(mis.mean()-hi.mean)<8*std::sqrt(hi.mis()/mis.n)+.02*hi.mean;
+    };
+    if (!report(1,coarse,fine)) return false;
+    if (!reweight) return true;
+    const Integral lo(q,adjusted,.0375),hi(q,adjusted,.01875);
+    return hi.mean==fine.mean && report(2,lo,hi);
 }

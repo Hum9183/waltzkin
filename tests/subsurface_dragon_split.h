@@ -43,14 +43,9 @@ struct Split : Query::Observer {
     }
     double replacement[16]{};
     Split(Query q,const Guide& g,double step):guide(g),m(q.m) {
-        double sum=0;
-        for (size_t j=0;j<g.patches.size();++j) {
-            const auto& p=g.patches[j];
-            const auto t=q.tri(p.id);
-            const auto center=advance(t.a,sub(mid(t.b,t.c),t.a),2.f/3);
-            sum+=replacement[j]=p.mass*p.c*std::exp(-len(sub(center,q.x))/m);
-        }
-        for (auto& r:replacement) r/=sum;
+        Guide adjusted=g;
+        adjusted.redistribute(q);
+        for (size_t j=0;j<g.patches.size();++j) replacement[j]=adjusted.patches[j].prob;
         q.observer=this;
         for (int pass=0;pass<2;++pass) {
             measuring=pass==1;

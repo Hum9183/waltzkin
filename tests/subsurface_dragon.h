@@ -151,7 +151,8 @@ struct Query {
 #include "subsurface_dragon_mis.h"
 #include "subsurface_dragon_split.h"
 
-bool check(const std::string& id,bool mis=false,bool split=false)
+enum class Mode { Search, Mis, Split, Mass };
+bool check(const std::string& id,Mode mode=Mode::Search)
 {
     assetsDirectory=std::filesystem::current_path().parent_path()/"assets";
     if (!loadAssetSets() || !loadEnvironmentPresets()) return false;
@@ -172,7 +173,7 @@ bool check(const std::string& id,bool mis=false,bool split=false)
     printf("mesh %u nodes %zu L %.6g %.6g %.6g m %.7g\n",tree[0].count,tree.size(),l.x,l.y,l.z,m);
     int cases=0;
     for (int row=1;row<=5;++row) for (int col=1;col<=5;++col) {
-        if (split && (row!=4 || col!=1)) continue;
+        if (mode==Mode::Split && (row!=4 || col!=1)) continue;
         const V start{tree[0].low.x+col*(tree[0].high.x-tree[0].low.x)/6,
                       tree[0].low.y+row*(tree[0].high.y-tree[0].low.y)/6,9};
         float t=100;
@@ -196,9 +197,9 @@ bool check(const std::string& id,bool mis=false,bool split=false)
         printf("POINT %d %d %.7g %.7g %.7g\n",row,col,point.x,point.y,point.z);
         for (double rough : {.1,.5}) {
             Query q{obj,verts,point,l,m,rough*rough};
-            if (split) return diagnose(q);
-            if (mis) {
-                if (!compare(q,row*10+col)) return false;
+            if (mode==Mode::Split) return diagnose(q);
+            if (mode!=Mode::Search) {
+                if (!compare(q,row*10+col,mode==Mode::Mass)) return false;
                 ++cases;
                 continue;
             }
