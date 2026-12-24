@@ -163,7 +163,7 @@ struct Query {
     }
 };
 
-enum class Mode { Search, Mis, Split, Mass, Peak, Coverage, CoveragePeak, Random, Pixels, PixelsRepeat, Replay, Far, Sweep, Sharp };
+enum class Mode { Search, Mis, Split, Mass, Peak, Coverage, CoveragePeak, Random, Pixels, PixelsRepeat, Replay, Far, Sweep, Sharp, Outliers };
 #include "subsurface_dragon_mis.h"
 #include "subsurface_dragon_split.h"
 #include "subsurface_dragon_coverage.h"
@@ -189,6 +189,7 @@ bool check(const std::string& id,Mode mode=Mode::Search)
     obj.mesh->appendRasterVertices(verts,0);
     const auto& tree=obj.mesh->hierarchy();
     printf("mesh %u nodes %zu L %.6g %.6g %.6g m %.7g\n",tree[0].count,tree.size(),l.x,l.y,l.z,m);
+    if (mode==Mode::Outliers) return sharpOutliers({obj,verts,{},l,m,.1*.1},*model->spheres);
     if (mode==Mode::Sweep || mode==Mode::Sharp)
         return capSweep({obj,verts,{},l,m,.25},*model->spheres,mode==Mode::Sharp);
     if (mode==Mode::Far) {

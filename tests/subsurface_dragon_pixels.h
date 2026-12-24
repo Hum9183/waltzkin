@@ -246,3 +246,103 @@ bool capSweep(Query q,const std::vector<Sphere>& scene,bool sharp) {
     }
     return true;
 }
+
+// Conditional moments given the first collision. Integrate the two MIS
+// techniques over area, including both visibility tests and Smith height.
+struct SharpMoments : Query::Observer {
+    const Query& q;
+    unsigned target;
+    double mean=0,second=0,face=0,faceSecond=0;
+    double forward[3]{},mixed[3]{};
+    SharpMoments(const Query& flight,unsigned id,double step):q(flight),target(id) {
+        Query ref=q;
+        ref.observer=this;
+        for (unsigned i=0;i<q.verts.size()/3;++i) {
+            const auto t=q.tri(i);
+            if (len(sub(t.a,q.x))<=14*q.m+len(sub(t.a,t.b))+len(sub(t.a,t.c)) || i==target)
+                ref.reference(i,step);
+        }
+    }
+    void record(unsigned id,V d,double dist,double first,double sq,double) override {
+        mean+=first;
+        second+=sq;
+        if (target==id) {face+=first; faceSecond+=sq;}
+        const double widths[]={0.,q.alpha,.25};
+        for (int i=0;i<3;++i) {
+            const double w=capWeight(q,nullptr,id,d,dist/q.m,widths[i]);
+            forward[i]+=first*w;
+            mixed[i]+=sq*w;
+        }
+    }
+    double variance(int i) const {
+        const double a=forward[i],b=mean-a;
+        return mixed[i]-a*a-b*b;
+    }
+};
+
+// Largest ordinary-flight variance per light in the fixed 65536-sample run.
+bool sharpOutliers(Query q,const std::vector<Sphere>& scene) {
+    renderSize={900,900};
+    const V lights[]={q.l,{q.l.z,q.l.y,-q.l.x},{-q.l.x,q.l.y,-q.l.z}};
+    const int indices[]={386307,477287,301787};
+    for (int j=0;j<3;++j) {
+        q.l=lights[j];
+        const int index=indices[j];
+        PixelFlight pixel{q,scene,currentCamera(),index%900,index/900};
+        Seed a=unsigned(index)^0xf2aac881u,b=unsigned(index)^0x39e2ec1bu,best=0;
+        int sample=-1;
+        double peak=0;
+        Samples raw;
+        for (int i=0;i<65536;++i) {
+            const bool hit=pixel.enter(a);
+            Seed rng=randomBits(b);
+            const Seed initial=rng;
+            const double v=hit?pixel.capValue(-1,rng):0.;
+            raw.add(v);
+            if (v>peak) {sample=i;peak=v;best=initial;q.x=pixel.q.x;}
+        }
+        if (sample<0) return false;
+        const double z=2*uniformOpen(best)-1,r=std::sqrt(1-z*z),phi=2*integral::circlePi*uniformOpen(best);
+        const V d{float(r*std::cos(phi)),float(r*std::sin(phi)),float(z)};
+        V n;
+        float t=100;
+        unsigned id;
+        if (!q.obj.mesh->intersect(q.x,d,t,n,nullptr,nullptr,&id)) return false;
+        printf("PEAK %d %d %d %d %.10g %.10g %.10g %u %.9g %.9g %.9g\n",j,pixel.x,pixel.y,sample,
+               raw.variance(),peak,peak*peak/raw.sq,id,t/q.m,dot(d,q.l),dot(q.normal(id),q.l));
+        fflush(stdout);
+        // Evaluate the area integrand at this exact direction with unit
+        // flight mass, i.e. remove phase, survival and area-to-angle factors.
+        // This averages over height instead of sampling the replayed height.
+        const V delta=advance({},d,t);
+        const V normal=q.normal(id);
+        const double area=t*double(t)/(plane::phase*std::exp(-t/q.m)*dot(normal,d));
+        const double avg=q.integrate(id,{delta,delta,delta},normal,d,1.,1.,0,area);
+        printf("RESPONSE %d %.10g %.10g\n",j,avg,peak/avg);
+        if (!(avg>0 && std::abs(peak/avg-1)<.01)) return false;
+        double reference=0,previous=0;
+        for (double step:{.15,.075,.0375,.01875}) {
+            const SharpMoments s(q,id,step);
+            printf("AREA %d %.5g %.10g %.10g %.10g %.10g %.10g %.10g %.10g\n",j,step,s.mean,
+                   s.face,s.faceSecond/s.second,s.second-s.mean*s.mean,s.variance(0),s.variance(1),s.variance(2));
+            if (!(s.face>0 && s.second>0 && s.variance(2)>0)) return false;
+            previous=reference;
+            reference=s.mean;
+            fflush(stdout);
+        }
+        if (!(std::abs(previous-reference)<.005*reference)) return false;
+        pixel.q.x=q.x;
+        Samples blocks;
+        for (int k=0;k<32;++k) {
+            Seed rng=31825371u+unsigned(j*32+k);
+            Samples run;
+            for (int i=0;i<32768;++i) run.add(pixel.capValue(.25,rng));
+            blocks.add(run.mean());
+        }
+        const double se=std::sqrt(blocks.variance()/blocks.n);
+        printf("FIXED %d %.10g %.10g %.10g\n",j,reference,blocks.mean(),se);
+        if (!(std::abs(reference-blocks.mean())<=6*se+.005*reference)) return false;
+        fflush(stdout);
+    }
+    return true;
+}
