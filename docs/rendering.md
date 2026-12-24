@@ -454,6 +454,15 @@ cmd /c "tests\glass_furnace.cmd --sss-dragon-outliers ID > build\outliers.log"
 
 PEAK は照明番号、画素 X・Y、最大試行番号、標本分散、最大値、二乗和の占有率、面 ID、光学距離、内部方向と光源方向の内積、面法線と光源方向の内積です。RESPONSE は照明番号、高さ平均応答、最大値との比（許容差1%）。AREA は照明番号、分割係数、積分平均、対象面の積分、対象面の二次モーメント比、通常・一様併用・幅0.01併用・幅0.25併用の分散です。最終2段の平均差は0.5%未満を要求します。FIXED は照明番号、積分平均、幅0.25の標本平均、標準誤差です。差が6標準誤差＋積分平均の0.5%を超えると失敗します。
 
+[混合分布の試験](research/subsurface.md#dragonのggx提案幅の混合)も同じ照明を指定します。
+
+```bat
+cmd /c "tests\glass_furnace.cmd --sss-dragon-mixture ID > build\mixture.log"
+python tests/subsurface_dragon_mixture.py build/mixture.log
+```
+
+MOMENT は照明番号、幅0.01の選択確率、固定点での条件付き分散です。FIXED は5%混合を検算します。COST と MIX は照明番号、画素番号、組、選択確率、1試行の時間 µs、平均、標本分散です。集計は直列の COST の時間と並列の MIX の分散を使います。cost_ratio% は分散×時間の合計の幅0.25単独比です。
+
 
 
 

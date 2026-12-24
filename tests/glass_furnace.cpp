@@ -657,6 +657,7 @@ int main(int argc, char** argv)
     if (argc==3 && std::string(argv[1])=="--sss-dragon-sweep") return dragonSearch::check(argv[2],dragonSearch::Mode::Sweep) ? 0 : 1;
     if (argc==3 && std::string(argv[1])=="--sss-dragon-sharp") return dragonSearch::check(argv[2],dragonSearch::Mode::Sharp) ? 0 : 1;
     if (argc==3 && std::string(argv[1])=="--sss-dragon-outliers") return dragonSearch::check(argv[2],dragonSearch::Mode::Outliers) ? 0 : 1;
+    if (argc==3 && std::string(argv[1])=="--sss-dragon-mixture") return dragonSearch::check(argv[2],dragonSearch::Mode::Mixture) ? 0 : 1;
     if (argc==3 && std::string(argv[1])=="--sss-dragon-far") return dragonSearch::check(argv[2],dragonSearch::Mode::Far) ? 0 : 1;
     if (argc==3 && std::string(argv[1])=="--sss-dragon-replay") return dragonSearch::check(argv[2],dragonSearch::Mode::Replay) ? 0 : 1;
     if (argc==3 && std::string(argv[1])=="--sss-dragon-pixels-repeat") return dragonSearch::check(argv[2],dragonSearch::Mode::PixelsRepeat) ? 0 : 1;

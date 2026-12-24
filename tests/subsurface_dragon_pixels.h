@@ -20,9 +20,9 @@ struct PixelFlight {
         q.x=advance(origin,scatter->direction,distance);
         return true;
     }
-    double capValue(double width,Seed& seed) const {
-        const double v=trace(q,nullptr,seed,false,width);
-        return width<0?v:v+trace(q,nullptr,seed,false,width,true);
+    double capValue(double width,Seed& seed,double narrow=0) const {
+        const double v=trace(q,nullptr,seed,false,width,false,narrow);
+        return width<0?v:v+trace(q,nullptr,seed,false,width,true,narrow);
     }
     double exitValue(int mode,Seed& seed,bool compareCaps) const {
         if (compareCaps && mode>=3) {
@@ -249,12 +249,14 @@ bool capSweep(Query q,const std::vector<Sphere>& scene,bool sharp) {
 
 // Conditional moments given the first collision. Integrate the two MIS
 // techniques over area, including both visibility tests and Smith height.
+constexpr double fractions[]={0.,.01,.05,.1,.25,.5,.75,1.};
 struct SharpMoments : Query::Observer {
     const Query& q;
     unsigned target;
     double mean=0,second=0,face=0,faceSecond=0;
-    double forward[3]{},mixed[3]{};
-    SharpMoments(const Query& flight,unsigned id,double step):q(flight),target(id) {
+    double forward[3+std::size(fractions)]{},mixed[3+std::size(fractions)]{};
+    bool mixture;
+    SharpMoments(const Query& flight,unsigned id,double step,bool mix=false):q(flight),target(id),mixture(mix) {
         Query ref=q;
         ref.observer=this;
         for (unsigned i=0;i<q.verts.size()/3;++i) {
@@ -268,20 +270,20 @@ struct SharpMoments : Query::Observer {
         second+=sq;
         if (target==id) {face+=first; faceSecond+=sq;}
         const double widths[]={0.,q.alpha,.25};
-        for (int i=0;i<3;++i) {
-            const double w=capWeight(q,nullptr,id,d,dist/q.m,widths[i]);
+        for (size_t i=0;i<(mixture?std::size(forward):3);++i) {
+            const double w=capWeight(q,nullptr,id,d,dist/q.m,i<3?widths[i]:.25,i<3?0:fractions[i-3]);
             forward[i]+=first*w;
             mixed[i]+=sq*w;
         }
     }
-    double variance(int i) const {
+    double variance(size_t i) const {
         const double a=forward[i],b=mean-a;
         return mixed[i]-a*a-b*b;
     }
 };
 
 // Largest ordinary-flight variance per light in the fixed 65536-sample run.
-bool sharpOutliers(Query q,const std::vector<Sphere>& scene) {
+bool sharpOutliers(Query q,const std::vector<Sphere>& scene,bool mixture=false) {
     renderSize={900,900};
     const V lights[]={q.l,{q.l.z,q.l.y,-q.l.x},{-q.l.x,q.l.y,-q.l.z}};
     const int indices[]={386307,477287,301787};
@@ -322,7 +324,12 @@ bool sharpOutliers(Query q,const std::vector<Sphere>& scene) {
         if (!(avg>0 && std::abs(peak/avg-1)<.01)) return false;
         double reference=0,previous=0;
         for (double step:{.15,.075,.0375,.01875}) {
-            const SharpMoments s(q,id,step);
+            const SharpMoments s(q,id,step,mixture);
+            if (mixture && step==.01875) {
+                if (s.variance(3)!=s.variance(2) || std::abs(s.variance(std::size(s.forward)-1)-s.variance(1))>1.e-8) return false;
+                for (size_t i=0;i<std::size(fractions);++i)
+                    printf("MOMENT %d %.2f %.10g\n",j,fractions[i],s.variance(3+i));
+            }
             printf("AREA %d %.5g %.10g %.10g %.10g %.10g %.10g %.10g %.10g\n",j,step,s.mean,
                    s.face,s.faceSecond/s.second,s.second-s.mean*s.mean,s.variance(0),s.variance(1),s.variance(2));
             if (!(s.face>0 && s.second>0 && s.variance(2)>0)) return false;
@@ -336,7 +343,7 @@ bool sharpOutliers(Query q,const std::vector<Sphere>& scene) {
         for (int k=0;k<32;++k) {
             Seed rng=31825371u+unsigned(j*32+k);
             Samples run;
-            for (int i=0;i<32768;++i) run.add(pixel.capValue(.25,rng));
+            for (int i=0;i<32768;++i) run.add(pixel.capValue(.25,rng,mixture ? .05 : 0));
             blocks.add(run.mean());
         }
         const double se=std::sqrt(blocks.variance()/blocks.n);
@@ -344,5 +351,57 @@ bool sharpOutliers(Query q,const std::vector<Sphere>& scene) {
         if (!(std::abs(reference-blocks.mean())<=6*se+.005*reference)) return false;
         fflush(stdout);
     }
+    return true;
+}
+
+// Measure serial cost separately from parallel fixed-sample variance.
+bool capMixture(Query q,const std::vector<Sphere>& scene) {
+    if (!sharpOutliers(q,scene,true)) return false;
+    const auto camera=currentCamera();
+    std::vector<int> used;
+    for (Seed seed:{632741u,918853u,384091u,742881u}) {
+        const auto panel=panelIndices(scene,camera,seed,used);
+        if (panel.size()!=64) return false;
+        used.insert(used.end(),panel.begin(),panel.end());
+    }
+    const V lights[]={q.l,{q.l.z,q.l.y,-q.l.x},{-q.l.x,q.l.y,-q.l.z}};
+    const double ratios[]={0.,.01,.05,.25};
+    const auto measure=[&](int job,bool timed) {
+        const int index=used[192+job%64],light=job/64;
+        PixelFlight pixel{q,scene,camera,index%900,index/900};
+        pixel.q.l=lights[light];
+        Seed root=unsigned(index)^(timed?0x51271ad1u:0xc931763du);
+        for (int block=0;block<(timed?4:16);++block) {
+            const Seed entry=randomBits(root),exitSeed=randomBits(root);
+            for (int k=0;k<4;++k) {
+                const int mode=(k+block+job)%4;
+                Seed a=entry,b=exitSeed;
+                Samples s;
+                const auto start=Clock::now();
+                for (int i=0;i<(timed?256:2048);++i) {
+                    Seed rng=randomBits(b);
+                    double value=0;
+                    if (pixel.enter(a)) {
+                        // Align proposal variates in the fixed runs only.
+                        if (!timed && !mode) {
+                            value=trace(pixel.q,nullptr,rng,false,.25);
+                            uniformOpen(rng);
+                            value+=trace(pixel.q,nullptr,rng,false,.25,true);
+                        } else value=pixel.capValue(.25,rng,ratios[mode]);
+                    }
+                    s.add(value);
+                }
+                const double us=std::chrono::duration<double,std::micro>(Clock::now()-start).count();
+                printf("%s %d %d %d %.2f %.9g %.12g %.12g\n",timed?"COST":"MIX",light,index,block,
+                       ratios[mode],us/s.n,s.mean(),s.variance());
+            }
+        }
+    };
+    for (int i=0;i<192;++i) measure(i,true);
+    std::vector<std::thread> workers;
+    for (int k=0;k<12;++k) workers.emplace_back([&,k] {
+        for (int i=k;i<192;i+=12) measure(i,false);
+    });
+    for (auto& worker:workers) worker.join();
     return true;
 }

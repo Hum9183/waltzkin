@@ -159,17 +159,22 @@ struct LightCap {
                                   cross(l,a),float(s*std::sin(phi))));
     }
 };
-double capWeight(const Query& q,const Guide* guide,unsigned id,V d,double optical,double width) {
+double capWeight(const Query& q,const Guide* guide,unsigned id,V d,double optical,double width,double narrow=0) {
     const double p=plane::phase*std::exp(-optical);
     const double local=guide?guide->pdf(id,d):0;
-    return p/(p+local+LightCap::pdf(dot(d,q.l),width));
+    const double c=dot(d,q.l);
+    const double pdf=(1-narrow)*LightCap::pdf(c,width)+(narrow ? narrow*LightCap::pdf(c,.01) : 0);
+    return p/(p+local+pdf);
 }
 
-double trace(const Query& q,const Guide* guide,Seed& rng,bool connect,double width=-1,bool cap=false) {
+double trace(const Query& q,const Guide* guide,Seed& rng,bool connect,double width=-1,bool cap=false,double narrow=0) {
     V d,normal;
     float t=100;
     unsigned target=0,id=0;
-    if (cap) d=LightCap::draw(q.l,width,rng);
+    if (cap) {
+        const bool focus=narrow>0 && uniformOpen(rng)<narrow;
+        d=LightCap::draw(q.l,focus ? .01 : width,rng);
+    }
     else if (connect) {
         if (guide->patches.empty()) return 0;
         const auto& p=guide->patches[guide->select(rng)];
@@ -187,7 +192,7 @@ double trace(const Query& q,const Guide* guide,Seed& rng,bool connect,double wid
     float farT=100;
     if (q.obj.mesh->intersect(advance(advance(q.x,d,t),q.l,.0001f),q.l,farT,normal)) return 0;
     const double value=plane::response({dot(d,f.u),dot(d,f.v),z},{float(f.s),0,float(f.c)},float(q.alpha),rng);
-    if (width>=0) return value*capWeight(q,guide,id,d,t/q.m,width);
+    if (width>=0) return value*capWeight(q,guide,id,d,t/q.m,width,narrow);
     return guide ? value*guide->weight(id,d,t/q.m) : value;
 }
 
