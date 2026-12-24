@@ -20,7 +20,20 @@ struct PixelFlight {
         q.x=advance(origin,scatter->direction,distance);
         return true;
     }
-    double exitValue(int mode,Seed& seed) const {
+    double exitValue(int mode,Seed& seed,bool compareCaps) const {
+        if (compareCaps && mode>=3) {
+            const double width=mode==3?0:q.alpha;
+            const double a=trace(q,nullptr,seed,false,width);
+            return a+trace(q,nullptr,seed,false,width,true);
+        }
+        if (compareCaps && mode==2) {
+            Guide local(q,384,64);
+            local.redistribute(q,true);
+            const double a=trace(q,&local,seed,false,q.alpha);
+            const double b=trace(q,&local,seed,true,q.alpha);
+            return a+b+trace(q,&local,seed,false,q.alpha,true);
+        }
+        if (compareCaps && mode==1) mode=2;
         if (!mode) return trace(q,nullptr,seed,false);
         Guide g(q,mode==1?128:384,mode==1?16:64);
         if (mode==2) g.redistribute(q,true);
@@ -29,7 +42,8 @@ struct PixelFlight {
     }
 };
 
-bool pixelFlights(Query q,const std::vector<Sphere>& scene,Seed pick) {
+bool pixelFlights(Query q,const std::vector<Sphere>& scene,Seed pick,bool compareCaps=false) {
+    const int modes=compareCaps?5:3;
     renderSize={900,900};
     const auto camera=currentCamera();
     printf("PANEL %u\n",pick);
@@ -49,8 +63,8 @@ bool pixelFlights(Query q,const std::vector<Sphere>& scene,Seed pick) {
         // A separate fixed-count series checks means without timed stopping.
         for (int block=-2;block<32;++block) {
             const Seed entry=randomBits(root),exitSeed=randomBits(root);
-            for (int k=0;k<3;++k) {
-                const int mode=(k+block+3)%3;
+            for (int k=0;k<modes;++k) {
+                const int mode=(k+block+modes)%modes;
                 Seed a=entry,b=exitSeed;
                 Samples values;
                 int hits=0;
@@ -61,7 +75,7 @@ bool pixelFlights(Query q,const std::vector<Sphere>& scene,Seed pick) {
                     for (int i=0;i<batch;++i) {
                         const bool reached=pixel.enter(a);
                         hits+=int(reached);
-                        values.add(reached?pixel.exitValue(mode,b):0.);
+                        values.add(reached?pixel.exitValue(mode,b,compareCaps):0.);
                     }
                 } while (block<0 ? values.n<(block==-2?32:1024) : Clock::now()<end);
                 const double us=std::chrono::duration<double,std::micro>(Clock::now()-begin).count();
@@ -72,6 +86,28 @@ bool pixelFlights(Query q,const std::vector<Sphere>& scene,Seed pick) {
             }
         }
         fflush(stdout);
+    }
+    return true;
+}
+
+// Check the sum of techniques against a separate area integral. Keep the
+// point and guide fixed here only; timed camera blocks rebuild both.
+bool checkCapMean(const Query& q,const Guide& g) {
+    const Integral reference(q,g,.01875);
+    for (int mode:{2,3,4}) {
+        const auto local=mode==2?&g:nullptr;
+        const double width=mode==3?0:q.alpha;
+        Seed seed=517291u;
+        Samples samples;
+        for (int i=0;i<131072;++i) {
+            double value=trace(q,local,seed,false,width);
+            if (local) value+=trace(q,local,seed,true,width);
+            value+=trace(q,local,seed,false,width,true);
+            samples.add(value);
+        }
+        const double se=std::sqrt(samples.variance()/samples.n);
+        printf("CHECK_CAP %d %.10g %.10g %.10g\n",mode,reference.mean,samples.mean(),se);
+        if (!(std::abs(reference.mean-samples.mean())<=6*se+.005*reference.mean)) return false;
     }
     return true;
 }
@@ -108,6 +144,17 @@ bool replayPixel(Query q,const std::vector<Sphere>& scene) {
         const auto ranks=flight.search(384,visited,false,&order);
         const auto it=std::find(order.begin(),order.end(),id);
         const auto rank=std::find_if(ranks.begin(),ranks.end(),[&](Rank v){return v.id==id;});
+        unsigned full;
+        std::vector<unsigned> extended;
+        flight.search(unsigned(q.verts.size()/3),full,false,&extended);
+        const auto loc=std::find(extended.begin(),extended.end(),id);
+        if (!checkCapMean(flight,g)) return false;
+        for (double width:{0.,q.alpha}) {
+            const double w=capWeight(flight,&g,id,d,t/flight.m,width);
+            printf("CAP %.6g %.9g %.9g %.9g\n",width,LightCap::pdf(dot(d,q.l),width),w,f*w);
+        }
+        printf("DISTANCE %u %zu %.9g %.9g %.9g %.9g\n",id,size_t(loc-extended.begin()+1),t,t/q.m,
+               dot(d,q.l),dot(flight.normal(id),q.l));
         printf("REPLAY %d %.12g %.12g %u %.9g %u %d %d\n",i,f,r,id,g.weight(id,d,t/flight.m),visited,
             it==order.end()?0:int(it-order.begin())+1,rank==ranks.end()?0:int(rank-ranks.begin())+1);
     }

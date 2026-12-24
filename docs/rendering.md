@@ -422,6 +422,21 @@ python tests/subsurface_dragon_pixels.py build/pixels-a.log build/pixels-b.log
 
 `tests\glass_furnace.cmd --sss-dragon-replay ID` は2組目の画素 (521, 732)、区間3、方式2の先頭37試行を時間制限なしで再生します。REPLAY は寄与1以上の試行番号（0始まり）、通常側と接続側の値、通常側の命中面 ID、通常側の重み、探索面数、訪問順と上位128件内の順位（0 は該当なし）。PREFIX は37試行の平均と分散です。同じモデル、照明、乱数列での診断用です。
 
+### Dragonの遠方を含む出口方向試験
+
+[光源方向の重点サンプリング](research/subsurface.md#dragonの光源方向による遠方の面のサンプリング)は前節と同じ準備で実行します。ID は同じ照明識別子に置き換えます。
+
+```bat
+cmd /c "tests\glass_furnace.cmd --sss-dragon-replay ID > build\replay.log"
+cmd /c "tests\glass_furnace.cmd --sss-dragon-far ID > build\cap.log"
+python tests/subsurface_dragon_pixels.py --far build/cap.log
+```
+
+再生の DISTANCE は面 ID、全探索した場合の訪問順、距離、平均自由行程を単位とした距離、内部方向と光源方向の内積、面法線と光源方向の内積。CAP は幅、方向 PDF、通常側の重み、重み付き寄与。CHECK_CAP は方式、面積積分の平均、標本平均、標準誤差で、差が6標準誤差＋基準の0.5%を超えると失敗します。
+
+`--sss-dragon-far` は2組を順に計測し、PIXEL の方式番号はこの試験用です。0 通常、1 部分補正384 / 64、2 部分補正＋光源方向 GGX、3 一様方向、4 光源方向 GGX。通常追跡は全方式に含みます。集計には全128画素の単一ログを使います。
+
+
 
 
 

@@ -118,12 +118,15 @@ struct Guide {
         if (!changed || !(total>0 && std::isfinite(total))) return;
         for (size_t j=0;j<i;++j) patches[j].prob=weights[j]/total;
     }
+    double pdf(unsigned id,V d) const {
+        for (const auto& p:patches) if (p.id==id) return p.pdf(d);
+        return 0;
+    }
     double weight(unsigned id,V d,double optical) const {
-        for (const auto& p:patches) if (p.id==id) {
-            const double f=plane::phase*std::exp(-optical);
-            return f/(f+p.pdf(d));
-        }
-        return 1;
+        const double density=pdf(id,d);
+        if (!density) return 1;
+        const double f=plane::phase*std::exp(-optical);
+        return f/(f+density);
     }
     unsigned select(Seed& rng) const {
         double t=uniformOpen(rng);
@@ -133,11 +136,41 @@ struct Guide {
     }
 };
 
-double trace(const Query& q,const Guide* guide,Seed& rng,bool connect) {
+// All first-facet contributions require dot(d,L)>eta. Sample this cap
+// directly, without a distance cutoff. The focused variant truncates a
+// projected GGX distribution about L, not about a guessed surface normal.
+struct LightCap {
+    static double mass(double alpha) {
+        const double r2=1/(eta*eta)-1;
+        return r2/(r2+alpha*alpha);
+    }
+    static double pdf(double c,double alpha) {
+        if (c<=eta) return 0;
+        if (!alpha) return 1/(2*integral::circlePi*(1-eta));
+        const double a2=alpha*alpha,den=1+(a2-1)*c*c;
+        return a2*c/(integral::circlePi*den*den*mass(alpha));
+    }
+    static V draw(V l,double alpha,Seed& rng) {
+        const double u=uniformOpen(rng),t=u*mass(alpha);
+        const double c=alpha?1/std::sqrt(1+alpha*alpha*t/(1-t)):eta+(1-eta)*u;
+        const double s=std::sqrt(1-c*c),phi=2*integral::circlePi*uniformOpen(rng);
+        const auto a=unitVector(cross(l,std::abs(l.y)<.99f?V{0,1,0}:V{1,0,0}));
+        return unitVector(advance(advance(advance({},l,float(c)),a,float(s*std::cos(phi))),
+                                  cross(l,a),float(s*std::sin(phi))));
+    }
+};
+double capWeight(const Query& q,const Guide* guide,unsigned id,V d,double optical,double width) {
+    const double p=plane::phase*std::exp(-optical);
+    const double local=guide?guide->pdf(id,d):0;
+    return p/(p+local+LightCap::pdf(dot(d,q.l),width));
+}
+
+double trace(const Query& q,const Guide* guide,Seed& rng,bool connect,double width=-1,bool cap=false) {
     V d,normal;
     float t=100;
     unsigned target=0,id=0;
-    if (connect) {
+    if (cap) d=LightCap::draw(q.l,width,rng);
+    else if (connect) {
         if (guide->patches.empty()) return 0;
         const auto& p=guide->patches[guide->select(rng)];
         target=p.id;
@@ -154,6 +187,7 @@ double trace(const Query& q,const Guide* guide,Seed& rng,bool connect) {
     float farT=100;
     if (q.obj.mesh->intersect(advance(advance(q.x,d,t),q.l,.0001f),q.l,farT,normal)) return 0;
     const double value=plane::response({dot(d,f.u),dot(d,f.v),z},{float(f.s),0,float(f.c)},float(q.alpha),rng);
+    if (width>=0) return value*capWeight(q,guide,id,d,t/q.m,width);
     return guide ? value*guide->weight(id,d,t/q.m) : value;
 }
 
