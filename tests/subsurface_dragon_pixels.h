@@ -20,11 +20,14 @@ struct PixelFlight {
         q.x=advance(origin,scatter->direction,distance);
         return true;
     }
+    double capValue(double width,Seed& seed) const {
+        const double v=trace(q,nullptr,seed,false,width);
+        return width<0?v:v+trace(q,nullptr,seed,false,width,true);
+    }
     double exitValue(int mode,Seed& seed,bool compareCaps) const {
         if (compareCaps && mode>=3) {
             const double width=mode==3?0:q.alpha;
-            const double a=trace(q,nullptr,seed,false,width);
-            return a+trace(q,nullptr,seed,false,width,true);
+            return capValue(width,seed);
         }
         if (compareCaps && mode==2) {
             Guide local(q,384,64);
@@ -42,19 +45,26 @@ struct PixelFlight {
     }
 };
 
+std::vector<int> panelIndices(const std::vector<Sphere>& scene,const Camera& camera,Seed pick,
+                              const std::vector<int>& exclude={}) {
+    std::vector<int> pixels;
+    for (int i=0;i<100000 && pixels.size()<64;++i) {
+        const int index=int(uniformOpen(pick)*810000);
+        if (std::find(pixels.begin(),pixels.end(),index)!=pixels.end()) continue;
+        if (std::find(exclude.begin(),exclude.end(),index)!=exclude.end()) continue;
+        V n,p;
+        const V ray=primaryRay(index%900,index/900,renderSize,camera,.5f,.5f);
+        if (intersectScene(scene,camera.eye(),ray,n,p)) pixels.push_back(index);
+    }
+    return pixels;
+}
+
 bool pixelFlights(Query q,const std::vector<Sphere>& scene,Seed pick,bool compareCaps=false) {
     const int modes=compareCaps?5:3;
     renderSize={900,900};
     const auto camera=currentCamera();
     printf("PANEL %u\n",pick);
-    std::vector<int> pixels;
-    for (int i=0;i<100000 && pixels.size()<64;++i) {
-        const int index=int(uniformOpen(pick)*810000);
-        if (std::find(pixels.begin(),pixels.end(),index)!=pixels.end()) continue;
-        V n,p;
-        const V ray=primaryRay(index%900,index/900,renderSize,camera,.5f,.5f);
-        if (intersectScene(scene,camera.eye(),ray,n,p)) pixels.push_back(index);
-    }
+    const auto pixels=panelIndices(scene,camera,pick);
     if (pixels.size()!=64) return false;
     for (int index:pixels) {
         PixelFlight pixel{q,scene,camera,index%900,index/900};
@@ -160,4 +170,79 @@ bool replayPixel(Query q,const std::vector<Sphere>& scene) {
     }
     printf("PREFIX %.12g %.12g\n",s.mean(),s.variance());
     return std::isfinite(s.sq);
+}
+
+// Same unseen pixels and entrance streams for every lighting condition.
+// Keep the physical interface roughness independent of proposal width.
+bool capSweep(Query q,const std::vector<Sphere>& scene,bool sharp) {
+    renderSize={900,900};
+    const auto camera=currentCamera();
+    std::vector<int> exclude;
+    for (Seed seed:{632741u,918853u}) {
+        const auto old=panelIndices(scene,camera,seed);
+        exclude.insert(exclude.end(),old.begin(),old.end());
+    }
+    const auto pixels=panelIndices(scene,camera,384091u,exclude);
+    if (pixels.size()!=64) return false;
+    const V lights[]={q.l,{q.l.z,q.l.y,-q.l.x},{-q.l.x,q.l.y,-q.l.z}};
+    // Independent fixed-count replication. Do not use parallel timings for efficiency.
+    if (sharp) {
+        std::vector<std::thread> workers;
+        constexpr unsigned count=12;
+        for (unsigned k=0;k<count;++k) workers.emplace_back([&,k] {
+            for (size_t job=k;job<3*pixels.size();job+=count) {
+                const int index=pixels[job%pixels.size()],light=int(job/pixels.size());
+                PixelFlight pixel{q,scene,camera,index%900,index/900};
+                pixel.q.l=lights[light];
+                pixel.q.alpha=.1*.1;
+                const double widths[]={-1.,0.,pixel.q.alpha,.25};
+                Seed a=unsigned(index)^0xf2aac881u,b=unsigned(index)^0x39e2ec1bu;
+                for (int block=0;block<16;++block) {
+                    Samples values[4];
+                    for (int i=0;i<4096;++i) {
+                        const bool hit=pixel.enter(a);
+                        const Seed seed=randomBits(b);
+                        for (int mode=0;mode<4;++mode) {
+                            Seed rng=seed;
+                            values[mode].add(hit?pixel.capValue(widths[mode],rng):0.);
+                        }
+                    }
+                    for (int mode=0;mode<4;++mode)
+                        printf("SHARP %d %d %d %d %.12g %.12g\n",light,index,block,mode,
+                               values[mode].mean(),values[mode].variance());
+                }
+            }
+        });
+        for (auto& worker:workers) worker.join();
+        return true;
+    }
+    for (double rough:{.1,.5,.9}) for (int light=0;light<3;++light) {
+        q.alpha=rough*rough;
+        q.l=lights[light];
+        const double width[]={-1.,0.,q.alpha,.25};
+        for (int index:pixels) {
+            PixelFlight pixel{q,scene,camera,index%900,index/900};
+            Seed root=unsigned(index)^0x73124babu;
+            for (int block=-1;block<16;++block) {
+                const Seed entry=randomBits(root),exitSeed=randomBits(root);
+                for (int k=0;k<4;++k) {
+                    const int mode=(k+block+4)%4;
+                    Seed a=entry,b=exitSeed;
+                    Samples values;
+                    const auto begin=Clock::now();
+                    const auto end=begin+std::chrono::milliseconds(3);
+                    do {
+                        if (!pixel.enter(a)) {values.add(0); continue;}
+                        values.add(pixel.capValue(width[mode],b));
+                    } while (block<0 ? values.n<256 : Clock::now()<end);
+                    const double us=std::chrono::duration<double,std::micro>(Clock::now()-begin).count();
+                    if (!std::isfinite(values.sq) || values.n<2) return false;
+                    printf("SWEEP %.1f %d %d %d %d %d %.9g %.12g %.12g\n",rough,light,index,block,mode,
+                           values.n,us,values.mean(),values.variance());
+                }
+            }
+        }
+        fflush(stdout);
+    }
+    return true;
 }

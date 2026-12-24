@@ -436,6 +436,16 @@ python tests/subsurface_dragon_pixels.py --far build/cap.log
 
 `--sss-dragon-far` は2組を順に計測し、PIXEL の方式番号はこの試験用です。0 通常、1 部分補正384 / 64、2 部分補正＋光源方向 GGX、3 一様方向、4 光源方向 GGX。通常追跡は全方式に含みます。集計には全128画素の単一ログを使います。
 
+[未使用64画素の粗さ・照明別比較](research/subsurface.md#dragonの光源方向と提案幅)では同じ ID を両方に指定します。
+
+```bat
+cmd /c "tests\glass_furnace.cmd --sss-dragon-sweep ID > build\sweep.log"
+cmd /c "tests\glass_furnace.cmd --sss-dragon-sharp ID > build\sharp.log"
+python tests/subsurface_dragon_sweep.py build/sweep.log build/sharp.log
+```
+
+SWEEP は粗さ、照明番号（水平回転90°単位）、画素番号、組、方式、試行数、時間 µs、平均、分散です。組 −1 は256試行固定、0〜15は各3 ms。方式は0 通常、1 範囲内一様、2 GGX 幅＝粗さ²、3 GGX 幅0.25。SHARP は粗さ0.1で照明番号、画素番号、組、方式、平均、分散を記録します。各組4,096試行固定です。等時間の実測だけを集計する場合は第2ログを省略できます。
+
 
 
 
