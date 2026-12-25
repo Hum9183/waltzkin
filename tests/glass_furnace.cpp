@@ -273,7 +273,7 @@ bool loadUniformSky(EnvironmentLighting& env)
 #include "subsurface_slope.h"
 #include "subsurface_dragon.h"
 
-bool checkMeshSnee(EnvironmentLighting& env)
+bool checkMeshSnee(EnvironmentLighting& env,bool cap=false)
 {
     env.direct={{1,0,0},{0,0,-1},{0,1,0},{1000,1000,1000}};
     bool passed=true;
@@ -288,20 +288,25 @@ bool checkMeshSnee(EnvironmentLighting& env)
         mat.ior=1.4f;
         mat.scatteringAlbedo={.9f,.9f,.9f};
         for (float rough : {.1f,.5f,.9f}) {
+            if (cap) {
+                mat.meanFreePath={.4f,.25f,.15f};
+                mat.scatteringAlbedo={.9f,.7f,.5f};
+            }
             mat.roughness=rough;
             const std::vector<Sphere> scene{cube};
             const float rate=snee::connectionRate(cube,env.direct,subsurfaceComponent);
             if (!rate || snee::connectionRate(cube,env.direct,transmissionComponent)) return false;
             constexpr int samples=8192;
-            const int batches=rough<.2f ? 1024 : 32;
+            const int batches=cap ? 16 : rough<.2f ? 1024 : 32;
             struct Pair { double base=0,delta=0,added=0; bool valid=true; };
             std::vector<Pair> results(batches);
             lut::parallel(batches,[&](int b){
+                rgbWalk::Scope shared(cap);
                 auto& row=results[b];
                 std::mt19937 seeds(89301+b);
                 for (int k=0;k<samples;++k) {
                     std::uint32_t a=seeds(), c=a;
-                    snee::Sampler sampler{rate,static_cast<std::uint32_t>(seeds()),true};
+                    snee::Sampler sampler{cap ? 0.f : rate,static_cast<std::uint32_t>(seeds()),true,cap};
                     const auto eval=[&](std::uint32_t& rng,snee::Sampler* extra) {
                         const snee::V n{1,0,0};
                         return traceSurface(env,scene,{1,.1f,.2f},n,n,n,cube,false,2,rng,
@@ -679,6 +684,11 @@ int main(int argc, char** argv)
     if (argc==2 && std::string(argv[1])=="--sss-angles") return integral::angles() ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-integral") return integral::check() ? 0 : 1;
     const std::string command=argc>1 ? argv[1] : "";
+    if (command=="--sss-cap" && argc==7) {
+        const int profile=std::atoi(argv[3]);
+        return profile>=0 && profile<4 && compareSubsurfaceImages(argv[2],std::atoi(argv[4]),std::atoi(argv[5]),
+            true,false,false,std::strtoul(argv[6],nullptr,10),false,false,false,"dragon",true,false,false,profile) ? 0 : 1;
+    }
     if (command=="--sss-orders" && argc==7)
         return compareSubsurfaceImages(argv[2],std::atoi(argv[4]),std::atoi(argv[5]),true,false,false,
                                        std::strtoul(argv[6],nullptr,10),false,false,false,argv[3],true,false,true) ? 0 : 1;
@@ -703,6 +713,7 @@ int main(int argc, char** argv)
     EnvironmentLighting env{};
     if (!loadUniformSky(env)) return 2;
     if (command=="--sss-rgb-check") return checkRgbWalk(env) ? 0 : 1;
+    if (command=="--sss-cap-check") return checkMeshSnee(env,true) ? 0 : 1;
     if (command=="--sss-mesh") return checkMeshSnee(env) ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-roulette") return lut::compareRoulette(env) ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-high") return lut::high::compareHigh(env) ? 0 : 1;

@@ -463,6 +463,24 @@ python tests/subsurface_dragon_mixture.py build/mixture.log
 
 MOMENT は照明番号、幅0.01の選択確率、固定点での条件付き分散です。FIXED は5%混合を検算します。COST と MIX は照明番号、画素番号、組、選択確率、1試行の時間 µs、平均、標本分散です。集計は直列の COST の時間と並列の MIX の分散を使います。cost_ratio% は分散×時間の合計の幅0.25単独比です。
 
+### 単一散乱MISの本体比較
+
+[Dragon での比較](research/subsurface.md#dragonの単一散乱misの本体統合)。通常版ビルド後、最初の検査は外部モデル不要です。画像試験は設定済みの Dragon、指向性ライトありの照明 ID、NumPy を使います。各ログの名前は cap と設定番号です。同じ設定で再実行すると前の画像を上書きします。
+
+```powershell
+.\tests\glass_furnace.cmd --sss-cap-check
+Push-Location build
+try {
+    foreach ($i in 0,1,2,3) {
+        .\glass_furnace.exe --sss-cap ID $i 96 8 653700 > "cap$i.log"
+        if ($LASTEXITCODE) { throw "Image comparison failed" }
+    }
+    python ..\tests\subsurface_cap.py --oidn oidn/bin/oidnDenoise.exe cap0.log cap1.log cap2.log cap3.log
+} finally { Pop-Location }
+```
+
+設定番号のビット0は RGB 共有、ビット1は SNEE。続く引数は画像の一辺、系列数、開始種です。各系列で単一散乱 MIS オフとオンの32 spp を測り、全系列で完全に前景の画素を集計します。表示は Soft Clip 0.8、sRGB。var% は分散比、time adj% はさらに平均時間比を掛けた値です。--oidn を省略するとデノイズ比較を省きます。
+
 
 
 

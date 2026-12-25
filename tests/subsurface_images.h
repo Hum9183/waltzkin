@@ -2,7 +2,7 @@
 bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool direct, bool probe=false,
                              bool subdivision=false, unsigned seedOffset=0, bool sweep=false, bool pilot=false,
                              bool deepPilot=false, const std::string& rgbModel={}, bool rgbSnee=false, bool compareExit=false,
-                             bool orders=false)
+                             bool orders=false,int capTest=-1)
 {
     if (size<64 || size>2048 || runs<2 || runs>64) return false;
     if (pilot && (runs<16 || runs%8 || size%4)) return false;
@@ -89,7 +89,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
         const auto start=std::chrono::steady_clock::now();
         renderPixelRanges(pixelTotal,[&](size_t begin,size_t end) {
             const auto saved=walkPolicy;
-            rgbWalk::enabled=rgb && mode;
+            rgbWalk::enabled=capTest>=0 ? (capTest&1)!=0 : rgb && mode;
             walkPolicy=mode && !subdivision && !rgb ? WalkPolicy::Early : WalkPolicy::Fixed;
             for (auto sampleIndex=begin;sampleIndex<end;++sampleIndex) {
                 const auto phase=(run/8*7)%16;
@@ -116,6 +116,12 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                     const auto* hit=intersectScene(scene,eye,ray,n,pos,nullptr,&shading);
                     if (!hit) continue;
                     if (rgbSnee) sampler.rate=snee::connectionRate(*hit,env.direct,allLightingComponents);
+                    if (capTest>=0) {
+                        sampler.lightCap=mode && hit->mesh && sampler.rate>0;
+                        if (!(capTest&2)) sampler.rate=0;
+                        sampler.stream=seed ^ (0x9e3779b9u*(done+a+1u)) ^ 0x73bca452u;
+                        sampler.capStream=sampler.stream ^ 0x65c27d91u;
+                    }
                     if (subdivision) {
                         const float r=hit->material.roughness;
                         sampler.rate=pilot && mode ? snee::connectionRate(*hit,env.direct,allLightingComponents) : profile[r<.3f ? 0 : r<.7f ? 1 : 2];
@@ -125,7 +131,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                     auto rng=seed ^ (0x9e3779b9u*(done+a+1u));
                     sum.add(sampleSurface(env,scene,pos,n,shading,{-ray.x,-ray.y,-ray.z},*hit,
                         done/4,4,seed,rng,false,true,MetalScattering::KullaConty,
-                        done==0?allLightingComponents:(allLightingComponents & ~1u),a,4,sampler.rate>0 ? &sampler : nullptr));
+                        done==0?allLightingComponents:(allLightingComponents & ~1u),a,4,(sampler.rate>0 || sampler.lightCap || capTest>=0) ? &sampler : nullptr));
                 }
                 auto& out=pixels[sampleIndex];
                 out.slot=hits==spp/4?float(slot):-1.f;
@@ -155,7 +161,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
             return true;
         });
         const double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
-        const std::string prefix = orders ? "orders-"+rgbModel+"-" :
+        const std::string prefix = capTest>=0 ? "cap-"+std::to_string(capTest)+"-" : orders ? "orders-"+rgbModel+"-" :
             compareExit ? "boundary-"+rgbModel+"-" : rgb ? (rgbSnee ? "rgb-snee-" : "rgb-")+rgbModel+"-" :
             deepPilot?"deep-":sparse?"pilot-":pilot?"eval-":sweep?"rate-":subdivision?"snee-":probe?"exit-":"walk-";
         const auto name=prefix+std::to_string(sequence)+"-"+std::to_string(mode)+".bin";

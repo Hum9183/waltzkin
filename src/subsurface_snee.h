@@ -8,6 +8,8 @@ struct Sampler {
     float rate;
     std::uint32_t stream;
     bool checkVisibility;
+    bool lightCap=false;
+    std::uint32_t capStream=stream ^ 0x65c27d91u;
 #ifdef WALTZKIN_SSS_EXIT_TEST
     V added{}, removed{}, retained{};
     // Ordinary exit samples after MIS. A subdivision always adds another
@@ -41,6 +43,74 @@ double probability(float rate,const Sphere& s,V i,float m)
     const V v=sub(i,s.center);
     const double depth=std::max(0.f,s.radius-std::sqrt(dot(v,v)));
     return rate*std::exp(-depth/m);
+}
+
+// First collision after entry only. Sample a projected GGX about the
+// disk sample, truncated at cos(theta) > 1/IOR. Width is not roughness.
+constexpr double capWidth2=.25*.25;
+double capMass(double e)
+{
+    return (1-e*e)/(1-e*e+capWidth2*e*e);
+}
+
+// Both estimators use the same solid-angle densities. For the added
+// connection include spectral survival here, once, without a flight draw.
+double capBalance(const Sphere& s,V weight,float m,double t,double c,V* added=nullptr)
+{
+    const double e=1.f/s.material.ior;
+    if (c<=e) return 1;
+    const double den=1+(capWidth2-1)*c*c;
+    const double q=capWidth2*c/(pi*den*den*capMass(e));
+    if (!rgbWalk::enabled) {
+        const double p=uniform*std::exp(-t/m);
+        if (added) *added=advance({},weight,float(p/(p+q)));
+        return p/(p+q);
+    }
+    const V scale=s.material.meanFreePath;
+    const double r=std::exp(-t/scale.x),g=std::exp(-t/scale.y),b=std::exp(-t/scale.z);
+    const double p=uniform*rgbWalk::mixture(s.material,weight).eval(r,g,b);
+    if (added) {
+        const double f=uniform/(p+q);
+        *added={float(weight.x*r*f),float(weight.y*g*f),float(weight.z*b*f)};
+    }
+    return p/(p+q);
+}
+
+void connectCap(Sampler& sampler,const Sphere& s,V x,V weight,float m,float alpha,float throughput,
+                const DirectLight& light,const std::vector<Sphere>& scene,V& out)
+{
+    auto u=[&] {return random01(sampler.capStream);};
+    float axial;
+    const float a=u(),b=u(),inv=1/s.material.ior;
+    const V l=light.sample(a,b,axial);
+    const double h=u()*capMass(inv);
+    const double c=1/std::sqrt(1+capWidth2*h/(1-h));
+    const double r=std::sqrt(1-c*c),phi=2*pi*u();
+    const V axis=unitVector(cross(std::abs(l.y)<.99f?V{0,1,0}:V{1,0,0},l));
+    const V d=unitVector(advance(advance(advance({},l,float(c)),axis,float(r*std::cos(phi))),
+                                 cross(l,axis),float(r*std::sin(phi))));
+    V n;
+    float t=std::numeric_limits<float>::infinity();
+    if (!s.mesh->intersect(x,d,t,n) || dot(n,l)>=0 || dot(d,l)<=inv) return;
+    V attenuation{};
+    capBalance(s,weight,m,t,dot(d,l),&attenuation);
+    if (!hasEnergy(attenuation)) return;
+    const V tangent=unitVector(cross(std::abs(n.y)<.99f?V{0,1,0}:V{1,0,0},n));
+    const V bitangent=cross(n,tangent);
+    const float z=std::clamp(-dot(n,d),0.f,1.f);
+    const double height=std::pow(std::max(1.e-12,1.-u()),
+        2.*z/(z+std::sqrt(z*z+alpha*alpha*(1-z*z))));
+    const double density=dielectricEscapeDensity({-dot(tangent,d),-dot(bitangent,d),z},
+        {dot(tangent,l),dot(bitangent,l),dot(n,l)},alpha,inv,height);
+    if (density<=0) return;
+    const V vis=sampler.checkVisibility ?
+        shadowTransmission(scene,advance(advance(x,d,t),n,-.0001f),l) : V{1,1,1};
+    const V rgb=product(attenuation,product(vis,light.illuminanceLux));
+    const float factor=float(throughput*density/(inv*inv*sceneUnitLuminance*axial));
+    out=advance(out,rgb,factor);
+#ifdef WALTZKIN_SSS_EXIT_TEST
+    sampler.added=advance(sampler.added,rgb,factor);
+#endif
 }
 
 // Trace from the interior, avoiding a ray starting exactly on a triangle.

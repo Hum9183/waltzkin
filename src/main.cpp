@@ -291,6 +291,7 @@ constexpr const char* metalScatteringIds[]{"kulla", "smith", "approx"};
 waltzkin::MetalFresnel metalFresnel = waltzkin::MetalFresnel::Exact;
 bool interObjectBounces = false;
 bool subsurfaceSnee = false;
+bool subsurfaceCap = false;
 bool subsurfaceRgb = false;
 bool shadowsEnabled = true;
 bool skyboxVisible = true;
@@ -784,11 +785,11 @@ void pollAutomation(HWND window)
             if (metalScattering != next) redrawView(window);
             metalScattering = next;
         } else valid = false;
-    } else if (action == "bounces" || action == "snee" || action == "sssrgb") {
+    } else if (action == "bounces" || action == "snee" || action == "ssscap" || action == "sssrgb") {
         int value;
         if ((args >> value) && (value == 0 || value == 1)) {
             const bool enabled = value != 0;
-            auto& setting = action == "snee" ? subsurfaceSnee :
+            auto& setting = action == "ssscap" ? subsurfaceCap : action == "snee" ? subsurfaceSnee :
                             action == "sssrgb" ? subsurfaceRgb : interObjectBounces;
             if (setting != enabled) redrawView(window);
             setting = enabled;
@@ -2047,7 +2048,7 @@ bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p,
                     waltzkin::Vec3& wi, waltzkin::Vec3& weight, unsigned& term,
                     unsigned active, std::uint32_t& rng,
                     float alpha, float throughput, const DirectLight& light, const std::vector<Sphere>& scene,
-                    waltzkin::Vec3& out, snee::Segment& path, snee::Sampler* sampler)
+                    waltzkin::Vec3& out, snee::Segment& path, snee::Sampler* sampler, bool firstSegment=false)
 {
     path = {};
     const auto& m = object.material;
@@ -2117,7 +2118,10 @@ bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p,
             path.last = p;
             path.previousWeight = path.lastWeight;
             path.lastWeight = weight;
-            snee::connect(*sampler, object, p, weight, meanFreePath, alpha, throughput, light, scene, out);
+            if (firstSegment && sampler->lightCap && object.mesh && path.hits==1)
+                snee::connectCap(*sampler,object,p,weight,meanFreePath,alpha,throughput,light,scene,out);
+            if (sampler->rate>0)
+                snee::connect(*sampler, object, p, weight, meanFreePath, alpha, throughput, light, scene, out);
         }
         const float z = 2.f*random01(rng)-1.f;
         const float radius = std::sqrt(std::max(0.f,1.f-z*z));
@@ -2239,13 +2243,16 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
                                                        exitLight ? &*exitLight : nullptr);
         auto& result = color.terms[term];
         if (exitLight) {
-            if (sampler && term == subsurfaceTerm && path.hits >= 2) {
+            const bool cap=sampler && sampler->lightCap && sphere.mesh && boundary==1 && path.hits==1;
+            if (sampler && term == subsurfaceTerm && (cap || (sampler->rate>0 && path.hits>=2))) {
                 const auto delta=snee::sub(path.last,path.previous);
-                const auto w=snee::forwardWeight(sampler->rate,sphere,path.previous,position,
+                const auto w=cap ? snee::capBalance(sphere,path.lastWeight,meanFreePath,path.flight,
+                    -dot(wo,exitLight->direction)) : snee::forwardWeight(sampler->rate,sphere,path.previous,position,
                     {-normal.x,-normal.y,-normal.z},wo,exitLight->direction,
                     std::sqrt(dot(delta,delta)),path.flight,meanFreePath,alpha,false,path.previousWeight);
                 const double reduction=(1-w)*exitLight->firstDensity;
                 exitLight->escapeDensity-=reduction;
+                exitLight->firstDensity*=w;
 #ifdef WALTZKIN_SSS_EXIT_TEST
                 const auto rgb=product(attenuation,product(light.illuminanceLux,exitTransmission));
                 sampler->removed=snee::advance(sampler->removed,rgb,float(throughput*reduction/
@@ -2328,7 +2335,7 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
             if (boundary>0 && segmentHits==initialHits) reflectedBeforeScatter=true;
 #endif
             if (!walkSubsurface(sphere,meanFreePath,position,normal,wi,attenuation,term,active,rng,
-                                alpha,throughput,light,spheres,color.terms[subsurfaceTerm],path,sampler)) return;
+                                alpha,throughput,light,spheres,color.terms[subsurfaceTerm],path,sampler,boundary==0)) return;
             wo = {-wi.x,-wi.y,-wi.z};
             continue;
         }
@@ -2644,6 +2651,7 @@ struct RenderJob {
 
     bool useSnee = false;
     bool shareRgb = false;
+    bool useCap = false;
 
     bool current() const
     {
@@ -2830,12 +2838,13 @@ void renderWorker(HWND window)
                         pixel.coverage += pathsPerCameraRay;
                         auto rng = seed ^ (0x9e3779b9u * (done + sample + 1u));
                         // Keep the ordinary walk and AA sequences unchanged when toggling SNEE.
-                        const float rate = job.useSnee ? snee::connectionRate(*sphere, job.lighting->direct, active) : 0.f;
-                        snee::Sampler sampler{rate, rng ^ 0x73bca452u, job.castShadows || job.allowBounces};
+                        const float rate = (job.useSnee || job.useCap) ? snee::connectionRate(*sphere, job.lighting->direct, active) : 0.f;
+                        snee::Sampler sampler{job.useSnee ? rate : 0.f, rng ^ 0x73bca452u,
+                            job.castShadows || job.allowBounces, job.useCap && sphere->mesh};
                         pixel.add(sampleSurface(*job.lighting, spheres, position, normal, shading, wo,
                             *sphere, done / cameraSampleCount, pathsPerCameraRay,
                             seed, rng, job.allowBounces, job.castShadows, job.scattering, active, sample, cameraSampleCount,
-                            rate > 0 ? &sampler : nullptr));
+                            rate > 0 && (job.useSnee || sampler.lightCap) ? &sampler : nullptr));
                     }
                 }
                 return true;
@@ -3060,7 +3069,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (!cached || cached->samples < samples) {
                     nextJob = {&lighting, assets.spheres, preview ? SampleLimits{2,2,2,2,2,2} : sampleLimits, interObjectBounces,
                                shadowsEnabled, camera, resolution, samples, preview ? 1 : cameraAaSamples,
-                               revision, shadow, !preview, metalScattering, subsurfaceSnee, subsurfaceRgb};
+                               revision, shadow, !preview, metalScattering, subsurfaceSnee, subsurfaceRgb, subsurfaceCap};
                     pendingJob = true;
                     renderRequested.notify_one();
                 }
@@ -3334,6 +3343,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Share one scattering path across RGB using distance MIS.\n"
                                       "Experimental. Can be combined with Subsurface SNEE.");
+                if (ImGui::Checkbox("Subsurface single scattering MIS", &subsurfaceCap)) redrawView(window);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Experimental. Extra directional light sample at the first collision in closed rough SSS meshes.");
                 if (ImGui::Checkbox("Subsurface SNEE", &subsurfaceSnee)) redrawView(window);
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Extra directional light samples for rough SSS spheres and closed meshes.\n"
@@ -3773,7 +3785,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                   << " expensive=" << viewport.selfReflection
                   << " reflectionGrid=" << viewport.reflectionGrid().width << 'x' << viewport.reflectionGrid().height
                   << " rasterfresnel=" << (rasterBelcour ? "belcour" : "schlick")
-                  << " snee=" << subsurfaceSnee << " sssrgb=" << subsurfaceRgb
+                  << " ssscap=" << subsurfaceCap << " snee=" << subsurfaceSnee << " sssrgb=" << subsurfaceRgb
                   << " metalms=" << metalScatteringIds[static_cast<int>(metalScattering)]
                   << " metalfresnel=" << (metalFresnel == waltzkin::MetalFresnel::Exact ? "exact" : "approx")
                   << " shadows=" << shadowsEnabled << " skybox=" << skyboxVisible
