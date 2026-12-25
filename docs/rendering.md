@@ -481,6 +481,23 @@ try {
 
 設定番号のビット0は RGB 共有、ビット1は SNEE。続く引数は画像の一辺、系列数、開始種です。各系列で単一散乱 MIS オフとオンの32 spp を測り、全系列で完全に前景の画素を集計します。表示は Soft Clip 0.8、sRGB。var% は分散比、time adj% はさらに平均時間比を掛けた値です。--oidn を省略するとデノイズ比較を省きます。
 
+### 単一散乱MISの表示分散
+
+[表示範囲別の分解](research/subsurface.md#単一散乱misの表示分散の逆転)は前節のログ、cap-*.bin、direct-cap-*.bin を使います。後半の再測定は上書きを避けるため別の空の作業フォルダで実行してください。ID は前節と同じ照明です。
+
+```powershell
+python tests/subsurface_cap_range.py --oidn build/oidn/bin/oidnDenoise.exe build/cap0.log build/cap1.log build/cap2.log build/cap3.log
+New-Item -ItemType Directory build-cap-pool -ErrorAction Stop
+Push-Location build-cap-pool
+try {
+    ..\build\glass_furnace.exe --sss-cap ID 3 64 64 853102 > cap3.log
+    if ($LASTEXITCODE) { throw "Image comparison failed" }
+    python ..\tests\subsurface_cap_range.py cap3.log
+} finally { Pop-Location }
+```
+
+PowerShell 7 と NumPy を使用。--oidn は任意です。pooled は線形画像を系列順にまとめた結果です。share% は露出後の区間 [0,0.8)、[0.8,1)、[1,4)、[4,16)、[16,100)、[100,∞) の順で、系列ペアの大きい側の値で分類した分散の構成比です。delta% of off はオフの総分散に対する各区間の増減です。
+
 
 
 

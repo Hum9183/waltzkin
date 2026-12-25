@@ -1,6 +1,5 @@
 """Paired linear and display statistics for --sss-cap logs (NumPy)."""
 from pathlib import Path
-import sys
 import numpy as np
 from subsurface_images import display as encode_display
 from subsurface_rgb import denoise
@@ -17,7 +16,7 @@ def display_report(beauty, exposure):
         print("sd", np.sqrt(var), "var%", round(100*var[1]/var[0], 2))
 
 
-def report(log, oidn):
+def load_pairs(log):
     timing = {}
     for line in log.read_text(encoding="utf-8-sig").splitlines():
         if line.startswith("IMAGE "):
@@ -33,6 +32,12 @@ def report(log, oidn):
     mask = (raw[..., 6] >= 0).all(axis=(0, 1))
     if not mask.any() or not np.isfinite(raw).all():
         raise ValueError("Invalid image")
+    return raw, mask, exposure, times
+
+
+def report(log, oidn):
+    raw, mask, exposure, times = load_pairs(log)
+    count = raw.shape[1]
     print(log.stem, "Soft Clip, RGB then G-R")
     if oidn:
         filtered = np.array([[denoise(frame[:, :3], oidn) for frame in mode] for mode in raw])
