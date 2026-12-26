@@ -498,6 +498,24 @@ try {
 
 PowerShell 7 と NumPy を使用。--oidn は任意です。pooled は線形画像を系列順にまとめた結果です。share% は露出後の区間 [0,0.8)、[0.8,1)、[1,4)、[4,16)、[16,100)、[100,∞) の順で、系列ペアの大きい側の値で分類した分散の構成比です。delta% of off はオフの総分散に対する各区間の増減です。
 
+### 単一散乱MISの参照比較
+
+[表示平均のずれとノイズ](research/subsurface.md#単一散乱misの高spp参照比較)は前節の build-cap-pool と別の開始種で作った2組を使います。ID と Dragon の設定を揃え、評価用と参照用の種の範囲が重ならないようにします。各ログに開始種は記録されません。
+
+```powershell
+foreach ($seed in 905000,906000) {
+    New-Item -ItemType Directory "build-cap-$seed" -ErrorAction Stop
+    Push-Location "build-cap-$seed"
+    try {
+        ..\build\glass_furnace.exe --sss-cap ID 3 64 64 $seed > cap3.log
+        if ($LASTEXITCODE) { throw "Reference render failed" }
+    } finally { Pop-Location }
+}
+python tests/subsurface_cap_reference.py --oidn build/oidn/bin/oidnDenoise.exe build-cap-pool/cap3.log build-cap-905000/cap3.log build-cap-906000/cap3.log
+```
+
+最初が評価ログ、次の2つが参照ログです。--oidn を省略するとデノイズ前だけを比較します。各2列の順序は単一散乱 MIS オフ、オン。delta MSE はオンからオフを引いた値です。alternate deltas は参照を各半分、オフだけ、オンだけに変更した場合の差です。
+
 
 
 
