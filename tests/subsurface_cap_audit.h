@@ -77,6 +77,52 @@ double ordinary(const Collision& hit,const Sphere& s,const DirectLight& light,st
            (eta*eta*sceneUnitLuminance*axial);
 }
 
+// Preserve the exit states as a multiset while breaking their pairing with
+// entry. Also test fresh states and a separate solid-angle integral.
+bool compareSeeds(const Sphere& s,const DirectLight& light,const std::vector<Record>& rows,
+                  const std::vector<std::array<std::uint32_t,32>>& states,unsigned index)
+{
+    std::vector<std::uint32_t> shuffled;
+    std::vector<size_t> slots;
+    double added=0;
+    for (size_t i=0;i<rows.size();++i) {
+        const auto a=rows[i].added;
+        added+=.2126*a.x+.7152*a.y+.0722*a.z;
+        for (unsigned j=0;j<32;++j) if (rows[i].collisions[j].throughput>0) {
+            slots.push_back(i*32+j);
+            shuffled.push_back(states[i][j]);
+        }
+    }
+    if (slots.empty()) return false;
+    std::mt19937 shuffle(index);
+    std::shuffle(shuffled.begin(),shuffled.end(),shuffle);
+    std::vector<std::array<double,4>> estimates(slots.size());
+    renderPixelRanges(slots.size(),[&](size_t begin,size_t end) {
+        rgbWalk::Scope worker(true);
+        std::seed_seq keys{index,unsigned(begin),79343u};
+        std::mt19937 gen(keys);
+        for (size_t k=begin;k<end;++k) {
+            const auto i=slots[k]/32,j=slots[k]%32;
+            const auto& hit=rows[i].collisions[j];
+            std::uint32_t original=states[i][j], independent=gen();
+            auto& v=estimates[k];
+            v[0]=ordinary(hit,s,light,original);
+            v[1]=ordinary(hit,s,light,shuffled[k]);
+            v[2]=ordinary(hit,s,light,independent);
+            v[3]=integrate(hit,s,light,gen);
+        }
+        return true;
+    });
+    std::array<double,4> sums{};
+    for (const auto& v:estimates) for (size_t j=0;j<sums.size();++j) sums[j]+=v[j];
+    const double count=double(rows.size()*32);
+    printf("SEEDS %u %zu %.12g",index,slots.size(),added/count);
+    for (double x:sums) printf(" %.12g",x/count);
+    printf("\n");
+    fflush(stdout);
+    return true;
+}
+
 bool check(const std::vector<Sphere>& scene,const DirectLight& light,int runs,unsigned seed)
 {
     if (scene.size()!=1 || !scene.front().mesh) return false;

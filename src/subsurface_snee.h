@@ -13,6 +13,7 @@ struct Sampler {
 #ifdef WALTZKIN_SSS_EXIT_TEST
     struct Collision { V x, weight; float throughput; };
     Collision* audit=nullptr;
+    std::uint32_t* exitStates=nullptr;
     V capAdded{},capRemoved{};
     V added{}, removed{}, retained{};
     // Ordinary exit samples after MIS. A subdivision always adds another

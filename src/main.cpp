@@ -2118,8 +2118,16 @@ bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p,
             path.last = p;
             path.previousWeight = path.lastWeight;
             path.lastWeight = weight;
-            if (firstSegment && sampler->lightCap && object.mesh && path.hits==1)
+            if (firstSegment && sampler->lightCap && object.mesh && path.hits==1) {
                 snee::connectCap(*sampler,object,p,weight,meanFreePath,alpha,throughput,light,scene,out);
+#ifdef WALTZKIN_SSS_EXIT_TEST
+                // The outer RNG and the cap stream do not depend on the remaining walk.
+                if (sampler->exitStates) {
+                    *sampler->exitStates++=rng;
+                    return false;
+                }
+#endif
+            }
             if (sampler->rate>0)
                 snee::connect(*sampler, object, p, weight, meanFreePath, alpha, throughput, light, scene, out);
         }

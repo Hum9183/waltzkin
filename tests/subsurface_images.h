@@ -2,7 +2,8 @@
 bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool direct, bool probe=false,
                              bool subdivision=false, unsigned seedOffset=0, bool sweep=false, bool pilot=false,
                              bool deepPilot=false, const std::string& rgbModel={}, bool rgbSnee=false, bool compareExit=false,
-                             bool orders=false,int capTest=-1,bool longPixels=false,bool audit=false,bool checkCap=false)
+                             bool orders=false,int capTest=-1,bool longPixels=false,bool audit=false,bool checkCap=false,
+                             bool seeds=false)
 {
     if (size<64 || size>2048 || runs<2 || runs>64) return false;
     if (pilot && (runs<16 || runs%8 || size%4)) return false;
@@ -77,6 +78,8 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
     }
     constexpr int spp=32;
     std::vector<capAudit::Record> records(audit ? blocks : 0);
+    std::vector<std::array<std::uint32_t,spp>> states(seeds ? blocks : 0);
+    if (seeds && (scene.size()!=1 || !scene.front().mesh)) return false;
     // Multipliers of the existing depth-dependent probability, by roughness.
     constexpr float rates[][3]={{0,0,0},{1,1,1},{.5f,.5f,.5f},{.25f,.25f,.25f},
                                 {1,1,0},{1,.5f,.25f},{.5f,.25f,.25f},{.25f,.25f,.5f}};
@@ -85,9 +88,10 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
     constexpr int pilotMode[]={0,1,1,0,0,0};
     constexpr int pilotIndex[]={0,0,1,1,0,1};
     // Repeat the sparse grid four times with disjoint seeds, no full frames.
-    const int passes=deepPilot ? runs/2 : runs;
+    const int passes=seeds ? runs*32 : deepPilot ? runs/2 : runs;
     for (int pass=0;pass<passes;++pass) for (int j=pilot && (deepPilot || pass%8==0) ? -6 : 0;j<(deepPilot?0:modes);++j) {
-        const int run=deepPilot ? pass/4*8 : pass;
+        const int run=seeds ? pass%runs : deepPilot ? pass/4*8 : pass;
+        const unsigned base=seeds ? seedOffset+unsigned(pass/runs)*65536u : seedOffset;
         const bool sparse=j<0;
         const int mode=sparse ? pilotMode[j+6] : (run+j)%modes;
         if (audit && !mode) continue;
@@ -96,7 +100,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
         const auto pixelTotal=audit ? blocks : sparse ? pixels.size()/16 : pixels.size();
         const int repeat=deepPilot ? (pass%4)*(runs/2) : 0;
         const int sequence=sparse ? repeat+run/4+pilotIndex[j+6]+(j>=-2 ? runs/4 : 0) : run;
-        const unsigned index=seedOffset+(sparse ? runs+sequence : run);
+        const unsigned index=base+(sparse ? runs+sequence : run);
         const auto start=std::chrono::steady_clock::now();
         renderPixelRanges(pixelTotal,[&](size_t begin,size_t end) {
             const auto saved=walkPolicy;
@@ -107,12 +111,13 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                 const auto i=audit ? selected[0] : longPixels ? selected[sampleIndex%std::size(selected)] :
                     sparse ? (4*(sampleIndex/(size/4))+phase/4)*size+
                     4*(sampleIndex%(size/4))+phase%4 : sampleIndex;
-                const unsigned stream=longPixels ? seedOffset+unsigned(run*blocks+(audit ? sampleIndex : sampleIndex/std::size(selected))) : index;
+                const unsigned stream=longPixels ? base+unsigned(run*blocks+(audit ? sampleIndex : sampleIndex/std::size(selected))) : index;
                 const auto seed=std::uint32_t(i) ^ (0x27d4eb2du*stream);
                 snee::Sampler sampler{0,seed^0x73bca452u,true};
                 if (audit) {
                     records[sampleIndex]={};
                     sampler.audit=records[sampleIndex].collisions;
+                    if (seeds) sampler.exitStates=states[sampleIndex].data();
                 }
                 if (compareExit) {
                     comparisons[i]={};
@@ -182,6 +187,10 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
             return true;
         });
         const double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+        if (seeds) {
+            if (!capAudit::compareSeeds(scene.front(),env.direct,records,states,index)) return false;
+            continue;
+        }
         if (audit) {
             std::ofstream f("audit-"+std::to_string(index)+".bin",std::ios::binary);
             if (!f.write(reinterpret_cast<const char*>(records.data()),blocks*sizeof(capAudit::Record))) return false;

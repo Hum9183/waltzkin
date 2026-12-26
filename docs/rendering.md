@@ -539,6 +539,17 @@ python tests/subsurface_cap_audit.py build/audit.log build/audit-full.log --pair
 
 最初のコマンドが build に audit-*.bin を生成します。2番目は同じファイルを読み、出口の積分と通常経路の再抽選を行います。ファイル名には照明や材質を含まないので、条件を変えたら最初から実行します。対象は Dragon 単体、Skin 1、提案幅0.25、RGB 共有、SNEE 有効です。出力の added と removed は正の輝度量で、net はその差です。
 
+### 単一散乱MISの入口と出口の乱数
+
+[乱数の組み合わせの検査](research/subsurface.md#単一散乱misの入口と出口の乱数)は上と同じ画素で、カメラから32通りの開始種を試します。前項のファイルは不要です。
+
+```powershell
+cmd /c "tests\glass_furnace.cmd --sss-cap-seeds ID 64 4000000 > build\seed-32.log"
+python tests/subsurface_cap_seeds.py build/seed-32.log
+```
+
+各開始種で64系列を実行し、系列ごとに初回散乱点の出口の乱数状態をそのまま使う場合（original）、点の間で並べ替える場合（shuffled）、新しく生成する場合（fresh）を比較します。added は追加接続、integral は一様立体角による別推定です。集計には NumPy が必要です。
+
 
 
 
