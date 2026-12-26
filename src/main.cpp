@@ -2257,6 +2257,8 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
                 const auto rgb=product(attenuation,product(light.illuminanceLux,exitTransmission));
                 sampler->removed=snee::advance(sampler->removed,rgb,float(throughput*reduction/
                     (relativeIor*relativeIor*sceneUnitLuminance*axialCosine)));
+                if (cap) sampler->capRemoved=snee::advance(sampler->capRemoved,rgb,float(throughput*reduction/
+                    (relativeIor*relativeIor*sceneUnitLuminance*axialCosine)));
 #endif
             }
             const auto weight = static_cast<float>(throughput * exitLight->escapeDensity /

@@ -527,6 +527,18 @@ python tests/subsurface_cap_long.py build/long.log --evaluation build-cap-pool/c
 
 ID の後は系列数（偶数4〜64）と開始種。1系列は画素ごとに32 spp×512組です。long-cap-*.bin と direct-long-cap-*.bin は再実行で上書きされるため、複数回実行する場合はログと一緒に別フォルダに保管します。解析はオフ、オンの順で、差はオンからオフを引きます。評価ログは開始種の範囲が重ならない64系列を使います。
 
+### 単一散乱MISの寄与の検算
+
+[画素 (18,28) の検算](research/subsurface.md#単一散乱misの寄与の検算)では、前項と同じ照明 ID、系列数、開始種を使います。前項の出力がなければ --paired 以降を省略します。
+
+```powershell
+cmd /c "tests\glass_furnace.cmd --sss-cap-audit ID 64 1150000 > build\audit.log"
+cmd /c "tests\glass_furnace.cmd --sss-cap-check ID 64 1150000 > build\audit-full.log"
+python tests/subsurface_cap_audit.py build/audit.log build/audit-full.log --paired build/long.log
+```
+
+最初のコマンドが build に audit-*.bin を生成します。2番目は同じファイルを読み、出口の積分と通常経路の再抽選を行います。ファイル名には照明や材質を含まないので、条件を変えたら最初から実行します。対象は Dragon 単体、Skin 1、提案幅0.25、RGB 共有、SNEE 有効です。出力の added と removed は正の輝度量で、net はその差です。
+
 
 
 

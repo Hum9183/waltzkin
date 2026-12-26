@@ -11,6 +11,9 @@ struct Sampler {
     bool lightCap=false;
     std::uint32_t capStream=stream ^ 0x65c27d91u;
 #ifdef WALTZKIN_SSS_EXIT_TEST
+    struct Collision { V x, weight; float throughput; };
+    Collision* audit=nullptr;
+    V capAdded{},capRemoved{};
     V added{}, removed{}, retained{};
     // Ordinary exit samples after MIS. A subdivision always adds another
     // collision to a segment that already has one.
@@ -79,6 +82,9 @@ double capBalance(const Sphere& s,V weight,float m,double t,double c,V* added=nu
 void connectCap(Sampler& sampler,const Sphere& s,V x,V weight,float m,float alpha,float throughput,
                 const DirectLight& light,const std::vector<Sphere>& scene,V& out)
 {
+#ifdef WALTZKIN_SSS_EXIT_TEST
+    if (sampler.audit) *sampler.audit++={x,weight,throughput};
+#endif
     auto u=[&] {return random01(sampler.capStream);};
     float axial;
     const float a=u(),b=u(),inv=1/s.material.ior;
@@ -110,6 +116,7 @@ void connectCap(Sampler& sampler,const Sphere& s,V x,V weight,float m,float alph
     out=advance(out,rgb,factor);
 #ifdef WALTZKIN_SSS_EXIT_TEST
     sampler.added=advance(sampler.added,rgb,factor);
+    sampler.capAdded=advance(sampler.capAdded,rgb,factor);
 #endif
 }
 

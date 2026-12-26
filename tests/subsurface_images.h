@@ -2,7 +2,7 @@
 bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool direct, bool probe=false,
                              bool subdivision=false, unsigned seedOffset=0, bool sweep=false, bool pilot=false,
                              bool deepPilot=false, const std::string& rgbModel={}, bool rgbSnee=false, bool compareExit=false,
-                             bool orders=false,int capTest=-1,bool longPixels=false)
+                             bool orders=false,int capTest=-1,bool longPixels=false,bool audit=false,bool checkCap=false)
 {
     if (size<64 || size>2048 || runs<2 || runs>64) return false;
     if (pilot && (runs<16 || runs%8 || size%4)) return false;
@@ -71,10 +71,12 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
     constexpr size_t blocks=512;
     if (longPixels) {
         if (size!=64 || capTest!=3 || runs<4 || runs%2) return false;
+        if (checkCap) return capAudit::check(scene,env.direct,runs,seedOffset);
         pixels.resize(blocks*std::size(selected));
         printf("LONG %d %u %.10g\n",runs,seedOffset,exposure);
     }
     constexpr int spp=32;
+    std::vector<capAudit::Record> records(audit ? blocks : 0);
     // Multipliers of the existing depth-dependent probability, by roughness.
     constexpr float rates[][3]={{0,0,0},{1,1,1},{.5f,.5f,.5f},{.25f,.25f,.25f},
                                 {1,1,0},{1,.5f,.25f},{.5f,.25f,.25f},{.25f,.25f,.5f}};
@@ -88,9 +90,10 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
         const int run=deepPilot ? pass/4*8 : pass;
         const bool sparse=j<0;
         const int mode=sparse ? pilotMode[j+6] : (run+j)%modes;
+        if (audit && !mode) continue;
         if (orders && !mode) continue; // Only the shared RGB walk.
         const auto& profile=rates[pilot && mode ? 5 : mode];
-        const auto pixelTotal=sparse ? pixels.size()/16 : pixels.size();
+        const auto pixelTotal=audit ? blocks : sparse ? pixels.size()/16 : pixels.size();
         const int repeat=deepPilot ? (pass%4)*(runs/2) : 0;
         const int sequence=sparse ? repeat+run/4+pilotIndex[j+6]+(j>=-2 ? runs/4 : 0) : run;
         const unsigned index=seedOffset+(sparse ? runs+sequence : run);
@@ -101,12 +104,16 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
             walkPolicy=mode && !subdivision && !rgb ? WalkPolicy::Early : WalkPolicy::Fixed;
             for (auto sampleIndex=begin;sampleIndex<end;++sampleIndex) {
                 const auto phase=(run/8*7)%16;
-                const auto i=longPixels ? selected[sampleIndex%std::size(selected)] :
+                const auto i=audit ? selected[0] : longPixels ? selected[sampleIndex%std::size(selected)] :
                     sparse ? (4*(sampleIndex/(size/4))+phase/4)*size+
                     4*(sampleIndex%(size/4))+phase%4 : sampleIndex;
-                const unsigned stream=longPixels ? seedOffset+unsigned(run*blocks+sampleIndex/std::size(selected)) : index;
+                const unsigned stream=longPixels ? seedOffset+unsigned(run*blocks+(audit ? sampleIndex : sampleIndex/std::size(selected))) : index;
                 const auto seed=std::uint32_t(i) ^ (0x27d4eb2du*stream);
                 snee::Sampler sampler{0,seed^0x73bca452u,true};
+                if (audit) {
+                    records[sampleIndex]={};
+                    sampler.audit=records[sampleIndex].collisions;
+                }
                 if (compareExit) {
                     comparisons[i]={};
                     exitComparison=&comparisons[i];
@@ -144,6 +151,10 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                         done==0?allLightingComponents:(allLightingComponents & ~1u),a,4,(sampler.rate>0 || sampler.lightCap || capTest>=0) ? &sampler : nullptr));
                 }
                 auto& out=pixels[sampleIndex];
+                if (audit) {
+                    records[sampleIndex].added=sampler.capAdded;
+                    records[sampleIndex].removed=sampler.capRemoved;
+                }
                 out.slot=hits==spp/4?float(slot):-1.f;
                 for (unsigned k=0;k<componentCount;++k) {
                     auto& v=sum.terms[k];
@@ -171,6 +182,13 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
             return true;
         });
         const double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+        if (audit) {
+            std::ofstream f("audit-"+std::to_string(index)+".bin",std::ios::binary);
+            if (!f.write(reinterpret_cast<const char*>(records.data()),blocks*sizeof(capAudit::Record))) return false;
+            printf("AUDIT %u %.5f\n",index,sec);
+            fflush(stdout);
+            continue;
+        }
         const std::string prefix = longPixels ? "long-cap-" :
             capTest>=0 ? "cap-"+std::to_string(capTest)+"-" : orders ? "orders-"+rgbModel+"-" :
             compareExit ? "boundary-"+rgbModel+"-" : rgb ? (rgbSnee ? "rgb-snee-" : "rgb-")+rgbModel+"-" :
