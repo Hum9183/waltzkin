@@ -2,7 +2,7 @@
 bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool direct, bool probe=false,
                              bool subdivision=false, unsigned seedOffset=0, bool sweep=false, bool pilot=false,
                              bool deepPilot=false, const std::string& rgbModel={}, bool rgbSnee=false, bool compareExit=false,
-                             bool orders=false,int capTest=-1)
+                             bool orders=false,int capTest=-1,bool longPixels=false)
 {
     if (size<64 || size>2048 || runs<2 || runs>64) return false;
     if (pilot && (runs<16 || runs%8 || size%4)) return false;
@@ -66,6 +66,14 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
     using SinglePaths = decltype(snee::Sampler::singlePaths);
     static_assert(sizeof(SinglePaths)==24*sizeof(float));
     std::vector<SinglePaths> paths(orders ? pixels.size() : 0);
+    // Picked from full-coverage pixels only, one per quadrant, before measuring.
+    constexpr size_t selected[]={28*64+18,22*64+46,32*64+18,47*64+34};
+    constexpr size_t blocks=512;
+    if (longPixels) {
+        if (size!=64 || capTest!=3 || runs<4 || runs%2) return false;
+        pixels.resize(blocks*std::size(selected));
+        printf("LONG %d %u %.10g\n",runs,seedOffset,exposure);
+    }
     constexpr int spp=32;
     // Multipliers of the existing depth-dependent probability, by roughness.
     constexpr float rates[][3]={{0,0,0},{1,1,1},{.5f,.5f,.5f},{.25f,.25f,.25f},
@@ -93,9 +101,11 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
             walkPolicy=mode && !subdivision && !rgb ? WalkPolicy::Early : WalkPolicy::Fixed;
             for (auto sampleIndex=begin;sampleIndex<end;++sampleIndex) {
                 const auto phase=(run/8*7)%16;
-                const auto i=sparse ? (4*(sampleIndex/(size/4))+phase/4)*size+
+                const auto i=longPixels ? selected[sampleIndex%std::size(selected)] :
+                    sparse ? (4*(sampleIndex/(size/4))+phase/4)*size+
                     4*(sampleIndex%(size/4))+phase%4 : sampleIndex;
-                const auto seed=std::uint32_t(i) ^ (0x27d4eb2du*index);
+                const unsigned stream=longPixels ? seedOffset+unsigned(run*blocks+sampleIndex/std::size(selected)) : index;
+                const auto seed=std::uint32_t(i) ^ (0x27d4eb2du*stream);
                 snee::Sampler sampler{0,seed^0x73bca452u,true};
                 if (compareExit) {
                     comparisons[i]={};
@@ -161,7 +171,8 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
             return true;
         });
         const double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
-        const std::string prefix = capTest>=0 ? "cap-"+std::to_string(capTest)+"-" : orders ? "orders-"+rgbModel+"-" :
+        const std::string prefix = longPixels ? "long-cap-" :
+            capTest>=0 ? "cap-"+std::to_string(capTest)+"-" : orders ? "orders-"+rgbModel+"-" :
             compareExit ? "boundary-"+rgbModel+"-" : rgb ? (rgbSnee ? "rgb-snee-" : "rgb-")+rgbModel+"-" :
             deepPilot?"deep-":sparse?"pilot-":pilot?"eval-":sweep?"rate-":subdivision?"snee-":probe?"exit-":"walk-";
         const auto name=prefix+std::to_string(sequence)+"-"+std::to_string(mode)+".bin";

@@ -516,6 +516,17 @@ python tests/subsurface_cap_reference.py --oidn build/oidn/bin/oidnDenoise.exe b
 
 最初が評価ログ、次の2つが参照ログです。--oidn を省略するとデノイズ前だけを比較します。各2列の順序は単一散乱 MIS オフ、オン。delta MSE はオンからオフを引いた値です。alternate deltas は参照を各半分、オフだけ、オンだけに変更した場合の差です。
 
+### 単一散乱MISの固定画素
+
+[長時間試験](research/subsurface.md#単一散乱misの固定画素での収束)は上記の64×64と同じ設定で実行します。評価ログを用意していない場合は --evaluation 以降を省略できます。
+
+```powershell
+cmd /c "tests\glass_furnace.cmd --sss-cap-long ID 64 1150000 > build\long.log"
+python tests/subsurface_cap_long.py build/long.log --evaluation build-cap-pool/cap3.log
+```
+
+ID の後は系列数（偶数4〜64）と開始種。1系列は画素ごとに32 spp×512組です。long-cap-*.bin と direct-long-cap-*.bin は再実行で上書きされるため、複数回実行する場合はログと一緒に別フォルダに保管します。解析はオフ、オンの順で、差はオンからオフを引きます。評価ログは開始種の範囲が重ならない64系列を使います。
+
 
 
 

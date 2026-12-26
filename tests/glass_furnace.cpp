@@ -684,6 +684,9 @@ int main(int argc, char** argv)
     if (argc==2 && std::string(argv[1])=="--sss-angles") return integral::angles() ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-integral") return integral::check() ? 0 : 1;
     const std::string command=argc>1 ? argv[1] : "";
+    if (command=="--sss-cap-long" && argc==5)
+        return compareSubsurfaceImages(argv[2],64,std::atoi(argv[3]),true,false,false,
+            std::strtoul(argv[4],nullptr,10),false,false,false,"dragon",true,false,false,3,true) ? 0 : 1;
     if (command=="--sss-cap" && argc==7) {
         const int profile=std::atoi(argv[3]);
         return profile>=0 && profile<4 && compareSubsurfaceImages(argv[2],std::atoi(argv[4]),std::atoi(argv[5]),
