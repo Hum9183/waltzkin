@@ -256,6 +256,18 @@ python tests/subsurface_boundary.py build/boundary-dragon.log
 
 開始値を371000に変えて再測定する前に集計してください。同名のバイナリを上書きします。各ファイルの先頭は通常の RGB 比較の画像、後半は同じ経路の初回出口で記録した屈折と拡散の直接光 RGB の合計です。どちらも SNEE は無効です。
 
+### 初回出口の直接光と表示の色むら
+
+[表示比較](research/subsurface.md#初回出口の直接光と表示の色むら)には前項の boundary-dragon.log と同じ場所にあるバイナリを使います。開始種ごとに別フォルダで実行してください。
+
+```powershell
+python tests/subsurface_exit_display.py build/boundary-dragon.log --oidn build/oidn/bin/oidnDenoise.exe
+python tests/subsurface_exit_display.py build/boundary-dragon.log --oidn build/oidn/bin/oidnDenoise.exe --split
+python tests/subsurface_exit_display.py build/boundary-dragon.log --oidn build/oidn/bin/oidnDenoise.exe --split --group 8
+```
+
+GGX は元の Beauty、omit は初回出口の直接光を除いた診断、diffuse は同じ寄与を拡散で置換した診断です。--split は置換の代わりに元の寄与と残りを別々にデノイズして線形加算します。--group は線形平均する32 spp 画像の枚数です。
+
 ### DragonのRGB共有とSNEEの高spp比較
 
 [収束の検証](research/subsurface.md#dragonのrgb共有とsneeの高spp比較)は両方式で SNEE を有効にしたまま、32 spp の対を64組ずつ8回計測します。前節と同じ実行ファイルとローカルの照明 ID、Dragon が必要です。出力フォルダを新規作成します。
