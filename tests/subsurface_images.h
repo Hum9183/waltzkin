@@ -3,7 +3,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                              bool subdivision=false, unsigned seedOffset=0, bool sweep=false, bool pilot=false,
                              bool deepPilot=false, const std::string& rgbModel={}, bool rgbSnee=false, bool compareExit=false,
                              bool orders=false,int capTest=-1,bool longPixels=false,bool audit=false,bool checkCap=false,
-                             bool seeds=false)
+                             bool seeds=false,bool rays=false)
 {
     if (size<64 || size>2048 || runs<2 || runs>64) return false;
     if (pilot && (runs<16 || runs%8 || size%4)) return false;
@@ -55,6 +55,9 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
     struct Pixel { waltzkin::Vec3 beauty,sss; float slot; };
     static_assert(sizeof(Pixel)==7*sizeof(float));
     std::vector<Pixel> pixels(size*size);
+    struct Budget { waltzkin::Vec3 first; std::array<waltzkin::Vec3,3> extras; };
+    static_assert(sizeof(Budget)==12*sizeof(float));
+    std::vector<Budget> budgets(rays ? pixels.size() : 0);
     std::vector<ExitComparison> comparisons(compareExit ? pixels.size() : 0);
     if ((probe || subdivision || rgbSnee || compareExit) && !env.direct.enabled()) return false;
     static_assert(sizeof(ExitProbe)==21*sizeof(float));
@@ -94,7 +97,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
         const unsigned base=seeds ? seedOffset+unsigned(pass/runs)*65536u : seedOffset;
         const bool sparse=j<0;
         const int mode=sparse ? pilotMode[j+6] : (run+j)%modes;
-        if (audit && !mode) continue;
+        if ((audit || rays) && !mode) continue;
         if (orders && !mode) continue; // Only the shared RGB walk.
         const auto& profile=rates[pilot && mode ? 5 : mode];
         const auto pixelTotal=audit ? blocks : sparse ? pixels.size()/16 : pixels.size();
@@ -114,6 +117,11 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                 const unsigned stream=longPixels ? base+unsigned(run*blocks+(audit ? sampleIndex : sampleIndex/std::size(selected))) : index;
                 const auto seed=std::uint32_t(i) ^ (0x27d4eb2du*stream);
                 snee::Sampler sampler{0,seed^0x73bca452u,true};
+                if (rays) {
+                    budgets[sampleIndex]={};
+                    sampler.capExtras=&budgets[sampleIndex].extras;
+                    sampler.extraStream=seed^0x7a4d21abu;
+                }
                 if (audit) {
                     records[sampleIndex]={};
                     sampler.audit=records[sampleIndex].collisions;
@@ -156,6 +164,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                         done==0?allLightingComponents:(allLightingComponents & ~1u),a,4,(sampler.rate>0 || sampler.lightCap || capTest>=0) ? &sampler : nullptr));
                 }
                 auto& out=pixels[sampleIndex];
+                if (rays) budgets[sampleIndex].first=sampler.capAdded;
                 if (audit) {
                     records[sampleIndex].added=sampler.capAdded;
                     records[sampleIndex].removed=sampler.capRemoved;
@@ -187,6 +196,13 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
             return true;
         });
         const double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+        if (rays) {
+            std::ofstream f("cap-rays-"+std::to_string(index)+".bin",std::ios::binary);
+            if (!f.write(reinterpret_cast<const char*>(budgets.data()),pixelTotal*sizeof(Budget))) return false;
+            printf("RAYS %u %.6f\n",index,sec);
+            fflush(stdout);
+            continue;
+        }
         if (seeds) {
             if (!capAudit::compareSeeds(scene.front(),env.direct,records,states,index)) return false;
             continue;

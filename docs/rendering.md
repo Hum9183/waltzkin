@@ -550,6 +550,17 @@ python tests/subsurface_cap_seeds.py build/seed-32.log
 
 各開始種で64系列を実行し、系列ごとに初回散乱点の出口の乱数状態をそのまま使う場合（original）、点の間で並べ替える場合（shuffled）、新しく生成する場合（fresh）を比較します。added は追加接続、integral は一様立体角による別推定です。集計には NumPy が必要です。
 
+### 単一散乱MISの追加接続数
+
+[追加接続の分散比較](research/subsurface.md#単一散乱misの追加接続数)は[参照比較](#単一散乱misの参照比較)の評価用・参照用3組の出力を使います。評価用の照明 ID、解像度、系列数、開始種を一致させてください。
+
+```powershell
+cmd /c "tests\glass_furnace.cmd --sss-cap-rays ID 64 64 853102 > build\cap-rays.log"
+python tests/subsurface_cap_rays.py build/cap-rays.log build-cap-pool/cap3.log build-cap-905000/cap3.log build-cap-906000/cap3.log --oidn build/oidn/bin/oidnDenoise.exe
+```
+
+cap-rays-*.bin はログと同じ場所に置きます。1本目の追加寄与と、2本目から4、16、64本目までの累計を保存します。mix は追加接続1本の MIS オンとオフを線形空間で混合し、数字はオンの比率です。--oidn を省略するとデノイズ前のみを集計します。
+
 
 
 

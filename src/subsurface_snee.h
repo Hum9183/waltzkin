@@ -15,6 +15,8 @@ struct Sampler {
     Collision* audit=nullptr;
     std::uint32_t* exitStates=nullptr;
     V capAdded{},capRemoved{};
+    std::array<V,3>* capExtras=nullptr;
+    std::uint32_t extraStream=0;
     V added{}, removed{}, retained{};
     // Ordinary exit samples after MIS. A subdivision always adds another
     // collision to a segment that already has one.

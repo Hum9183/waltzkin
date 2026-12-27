@@ -690,6 +690,10 @@ int main(int argc, char** argv)
         return compareSubsurfaceImages(argv[2],64,std::atoi(argv[3]),true,false,false,
             std::strtoul(argv[4],nullptr,10),false,false,false,"dragon",true,false,false,3,true,
             command=="--sss-cap-audit" || seeds,command=="--sss-cap-check",seeds) ? 0 : 1;
+    if (command=="--sss-cap-rays" && argc==6)
+        return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,false,false,
+            std::strtoul(argv[5],nullptr,10),false,false,false,"dragon",true,false,false,3,
+            false,false,false,false,true) ? 0 : 1;
     if (command=="--sss-cap" && argc==7) {
         const int profile=std::atoi(argv[3]);
         return profile>=0 && profile<4 && compareSubsurfaceImages(argv[2],std::atoi(argv[4]),std::atoi(argv[5]),
