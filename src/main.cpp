@@ -2041,6 +2041,9 @@ Lighting traceThinSheet(const EnvironmentLighting& lighting, const std::vector<S
 
 #include "subsurface_rgb.h"
 #include "subsurface_snee.h"
+#ifdef WALTZKIN_SSS_EXIT_TEST
+#include "../tests/subsurface_dwivedi.h"
+#endif
 
 // Walk a closed homogeneous medium until the next boundary. Sampling the
 // extinction distance already accounts for transmittance on each segment.
@@ -2052,6 +2055,9 @@ bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p,
 {
     path = {};
     const auto& m = object.material;
+#ifdef WALTZKIN_SSS_EXIT_TEST
+    dwivedi::Guide guide(n,m.scatteringAlbedo);
+#endif
     const float bias = object.radius * 1.e-6f;
     if (object.mesh) {
         p = {p.x + bias*n.x, p.y + bias*n.y, p.z + bias*n.z};
@@ -2080,7 +2086,11 @@ bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p,
             distance = -b + std::sqrt(std::max(0.f,b*b + object.radius*object.radius - dot(v,v)));
             if (distance <= 0) return false;
         }
-        const float flight = rgbWalk::enabled
+        const float flight =
+#ifdef WALTZKIN_SSS_EXIT_TEST
+            dwivedi::enabled && step>0 ? guide.flight(m,distance,weight,rng) :
+#endif
+            rgbWalk::enabled
             ? rgbWalk::sample(m, distance, weight, rng)
             : -meanFreePath * std::log(1.f - random01(rng));
         const auto start = p;
@@ -2145,6 +2155,12 @@ bool walkSubsurface(const Sphere& object, float meanFreePath, waltzkin::Vec3& p,
             if (sampler->rate>0)
                 snee::connect(*sampler, object, p, weight, meanFreePath, alpha, throughput, light, scene, out);
         }
+#ifdef WALTZKIN_SSS_EXIT_TEST
+        if (dwivedi::enabled) {
+            wi=guide.direction(rng);
+            continue;
+        }
+#endif
         const float z = 2.f*random01(rng)-1.f;
         const float radius = std::sqrt(std::max(0.f,1.f-z*z));
         const float phi = 2.f*pi*random01(rng);

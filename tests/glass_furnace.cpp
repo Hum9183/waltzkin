@@ -446,6 +446,45 @@ bool checkSubsurfaceReflectance(const EnvironmentLighting& env)
     return true;
 }
 
+bool checkDwivediFurnace(const EnvironmentLighting& env)
+{
+    rgbWalk::Scope shared(true);
+    Sphere s{{},1,{}};
+    auto& m=s.material;
+    m.ior=1.3f;
+    m.roughness=.1f;
+    m.meanFreePath={.129533679f,.095238095f,.067114094f};
+    m.scatteringAlbedo={.958549223f,.838095238f,.677852349f};
+    const waltzkin::Vec3 n{0,0,1};
+    constexpr int furnaceSamples=131072;
+    bool ok=true;
+    for (float z:{1.f,.25f}) {
+        double sum[2][3]{},squares[2][3]{};
+        for (int mode=0;mode<2;++mode) {
+            dwivedi::enabled=mode!=0;
+            std::uint32_t rng=817109u+mode;
+            for (int i=0;i<furnaceSamples;++i) {
+                const auto sample=traceSurface(env,{},n,n,n,{std::sqrt(1-z*z),0,z},s,false,2,
+                    rng,false,true,MetalScattering::KullaConty,false,subsurfaceComponent);
+                const auto v=sample.terms[subsurfaceTerm];
+                int j=0;
+                for (double x:{v.x,v.y,v.z}) {
+                    sum[mode][j]+=x;
+                    squares[mode][j++]+=x*x;
+                }
+            }
+        }
+        for (int j=0;j<3;++j) {
+            const double a=sum[0][j]/furnaceSamples,b=sum[1][j]/furnaceSamples;
+            const double se=std::sqrt(((squares[0][j]+squares[1][j])/furnaceSamples-a*a-b*b)/(furnaceSamples-1));
+            printf("FURNACE %.2f %d %.9g %.9g %.9g\n",z,j,a,b,se);
+            ok=ok && a>0 && b>0 && std::abs(a-b)<=5*se;
+        }
+    }
+    dwivedi::enabled=false;
+    return ok;
+}
+
 bool checkSubsurface(const EnvironmentLighting& env)
 {
     auto model = readAssetSet("../assets/builtin/models/spheres.json");
@@ -686,6 +725,13 @@ int main(int argc, char** argv)
     if (argc==2 && std::string(argv[1])=="--sss-angles") return integral::angles() ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-integral") return integral::check() ? 0 : 1;
     const std::string command=argc>1 ? argv[1] : "";
+    if (command=="--sss-dwivedi" && argc==2) {
+        EnvironmentLighting white{};
+        return dwivedi::check() && loadUniformSky(white) && checkDwivediFurnace(white) ? 0 : 1;
+    }
+    if (command=="--sss-dwivedi" && argc==6)
+        return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,false,false,
+            std::strtoul(argv[5],nullptr,10),false,false,false,"dragon",false,false,false,7) ? 0 : 1;
     const bool seeds=command=="--sss-cap-seeds";
     if ((command=="--sss-cap-long" || command=="--sss-cap-audit" || command=="--sss-cap-check" || seeds) && argc==5)
         return compareSubsurfaceImages(argv[2],64,std::atoi(argv[3]),true,false,false,

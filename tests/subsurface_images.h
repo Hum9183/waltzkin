@@ -108,6 +108,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
         const auto start=std::chrono::steady_clock::now();
         renderPixelRanges(pixelTotal,[&](size_t begin,size_t end) {
             const auto saved=walkPolicy;
+            dwivedi::enabled=capTest==7 && mode;
             rgbWalk::enabled=capTest>=0 ? (capTest&1)!=0 : rgb && mode;
             walkPolicy=mode && !subdivision && !rgb ? WalkPolicy::Early : WalkPolicy::Fixed;
             for (auto sampleIndex=begin;sampleIndex<end;++sampleIndex) {
@@ -148,7 +149,8 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                     if (!hit) continue;
                     if (rgbSnee) sampler.rate=snee::connectionRate(*hit,env.direct,allLightingComponents);
                     if (capTest>=0) {
-                        sampler.lightCap=mode && hit->mesh && sampler.rate>0;
+                        sampler.lightCap=capTest!=7 && mode && hit->mesh && sampler.rate>0;
+                        if (capTest==7) sampler.rate=0;
                         if (!(capTest&2)) sampler.rate=0;
                         sampler.stream=seed ^ (0x9e3779b9u*(done+a+1u)) ^ 0x73bca452u;
                         sampler.capStream=sampler.stream ^ 0x65c27d91u;
@@ -193,6 +195,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
             exitComparison=nullptr;
             exitProbe=nullptr;
             rgbWalk::enabled=false;
+            dwivedi::enabled=false;
             walkPolicy=saved;
             return true;
         });

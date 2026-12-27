@@ -268,6 +268,26 @@ python tests/subsurface_exit_display.py build/boundary-dragon.log --oidn build/o
 
 GGX は元の Beauty、omit は初回出口の直接光を除いた診断、diffuse は同じ寄与を拡散で置換した診断です。--split は置換の代わりに元の寄与と残りを別々にデノイズして線形加算します。--group は線形平均する32 spp 画像の枚数です。
 
+### Dwivediの検算
+
+[方向と距離の誘導](research/subsurface.md#dwivediによる方向と距離の誘導)は試験専用です。通常版のビルド後に次を実行します。ID は同じ指向性ライト付きの照明に置き換えます。開始種別に空の出力先を使ってください。
+
+```powershell
+tests\glass_furnace.cmd --sss-dwivedi
+if ($LASTEXITCODE) { throw "Dwivedi check failed" }
+foreach ($seed in 361000,371000) {
+    New-Item -ItemType Directory "build-dw-$seed" -ErrorAction Stop
+    Push-Location "build-dw-$seed"
+    try {
+        ..\build\glass_furnace.exe --sss-dwivedi ID 64 64 $seed | Out-File -Encoding utf8 cap7.log
+        if ($LASTEXITCODE) { throw "Render failed" }
+    } finally { Pop-Location }
+}
+python tests/subsurface_dwivedi.py build-dw-361000/cap7.log build-dw-371000/cap7.log --oidn build/oidn/bin/oidnDenoise.exe
+```
+
+引数なしの検算で SPHERE は位置、項目、独立積分、推定値、標準誤差の順です。項目は RGB ごとに境界到達、衝突、境界到達方向の余弦の一次モーメントです。FURNACE は視線余弦、色番号、通常、誘導、差の標準誤差です。画像集計は64系列を使い、--oidn を省くとデノイズ前のみを比較します。
+
 ### DragonのRGB共有とSNEEの高spp比較
 
 [収束の検証](research/subsurface.md#dragonのrgb共有とsneeの高spp比較)は両方式で SNEE を有効にしたまま、32 spp の対を64組ずつ8回計測します。前節と同じ実行ファイルとローカルの照明 ID、Dragon が必要です。出力フォルダを新規作成します。
