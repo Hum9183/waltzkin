@@ -561,6 +561,20 @@ python tests/subsurface_cap_rays.py build/cap-rays.log build-cap-pool/cap3.log b
 
 cap-rays-*.bin はログと同じ場所に置きます。1本目の追加寄与と、2本目から4、16、64本目までの累計を保存します。mix は追加接続1本の MIS オンとオフを線形空間で混合し、数字はオンの比率です。--oidn を省略するとデノイズ前のみを集計します。
 
+### 初回散乱点の追加と等時間比較
+
+[初回散乱の追加試験](research/subsurface.md#初回散乱点の追加と等時間比較)には前節の3組の画像と cap-rays-*.bin が必要です。ID は共通の照明です。計時用のフォルダは空のものを使います。
+
+```powershell
+cmd /c "tests\glass_furnace.cmd --sss-cap-flights ID 64 64 7230000 256 > build\flight-723.log"
+cmd /c "cd build && glass_furnace.exe --sss-cap-flights ID 64 32 7220000 128 > flight-722.log"
+New-Item -ItemType Directory build-flight-base -ErrorAction Stop
+cmd /c "cd build-flight-base && ..\build\glass_furnace.exe --sss-cap ID 3 64 16 853102 > cap3.log"
+python tests/subsurface_cap_flights.py build-cap-pool/cap3.log build-cap-905000/cap3.log build-cap-906000/cap3.log build-flight-base/cap3.log build build/flight-723.log build/flight-722.log --oidn build/oidn/bin/oidnDenoise.exe
+```
+
+追加試験の引数は照明、正方形の一辺、系列数、開始種、追加試行数です。各系列の flight-*.bin とログを同じフォルダに置きます。時間の比はマシンに依存します。集計の秒数を確認してください。
+
 
 
 

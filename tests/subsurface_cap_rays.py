@@ -8,7 +8,7 @@ from subsurface_cap import encode, load_pairs
 from subsurface_rgb import denoise
 
 
-def report(frames, exposure, mask, references, oidn):
+def report(frames, exposure, mask, references, oidn, color_check=False):
     baseline = None
     for name, frame in frames:
         if oidn:
@@ -21,6 +21,16 @@ def report(frames, exposure, mask, references, oidn):
         mse = ((v[None]-references[:, None])**2).mean(axis=(2, 3))
         if baseline is None:
             baseline = variance, mse, var.mean(axis=1)
+            base_color = v[..., 1]-v[..., 0]
+        if color_check:
+            color = v[..., 1]-v[..., 0]
+            target = references[..., 1]-references[..., 0]
+            errors = np.sqrt(((color[None]-target[:, None])**2).mean(axis=(1, 2)))
+            def pairs(x):
+                return ((x[::2]-x[1::2])**2).mean(axis=1)/2
+            change = pairs(color)-pairs(base_color)
+            print("G-R RMSE pooled/off/on", errors, "paired variance change", change.mean(),
+                  "SE", change.std(ddof=1)/np.sqrt(len(change)), "worse pairs", (change>0).sum())
         diff = mse-baseline[1]
         print(name, "variance % linear/display/G-R", 100*variance/baseline[0],
               "improved", (var.mean(axis=1)<baseline[2]).sum(),

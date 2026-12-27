@@ -45,6 +45,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
         exposure=std::exp2(it->initialStops());
     }
     renderSize={size,size};
+    if (capTest==4 || capTest==5) return compareFirstFlights(env,scene,size,runs,seedOffset,capTest==4 ? 256 : 128);
     const auto camera=currentCamera();
     const auto eye=camera.eye();
     if (subdivision) {
