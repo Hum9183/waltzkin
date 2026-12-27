@@ -675,3 +675,25 @@ cmd /c "tests\glass_furnace.cmd --sss-angles"
 - [x] [静的メッシュのラスタ表示と自己影](research/dragon.md#ラスタの自己影)（2026-12-18）。[不透明面の頂点法線](research/dragon.md#頂点法線)、幾何法線、材質スロットをパストレと共有。自己反射をオフにしたラスタの環境反射には[同一メッシュ内の再反射](research/dragon.md#金の自己反射)が含まれない。
 - [x] [金属フレネルの角度比較とラスタの検証](research/metal-fresnel.md)（2026-12-18）。組み込みの金は約74°で青の反射率に最大0.199の差が残る。[軽量近似の候補](research/metal-fresnel.md#軽量近似の調査)も数値比較済み。[本体シェーダーの GPU 比較](research/metal-fresnel.md#本体シェーダーの計測)では Split-Sum、Precomputed 4、Filtered 16・64 を計測。[Dragon の試験](research/metal-fresnel.md#dragon-の試験)は専用の計測コードを使用。既定は Schlick を維持。
 - [ ] Rough Glass の直接光サンプリングを改善する。Dragon の[固定2分岐の比較](research/dragon.md#固定2分岐の照明と構図による違い)では Eitai の900×900で等時間換算の前景ノイズが約7%減った。ほかの照明で優位を確認できず、初回集積も遅くなるため既定は1本を維持する。[256 spp と OIDN 後の検証](research/dragon.md#固定2分岐の長時間集積とデノイズ)でも、所要時間の中央値が近い条件での表示ノイズ差は約0.5%だった。[EARS](research/dragon.md#最初の内面に限定した-ears)・[適応サンプリング](research/dragon.md#画素単位の適応サンプリング)・[微小面法線の誘導](research/dragon.md#面列を固定した微小面法線の誘導)の検証結果も参照。
+
+### SSSの中央領域比較
+
+[測定結果](research/subsurface.md#dragonの900画素相当での色むら)。glass_furnace を再ビルドし、ID は屋外昼光の照明 ID に置換します。親がリポジトリの空フォルダを使います。
+
+```powershell
+foreach ($seed in 712000,713000) {
+    $dir = New-Item -ItemType Directory "build-crop-$seed" -ErrorAction Stop
+    Push-Location $dir
+    try {
+        foreach ($v in 3,0,1,2) {
+            if ($seed -eq 713000 -and $v -ne 3) { continue }
+            $s = (32,112,16,64)[$v]
+            ..\build\glass_furnace.exe --sss-crop ID dragon 96 $v $s 4 $seed > "mode$v.log"
+            if ($LASTEXITCODE) { throw "Crop failed" }
+        }
+    } finally { Pop-Location }
+}
+python tests/subsurface_crop.py build-crop-712000 --second build-crop-713000 --oidn build/oidn/bin/oidnDenoise.exe --exposure 0.07512059
+```
+
+引数は照明、モデル、中央の幅、方式（RGB共有が下位ビット、SNEE が上位ビット）、spp、系列数、開始種です。集計は96画素幅・4系列用で、露出倍率はログ末尾の値に合わせます。--references を付ける場合は最初のフォルダに ar0.exr〜ar3.exr と cy0.exr〜cy3.exr を用意し、Mitsuba の Bitmap で読みます。どちらも開始種723000、900×900の左上 (402,402) から96×96の露出前リニア Beauty です。生成画像はローカルにのみ保存します。

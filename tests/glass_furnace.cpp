@@ -756,6 +756,13 @@ int main(int argc, char** argv)
     if (command=="--sss-boundary" && argc==7)
         return compareSubsurfaceImages(argv[2],std::atoi(argv[4]),std::atoi(argv[5]),true,false,false,
                                        std::strtoul(argv[6],nullptr,10),false,false,false,argv[3],false,true) ? 0 : 1;
+    if (command=="--sss-crop" && argc==9) {
+        const int variant=std::atoi(argv[5]), samples=std::atoi(argv[6]);
+        if (variant<0 || variant>3 || samples<16 || samples%16) return 1;
+        return compareSubsurfaceImages(argv[2],900,std::atoi(argv[7]),true,false,false,
+            std::strtoul(argv[8],nullptr,10),false,false,false,argv[3],variant>=2,
+            false,false,-1,false,false,false,false,false,std::atoi(argv[4]),variant,samples) ? 0 : 1;
+    }
     if (command=="--sss-rgb-integral") return integral::checkShared() ? 0 : 1;
     if ((command=="--sss-rgb-snee" && argc==7) || (command=="--sss-rgb" && (argc==7 || (argc==8 && std::string(argv[7])=="sky-only"))))
         return compareSubsurfaceImages(argv[2],std::atoi(argv[4]),std::atoi(argv[5]),argc==7,false,false,

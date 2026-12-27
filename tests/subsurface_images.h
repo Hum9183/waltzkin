@@ -3,7 +3,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                              bool subdivision=false, unsigned seedOffset=0, bool sweep=false, bool pilot=false,
                              bool deepPilot=false, const std::string& rgbModel={}, bool rgbSnee=false, bool compareExit=false,
                              bool orders=false,int capTest=-1,bool longPixels=false,bool audit=false,bool checkCap=false,
-                             bool seeds=false,bool rays=false)
+                             bool seeds=false,bool rays=false,int crop=0,int variant=-1,int spp=32)
 {
     if (size<64 || size>2048 || runs<2 || runs>64) return false;
     if (pilot && (runs<16 || runs%8 || size%4)) return false;
@@ -55,7 +55,8 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
     }
     struct Pixel { waltzkin::Vec3 beauty,sss; float slot; };
     static_assert(sizeof(Pixel)==7*sizeof(float));
-    std::vector<Pixel> pixels(size*size);
+    if (variant>=0 && (crop<64 || crop>size || crop%2)) return false;
+    std::vector<Pixel> pixels(crop ? crop*crop : size*size);
     struct Budget { waltzkin::Vec3 first; std::array<waltzkin::Vec3,3> extras; };
     static_assert(sizeof(Budget)==12*sizeof(float));
     std::vector<Budget> budgets(rays ? pixels.size() : 0);
@@ -80,9 +81,8 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
         pixels.resize(blocks*std::size(selected));
         printf("LONG %d %u %.10g\n",runs,seedOffset,exposure);
     }
-    constexpr int spp=32;
     std::vector<capAudit::Record> records(audit ? blocks : 0);
-    std::vector<std::array<std::uint32_t,spp>> states(seeds ? blocks : 0);
+    std::vector<std::array<std::uint32_t,32>> states(seeds ? blocks : 0);
     if (seeds && (scene.size()!=1 || !scene.front().mesh)) return false;
     // Multipliers of the existing depth-dependent probability, by roughness.
     constexpr float rates[][3]={{0,0,0},{1,1,1},{.5f,.5f,.5f},{.25f,.25f,.25f},
@@ -98,6 +98,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
         const unsigned base=seeds ? seedOffset+unsigned(pass/runs)*65536u : seedOffset;
         const bool sparse=j<0;
         const int mode=sparse ? pilotMode[j+6] : (run+j)%modes;
+        if (crop && mode!=(variant&1)) continue;
         if ((audit || rays) && !mode) continue;
         if (orders && !mode) continue; // Only the shared RGB walk.
         const auto& profile=rates[pilot && mode ? 5 : mode];
@@ -113,7 +114,8 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
             walkPolicy=mode && !subdivision && !rgb ? WalkPolicy::Early : WalkPolicy::Fixed;
             for (auto sampleIndex=begin;sampleIndex<end;++sampleIndex) {
                 const auto phase=(run/8*7)%16;
-                const auto i=audit ? selected[0] : longPixels ? selected[sampleIndex%std::size(selected)] :
+                const auto i=crop ? (sampleIndex/crop+(size-crop)/2)*size+sampleIndex%crop+(size-crop)/2 :
+                    audit ? selected[0] : longPixels ? selected[sampleIndex%std::size(selected)] :
                     sparse ? (4*(sampleIndex/(size/4))+phase/4)*size+
                     4*(sampleIndex%(size/4))+phase%4 : sampleIndex;
                 const unsigned stream=longPixels ? base+unsigned(run*blocks+(audit ? sampleIndex : sampleIndex/std::size(selected))) : index;
@@ -218,7 +220,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
             fflush(stdout);
             continue;
         }
-        const std::string prefix = longPixels ? "long-cap-" :
+        const std::string prefix = crop ? "crop-"+std::to_string(variant)+"-" : longPixels ? "long-cap-" :
             capTest>=0 ? "cap-"+std::to_string(capTest)+"-" : orders ? "orders-"+rgbModel+"-" :
             compareExit ? "boundary-"+rgbModel+"-" : rgb ? (rgbSnee ? "rgb-snee-" : "rgb-")+rgbModel+"-" :
             deepPilot?"deep-":sparse?"pilot-":pilot?"eval-":sweep?"rate-":subdivision?"snee-":probe?"exit-":"walk-";
