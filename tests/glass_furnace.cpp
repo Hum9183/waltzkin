@@ -224,21 +224,21 @@ bool checkTintedSheet(EnvironmentLighting& env)
     return true;
 }
 
-Sphere furnaceCube(bool dent = false)
+Sphere furnaceCube(bool dent = false, float halfDepth=1)
 {
     // The center of the top face approximates a half-space. Record leakage separately.
     const auto path = std::filesystem::temp_directory_path() /
         ("waltzkin-sss-" + std::to_string(GetCurrentProcessId()) + ".obj");
     {
         std::ofstream file(path);
-        file << "v -1 -1 -1\nv 1 -1 -1\nv 1 1 -1\nv -1 1 -1\n"
-                "v -1 -1 1\nv 1 -1 1\nv 1 1 1\nv -1 1 1\n"
-                "f 4 3 2 1\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n";
+        for (float z : {-halfDepth,halfDepth})
+            file << "v -1 -1 " << z << "\nv 1 -1 " << z << "\nv 1 1 " << z << "\nv -1 1 " << z << "\n";
+        file << "f 4 3 2 1\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n";
         if (dent)
             file << "v 0 0 -0.4\nf 5 6 9\nf 6 7 9\nf 7 8 9\nf 8 5 9\n";
         else file << "f 5 6 7 8\n";
     }
-    Sphere cube{{},std::sqrt(3.f),{}};
+    Sphere cube{{},std::sqrt(2.f+halfDepth*halfDepth),{}};
     cube.mesh = waltzkin::Mesh::load(path,{},cube.radius);
     std::filesystem::remove(path);
     return cube;
@@ -441,6 +441,60 @@ bool checkSubsurfaceReflectance(const EnvironmentLighting& env)
             if (leak/count>.001 || mean>1+5*se || mean<=spec/count ||
                 (eta>1 && (spec==0 || (c==.5f && std::abs(mean-.34)>.015))) ||
                 (eta==1 && std::abs(mean-c)>.005+5*se)) return false;
+        }
+    }
+    return true;
+}
+
+bool checkExitSlab(const EnvironmentLighting& env)
+{
+    assetsDirectory=std::filesystem::current_path().parent_path()/"assets";
+    if (!loadAssetSets()) return false;
+    constexpr int count=262144;
+    const waltzkin::Vec3 n{0,0,1};
+    for (float h : {.01f,.1f}) {
+        auto slab=furnaceCube(false,h);
+        if (!slab.mesh) return false;
+        for (const auto id : {"skin-10","marble-10","apple-10","potato-10"}) {
+            int index=materialIndex(std::string("subsurface.")+id);
+            if (index<0) return false;
+            slab.material=materialLibrary[index].value;
+            // Same seed per triplet. Integrate two rear cones and the rear
+            // hemisphere separately, excluding unscattered transmission.
+            using Sample=std::array<waltzkin::Vec3,9>;
+            std::vector<Sample> samples(count);
+            renderPixelRanges(count,[&](size_t begin,size_t end) {
+                rgbWalk::Scope shared(true);
+                constexpr ExitTest modes[]={ExitTest::Physical,ExitTest::DiffuseOnTransmission,ExitTest::Diffuse};
+                for (auto i=begin;i<end;++i) for (int m=0;m<3;++m) {
+                    exitTest=modes[m];
+                    std::uint32_t rng=0x9e3779b9u*unsigned(i+1);
+                    spherePath={};
+                    auto s=traceSurface(env,{},{0,0,h},n,n,n,slab,false,2,rng,false,true,
+                                        MetalScattering::KullaConty,false,subsurfaceComponent);
+                    const auto c=s.terms[subsurfaceTerm];
+                    if (spherePath.exit.z<0) samples[i][m]=c;
+                    if (spherePath.exit.z<-.8660254f) samples[i][3+m]=c;
+                    if (.8660254f*spherePath.exit.x-.5f*spherePath.exit.z>.8660254f)
+                        samples[i][6+m]=c;
+                }
+                exitTest=ExitTest::Physical;
+                return true;
+            });
+            for (int k : {0,3,6}) for (int m : {1,2}) for (int j=0;j<3;++j) {
+                auto channel=[j](waltzkin::Vec3 c){return double(j==0 ? c.x : j==1 ? c.y : c.z);};
+                double a=0,b=0,sq=0;
+                for (const auto& s:samples) {
+                    const double x=channel(s[k]),y=channel(s[k+m]);
+                    a+=x; b+=y; sq+=(x-y)*(x-y);
+                }
+                a/=count; b/=count;
+                const double se=std::sqrt(std::max(0.,sq/count-(a-b)*(a-b))/(count-1));
+                if (!(a>0 && b>0 && std::isfinite(a+b+se))) return false;
+                printf("SLAB %s %.2f %s %d %d %.8g %.8g %.8g\n",id,2*h,
+                       k==0?"rear":k==3?"axial":"oblique",m==1?7:5,j,a,b,se);
+            }
+            fflush(stdout);
         }
     }
     return true;
@@ -728,6 +782,10 @@ int main(int argc, char** argv)
     if (argc==2 && std::string(argv[1])=="--sss-angles") return integral::angles() ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-integral") return integral::check() ? 0 : 1;
     const std::string command=argc>1 ? argv[1] : "";
+    if (command=="--sss-exit-slab" && argc==2) {
+        EnvironmentLighting white{};
+        return loadUniformSky(white) && checkExitSlab(white) ? 0 : 1;
+    }
     if (command=="--sss-exit-furnace" && argc==2) {
         EnvironmentLighting white{};
         return loadUniformSky(white) && checkWalkFurnace(white,ExitTest::Diffuse) &&

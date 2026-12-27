@@ -717,3 +717,13 @@ foreach ($n in 64,128) {
     python tests/subsurface_crop.py $dir.FullName --oidn build/oidn/bin/oidnDenoise.exe --exposure 0.07512059
 }
 ```
+
+### 薄板の逆光試験
+
+[測定結果](research/subsurface.md#薄板の逆光とtyphoon)。組み込み材質だけを使い、HDRI は不要です。
+
+```powershell
+cmd /c "tests\glass_furnace.cmd --sss-exit-slab"
+```
+
+SLAB 行は材質、厚み、方向範囲（rear は背後半球、axial は真後ろ、oblique は斜め）、比較方式、色番号、GGX 平均、比較平均、対応差の推定標準誤差です。変化率は（比較平均 / GGX 平均 − 1）×100 です。
