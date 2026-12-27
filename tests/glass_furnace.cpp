@@ -446,8 +446,9 @@ bool checkSubsurfaceReflectance(const EnvironmentLighting& env)
     return true;
 }
 
-bool checkDwivediFurnace(const EnvironmentLighting& env)
+bool checkWalkFurnace(const EnvironmentLighting& env, ExitTest test=ExitTest::Physical)
 {
+    const bool compareExit=test!=ExitTest::Physical;
     rgbWalk::Scope shared(true);
     Sphere s{{},1,{}};
     auto& m=s.material;
@@ -461,7 +462,8 @@ bool checkDwivediFurnace(const EnvironmentLighting& env)
     for (float z:{1.f,.25f}) {
         double sum[2][3]{},squares[2][3]{};
         for (int mode=0;mode<2;++mode) {
-            dwivedi::enabled=mode!=0;
+            dwivedi::enabled=!compareExit && mode!=0;
+            exitTest=mode ? test : ExitTest::Physical;
             std::uint32_t rng=817109u+mode;
             for (int i=0;i<furnaceSamples;++i) {
                 const auto sample=traceSurface(env,{},n,n,n,{std::sqrt(1-z*z),0,z},s,false,2,
@@ -478,10 +480,11 @@ bool checkDwivediFurnace(const EnvironmentLighting& env)
             const double a=sum[0][j]/furnaceSamples,b=sum[1][j]/furnaceSamples;
             const double se=std::sqrt(((squares[0][j]+squares[1][j])/furnaceSamples-a*a-b*b)/(furnaceSamples-1));
             printf("FURNACE %.2f %d %.9g %.9g %.9g\n",z,j,a,b,se);
-            ok=ok && a>0 && b>0 && std::abs(a-b)<=5*se;
+            ok=ok && a>0 && b>0 && (test==ExitTest::Diffuse ? (a<=1 && b<=1) : std::abs(a-b)<=5*se);
         }
     }
     dwivedi::enabled=false;
+    exitTest=ExitTest::Physical;
     return ok;
 }
 
@@ -725,9 +728,14 @@ int main(int argc, char** argv)
     if (argc==2 && std::string(argv[1])=="--sss-angles") return integral::angles() ? 0 : 1;
     if (argc==2 && std::string(argv[1])=="--sss-integral") return integral::check() ? 0 : 1;
     const std::string command=argc>1 ? argv[1] : "";
+    if (command=="--sss-exit-furnace" && argc==2) {
+        EnvironmentLighting white{};
+        return loadUniformSky(white) && checkWalkFurnace(white,ExitTest::Diffuse) &&
+            checkWalkFurnace(white,ExitTest::DiffuseOnTransmission) ? 0 : 1;
+    }
     if (command=="--sss-dwivedi" && argc==2) {
         EnvironmentLighting white{};
-        return dwivedi::check() && loadUniformSky(white) && checkDwivediFurnace(white) ? 0 : 1;
+        return dwivedi::check() && loadUniformSky(white) && checkWalkFurnace(white) ? 0 : 1;
     }
     if (command=="--sss-dwivedi" && argc==6)
         return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,false,false,
@@ -758,9 +766,9 @@ int main(int argc, char** argv)
                                        std::strtoul(argv[6],nullptr,10),false,false,false,argv[3],false,true) ? 0 : 1;
     if (command=="--sss-crop" && argc==9) {
         const int variant=std::atoi(argv[5]), samples=std::atoi(argv[6]);
-        if (variant<0 || variant>3 || samples<16 || samples%16) return 1;
+        if (variant<0 || (variant>3 && variant!=5 && variant!=7) || samples<16 || samples%16) return 1;
         return compareSubsurfaceImages(argv[2],900,std::atoi(argv[7]),true,false,false,
-            std::strtoul(argv[8],nullptr,10),false,false,false,argv[3],variant>=2,
+            std::strtoul(argv[8],nullptr,10),false,false,false,argv[3],variant==2 || variant==3,
             false,false,-1,false,false,false,false,false,std::atoi(argv[4]),variant,samples) ? 0 : 1;
     }
     if (command=="--sss-rgb-integral") return integral::checkShared() ? 0 : 1;

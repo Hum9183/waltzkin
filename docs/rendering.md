@@ -697,3 +697,23 @@ python tests/subsurface_crop.py build-crop-712000 --second build-crop-713000 --o
 ```
 
 引数は照明、モデル、中央の幅、方式（RGB共有が下位ビット、SNEE が上位ビット）、spp、系列数、開始種です。集計は96画素幅・4系列用で、露出倍率はログ末尾の値に合わせます。--references を付ける場合は最初のフォルダに ar0.exr〜ar3.exr と cy0.exr〜cy3.exr を用意し、Mitsuba の Bitmap で読みます。どちらも開始種723000、900×900の左上 (402,402) から96×96の露出前リニア Beauty です。生成画像はローカルにのみ保存します。
+### 散乱後の拡散出口
+
+[比較結果](research/subsurface.md#内部反射を残した拡散出口)。前項の方式0〜3に加え、5は散乱後に無条件で拡散出射、7は GGX で透過した場合だけ拡散出射します。どちらも RGB 共有あり、SNEE なし。白色炉は冒頭6行が方式5、続く6行が方式7です。各行は視線余弦、色番号、通常値、比較値、差の推定標準誤差です。
+
+```powershell
+cmd /c "tests\glass_furnace.cmd --sss-exit-furnace"
+if ($LASTEXITCODE) { throw "Exit check failed" }
+foreach ($n in 64,128) {
+    $dir = New-Item -ItemType Directory "build-exit-$n" -ErrorAction Stop
+    Push-Location $dir
+    try {
+        foreach ($v in 3,5,7) {
+            if ($n -eq 128 -and $v -ne 7) { continue }
+            ..\build\glass_furnace.exe --sss-crop ID dragon 96 $v $n 4 712000 > "mode$v.log"
+            if ($LASTEXITCODE) { throw "Crop failed" }
+        }
+    } finally { Pop-Location }
+    python tests/subsurface_crop.py $dir.FullName --oidn build/oidn/bin/oidnDenoise.exe --exposure 0.07512059
+}
+```

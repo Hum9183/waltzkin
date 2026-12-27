@@ -2175,6 +2175,8 @@ struct ExitProbe {
 thread_local ExitProbe* exitProbe = nullptr;
 struct ExitComparison { waltzkin::Vec3 refracted{}, diffuse{}; };
 thread_local ExitComparison* exitComparison = nullptr;
+enum class ExitTest { Physical, Diffuse, DiffuseOnTransmission };
+thread_local ExitTest exitTest = ExitTest::Physical;
 #endif
 
 void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
@@ -2277,8 +2279,28 @@ void traceDielectricPath(float meanFreePath, waltzkin::Vec3 attenuation,
             }
         }
 #endif
+#ifdef WALTZKIN_SSS_EXIT_TEST
+        const bool useDiffuseExit=exitTest!=ExitTest::Physical && inside && medium && term==subsurfaceTerm;
+        std::optional<DielectricScatter> scatter;
+        if (!useDiffuseExit || exitTest==ExitTest::DiffuseOnTransmission)
+            scatter=sampleDielectricBoundary(normal,wo,alpha,relativeIor,rng,
+                                              !useDiffuseExit && exitLight ? &*exitLight : nullptr);
+        if (useDiffuseExit && (exitTest==ExitTest::Diffuse || (scatter && scatter->transmitted))) {
+            // The transmission-only variant preserves internal reflection decisions.
+            const waltzkin::Vec3 out{-normal.x,-normal.y,-normal.z};
+            const float u=random01(rng), phi=2*pi*random01(rng);
+            const auto axis=std::abs(out.z)<.9f ? waltzkin::Vec3{0,0,1} : waltzkin::Vec3{1,0,0};
+            const auto t=unitVector(cross(axis,out)), b=cross(out,t);
+            auto wi=snee::advance({},out,std::sqrt(1-u));
+            wi=snee::advance(wi,t,std::sqrt(u)*std::cos(phi));
+            wi=snee::advance(wi,b,std::sqrt(u)*std::sin(phi));
+            scatter=DielectricScatter{wi,true,0};
+            if (exitLight) exitLight->escapeDensity=dot(out,exitLight->direction)/pi;
+        }
+#else
         const auto scatter = sampleDielectricBoundary(normal, wo, alpha, relativeIor, rng,
                                                        exitLight ? &*exitLight : nullptr);
+#endif
         auto& result = color.terms[term];
         if (exitLight) {
             const bool cap=sampler && sampler->lightCap && sphere.mesh && boundary==1 && path.hits==1;

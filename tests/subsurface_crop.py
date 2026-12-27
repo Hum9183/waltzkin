@@ -35,6 +35,8 @@ def report(args, name, x):
               args.exposure)
     for label, a in (("raw", x), ("OIDN", f)):
         print(name, label, np.round(metrics(a*args.exposure), 4))
+        linear = a[:, 16:80, 16:80] @ [.2126, .7152, .0722]
+        print("linear Y per seed", np.round(linear.mean((1, 2))*args.exposure, 4))
     return f
 
 
@@ -47,7 +49,7 @@ def main():
     parser.add_argument("--second", type=Path, help="Independent four-run variant 3 directory")
     args = parser.parse_args()
     print("green SD 1/7/31, display Y' SD 1/31, display Y' mean")
-    for i in range(4):
+    for i in (0, 1, 2, 3, 5, 7):
         paths = sorted(args.folder.glob(f"crop-{i}-*.bin"))
         if paths:
             a = np.stack([np.fromfile(p, "<f4").reshape(96, 96, 7) for p in paths])

@@ -109,6 +109,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
         const auto start=std::chrono::steady_clock::now();
         renderPixelRanges(pixelTotal,[&](size_t begin,size_t end) {
             const auto saved=walkPolicy;
+            exitTest=variant==5 ? ExitTest::Diffuse : variant==7 ? ExitTest::DiffuseOnTransmission : ExitTest::Physical;
             dwivedi::enabled=capTest==7 && mode;
             rgbWalk::enabled=capTest>=0 ? (capTest&1)!=0 : rgb && mode;
             walkPolicy=mode && !subdivision && !rgb ? WalkPolicy::Early : WalkPolicy::Fixed;
@@ -195,6 +196,7 @@ bool compareSubsurfaceImages(const std::string& id, int size, int runs, bool dir
                 }
             }
             exitComparison=nullptr;
+            exitTest=ExitTest::Physical;
             exitProbe=nullptr;
             rgbWalk::enabled=false;
             dwivedi::enabled=false;
