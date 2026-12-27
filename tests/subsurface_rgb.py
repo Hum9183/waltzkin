@@ -8,7 +8,7 @@ import numpy as np
 from subsurface_images import display, save_pair
 
 
-def denoise(beauty, executable):
+def denoise(beauty, executable, *, input_scale=None):
     """Run the RT color-only filter on the linear foreground."""
     size = int(np.sqrt(len(beauty)))
     with tempfile.TemporaryDirectory() as directory:
@@ -17,7 +17,8 @@ def denoise(beauty, executable):
         with src.open("wb") as f:
             f.write(f"PF\n{size} {size}\n-1.0\n".encode())
             beauty.reshape(size, size, 3)[::-1].astype("<f4").tofile(f)
-        subprocess.run([executable, "-d", "cpu", "--hdr", src, "-o", dst],
+        scale = [] if input_scale is None else ["--is", str(input_scale)]
+        subprocess.run([executable, "-d", "cpu", "--hdr", src, "-o", dst, *scale],
                        check=True, stdout=subprocess.DEVNULL)
         with dst.open("rb") as f:
             assert f.readline().strip() == b"PF"
