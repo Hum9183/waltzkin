@@ -1,5 +1,9 @@
 // Top-down subdivision for a closed homogeneous sphere or triangle mesh.
 // Koerner et al. (2016), sections 4-5. The terminal event is one GGX facet.
+#ifdef WALTZKIN_SSS_EXIT_TEST
+#include "../tests/subsurface_distance.h"
+#endif
+
 namespace snee {
 using V = waltzkin::Vec3;
 V sub(V a,V b) { return {a.x-b.x,a.y-b.y,a.z-b.z}; }
@@ -23,6 +27,7 @@ struct Sampler {
     V single{}, consecutive{}, other{};
     // Boundary reflections before/after the single collision, then exit facet.
     std::array<V,8> singlePaths{};
+    double distanceMix=0;
 #endif
 };
 
@@ -33,6 +38,19 @@ float connectionRate(const Sphere& sphere, const DirectLight& light, unsigned ac
         m.meanFreePath.x <= 0 || m.ior <= 1 || !roughDielectric(m) || !light.enabled())
         return 0;
     return m.roughness < .3f ? 1.f : m.roughness < .7f ? .5f : .25f;
+}
+
+// Keep additional connections independent of the camera and ordinary walk RNGs.
+std::optional<Sampler> cameraSampler(const SubsurfaceSettings& settings, const Sphere& sphere,
+                                     const DirectLight& light, unsigned active,
+                                     std::uint32_t seed, bool checkVisibility)
+{
+    const bool useSnee = settings.useSnee();
+    const bool useCap = settings.useSingleMis() && sphere.mesh;
+    if (!useSnee && !useCap) return std::nullopt;
+    const float rate = connectionRate(sphere, light, active);
+    if (rate == 0) return std::nullopt;
+    return Sampler{useSnee ? rate : 0.f, seed ^ 0x73bca452u, checkVisibility, useCap};
 }
 
 struct Segment {
@@ -204,10 +222,22 @@ void connect(Sampler& sampler,const Sphere& s,V i,V attenuation,float m,float al
     const float scale=inv*cosL-std::sqrt(1-inv*inv*(1-cosL*cosL));
     const V v=unitVector({scale*h.x-inv*l.x,scale*h.y-inv*l.y,scale*h.z-inv*l.z});
     const float cv=-dot(n,v);
-    float reverseM=m;
-    if (rgbWalk::enabled)
-        reverseM=rgbWalk::mixture(s.material,attenuation).choose(s.material.meanFreePath,u());
-    const float t=-reverseM*std::log1p(-u());
+    float t;
+#ifdef WALTZKIN_SSS_EXIT_TEST
+    double distanceWeight=1;
+    if (rgbWalk::enabled && sampler.distanceMix>0) {
+        const float coin=u(), flight=u();
+        const auto sampled=distanceTest::sample(i,k,v,s.material,attenuation,sampler.distanceMix,coin,flight);
+        distanceWeight=sampled.weight;
+        t=sampled.t;
+    } else
+#endif
+    {
+        float reverseM=m;
+        if (rgbWalk::enabled)
+            reverseM=rgbWalk::mixture(s.material,attenuation).choose(s.material.meanFreePath,u());
+        t=-reverseM*std::log1p(-u());
+    }
     if (t<=0 || cv<=0 || (!s.mesh && t>=2*s.radius*cv)) return;
     const V j=advance(k,v,t), delta=sub(j,i);
     if (s.mesh && (!clearSegment(s,i,j) || !firstBoundary(s,j,{-v.x,-v.y,-v.z},t))) return;
@@ -226,7 +256,10 @@ void connect(Sampler& sampler,const Sphere& s,V i,V attenuation,float m,float al
     const double density=dielectricEscapeDensity(local(v),local(l),alpha,inv,height);
     const V vis=sampler.checkVisibility ? shadowTransmission(scene,advance(k,n,.0001f),l) : V{1,1,1};
     const auto rgb=product(product(attenuation,s.material.scatteringAlbedo),product(vis,light.illuminanceLux));
-    const float factor=float(throughput*w*density/(inv*inv*sceneUnitLuminance*axial));
+    float factor=float(throughput*w*density/(inv*inv*sceneUnitLuminance*axial));
+#ifdef WALTZKIN_SSS_EXIT_TEST
+    factor=float(factor*distanceWeight);
+#endif
     out=advance(out,rgb,factor);
 #ifdef WALTZKIN_SSS_EXIT_TEST
     sampler.added=advance(sampler.added,rgb,factor);

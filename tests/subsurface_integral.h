@@ -200,29 +200,33 @@ bool compare(Case test, double ref, double drift, int batches, unsigned seed, fl
 
 // Compare shared forward and reverse flights to three scalar quadratures.
 // Start uniformly in volume so the connection rate varies with depth.
-bool checkShared()
+using SharedBatches = std::vector<std::array<double,3>>;
+bool checkShared(float multiplier=1.f, unsigned seed=45820, SharedBatches* lowRoughness=nullptr,
+                 double distanceMix=0, V albedo={.93f,.77f,.51f}, int batchCount=64)
 {
     Sphere s{{},1,{}};
     auto& mat=s.material;
     mat.ior=1.3f;
     mat.meanFreePath={.6f,.3f,.15f};
-    mat.scatteringAlbedo={.93f,.77f,.51f};
+    mat.scatteringAlbedo=albedo;
     const V start{.6f,.8f,1};
     const float inv=1/mat.ior;
     DirectLight light{{0,0,1},{1,0,0},{0,1,0},{1000,1000,1000}};
-    constexpr int batches=64;
+    const int batches=lowRoughness ? 4096 : batchCount;
     bool passed=true;
     for (float rough : {.1f,.5f,.9f}) {
+        if (lowRoughness && rough>.1f) continue;
         mat.roughness=rough;
         const float alpha=rough*rough;
-        const float rate=snee::connectionRate(s,light,subsurfaceComponent);
-        double rows[batches][3]{};
+        const float rate=multiplier*snee::connectionRate(s,light,subsurfaceComponent);
+        SharedBatches rows(batches);
         lut::parallel(batches,[&](int index){
             rgbWalk::enabled=true;
-            std::mt19937 seeds(45820+index);
+            std::mt19937 seeds(seed+index);
             for (int trial=0;trial<count/4;++trial) {
                 std::uint32_t rng=seeds();
                 snee::Sampler sampler{rate,static_cast<unsigned>(seeds()),true};
+                sampler.distanceMix=distanceMix;
                 const float radius=std::cbrt(random01(rng));
                 const V i=snee::advance({},direction(rng),radius);
                 V out{};
@@ -268,8 +272,83 @@ bool checkShared()
             passed &= se>0 && drift<.001*ref && std::abs(mean-ref)<=5*se+drift;
             ++c;
         }
+        if (lowRoughness) *lowRoughness=std::move(rows);
     }
     return passed;
+}
+
+bool checkSharedAlbedos()
+{
+    if (!checkShared()) return false;
+    // Exercise the proposal floor while retaining nonzero scalar references.
+    std::puts("Low scattering albedo (0.05, 0.3, 0.9)");
+    return checkShared(1.f,45820,nullptr,0,{.05f,.3f,.9f},256);
+}
+
+// Integrate the weighted proposal on a single ray, before visibility or MIS.
+// The zeroth and first moments must match the RGB exponential mixture.
+bool checkDistanceMoments(double beta)
+{
+    waltzkin::Material mat;
+    mat.meanFreePath={.5f,.2f,.1f};
+    mat.scatteringAlbedo={1,1,1};
+    const V weights{.5f,.25f,.25f};
+    const double expected=.5*mat.meanFreePath.x+.25*mat.meanFreePath.y+.25*mat.meanFreePath.z;
+    constexpr int n=32768;
+    for (V i : {V{.02f,0,.12f}, V{0,0,.12f}, V{.3f,0,.12f}, V{.01f,0,-.12f}}) {
+        double mass=0, mean=0;
+        bool changed=false;
+        // For these three mixing rates the 16 strata cover every RGB
+        // interval exactly, including after remapping the selector.
+        for (int j=0;j<16;++j) for (int k=0;k<n;++k) {
+            const auto f=distanceTest::sample(i,{},V{0,0,1},mat,weights,beta,
+                                              (j+.5f)/16,(k+.5f)/n);
+            if (!(f.t>=0 && std::isfinite(f.t) && f.weight>=0 && f.weight<=1/(1-beta))) return false;
+            mass+=f.weight;
+            mean+=f.weight*f.t;
+            changed |= f.weight!=1;
+        }
+        mass/=16*n;
+        mean/=16*n;
+        printf("t0 %.3f width %.3f mass %.8f mean %.8f\n",i.z,i.x,mass,mean);
+        if (changed!=(i.z>i.x) || std::abs(mass-1)>2.e-4 || std::abs(mean-expected)>2.e-4)
+            return false;
+    }
+    return true;
+}
+
+// Keep the original MIS weights and change only the reverse flight proposal.
+bool checkDistances()
+{
+    bool ok=true;
+    for (double beta : {0., .25, .5, .75}) {
+        printf("Equiangular distance mix %.2f\n",beta);
+        if (beta>0) ok &= checkDistanceMoments(beta);
+        ok &= checkShared(1.f,45820,nullptr,beta);
+    }
+    return ok;
+}
+
+// Use the same forward draws and nested connection trials for all three rates.
+bool checkSharedRates()
+{
+    SharedBatches mid, other;
+    constexpr unsigned seed=65820;
+    bool ok=checkShared(1.f/3,seed,&mid);
+    for (float rate : {1.f,0.f}) {
+        printf("Control multiplier %.0f\n",rate);
+        ok &= checkShared(rate,seed,&other);
+        const double n=double(mid.size());
+        for (int c=0;c<3;++c) {
+            double mean=0,sq=0;
+            for (size_t i=0;i<mid.size();++i) mean+=(mid[i][c]-other[i][c])/n;
+            for (size_t i=0;i<mid.size();++i) sq+=std::pow(mid[i][c]-other[i][c]-mean,2);
+            const double se=std::sqrt(sq/(n*(n-1)));
+            printf("Paired 1/3 minus %.0f ch %d delta %+.8g SE %.6g z %+.3f\n",rate,c,mean,se,mean/se);
+            ok &= se>0 && std::abs(mean)<=5*se;
+        }
+    }
+    return ok;
 }
 
 bool check()

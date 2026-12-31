@@ -4,7 +4,7 @@
 
 ## 開発方針
 
-CPU パストレーサーを、ラスタライズの近似精度を測るためのリファレンスとして開発します。Ground Truth と呼ぶ範囲は、光学モデルと測定条件を明示し、数値検証した範囲に限ります。
+CPU パストレーサーを、ラスタライズの近似精度を測るためのリファレンスとして開発します。Ground Truth と呼ぶ範囲は、光学モデルと測定条件を明示し、数値検証した範囲に限ります。 SSS の既定は静止画の見た目を優先する[拡散出口](research/subsurface.md#拡散出口の標準採用)です。屈折を検証する際は **Path Tracing → Subsurface → Exit** を **Refracted (reference)** に切り替えます。
 
 - 材質ごとに光学的な仮定、根拠となる論文、実装上の近似を記録します。厚みのあるガラスでは幾何光学、非偏光、GGX 分布と Smith Random Walk を前提とします。
 - 解析解、エネルギー収支、白色炉試験、屈折率を考慮した相反性を確認します。サンプル数と乱数シードを変え、統計的なばらつきと推定量の偏りを区別します。
@@ -30,6 +30,8 @@ CPU パストレーサーを、ラスタライズの近似精度を測るため�
 ## ソース構成
 
 - `src/main.cpp`：シーン、CPU側の光輸送、集積、カメラ操作。
+- [src/subsurface_walk.h](../src/subsurface_walk.h) は均質媒質の内部散乱と拡散出口を担当します。[RGB 経路共有](../src/subsurface_rgb.h)と[屈折出口への追加接続](../src/subsurface_snee.h)を使い分けます。ガラスと共通の境界判定は main.cpp にあります。
+- [SSS の回帰試験](../tests/subsurface_regression.h)、[試験コマンド](../tests/subsurface_commands.h)、[出口の計測処理](../tests/subsurface_probes.h)はテスト用です。
 - `src/brdf.hlsli`：共通BRDFの式。CPU側は `src/brdf.cpp` から読み込みます。
 - `src/mesh.cpp`：静的メッシュの読み込み、BVH の構築、レイとの交差判定。
 - [src/belcour.h](../src/belcour.h) はラスタ用金属フレネルの基底生成と係数計算を担当します。
@@ -57,10 +59,6 @@ CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています�
 
 [移行前後の画像比較](research/d3d12.md)を参照してください。旧 D3D11 版の GPU 時間は過去の計測として残しています。
 
-## 表面下散乱の検証
-
-[均質媒質の Random Walk](research/subsurface.md) は、GGX 境界の間で自由行程と散乱方向をサンプリングします。下記の `glass_furnace.cmd` で無散乱透過率、出射点の移動、RGB 吸収、白色炉での収支と [Base Color 換算後の入射面反射率](research/subsurface.md#白色炉での反射率)を確認できます。他レンダラーと比較するときは、[単一散乱アルベドと標準材質の色の違い](research/subsurface.md#12球の比較)に注意してください。
-
 ## ガラスの検証
 
 [Thin Dielectric](research/thin-dielectric.md) は平行な二つの境界を1枚の面で扱います。滑面は内部反射を解析的に合算し、粗面は表裏を独立な GGX 界面として Smith Random Walk で追跡します。色付き薄板では板厚を単位として、内部を通るたびに Beer–Lambert 吸収を適用します。[Arnold・Mitsuba・Cycles との比較](research/thin-dielectric.md#4レンダラーでの比較)では単一面と実厚のある平板を区別しています。下記のテストでは表裏の反射率、透過率、出射方向、滑面越しの直接光と粗面での透過方向の広がりを確認します。
@@ -72,12 +70,359 @@ CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています�
 ```powershell
 .\run.cmd --build-only
 .\tests\glass_furnace.cmd
+```
+
+[ガラスのテスト](../tests/glass_furnace.cpp) は Fresnel の正面反射と全反射、半球平均と角度帯別の透過の相反性、白色炉での球のエネルギー収支、出口の光源サンプリングを検証します。[Colored Glass](../assets/builtin/materials/glass.json) の4色についても、内部反射を含む吸収と RGB 間の光路長の整合性を調べます。終了コード 0 が合格です。[測定条件と限界](research/arnold-transmission.md)を参照してください。
+
+## 表面下散乱の検証
+
+[均質媒質の Random Walk](research/subsurface.md) は、GGX 境界の間で自由行程と散乱方向をサンプリングします。下記の `glass_furnace.cmd` で無散乱透過率、出射点の移動、RGB 吸収、白色炉での収支と [Base Color 換算後の入射面反射率](research/subsurface.md#白色炉での反射率)を確認できます。他レンダラーと比較するときは、[単一散乱アルベドと標準材質の色の違い](research/subsurface.md#12球の比較)に注意してください。
+
+### SSSの回帰試験
+
+ビルド済みならリポジトリ直下で次の1行を実行します。初回は先に `.\run.cmd --build-only` で本体をビルドします。外部のモデルや照明は不要です。
+
+```powershell
+.\tests\glass_furnace.cmd --sss-regression
+```
+
+[既定の出口、無散乱透過率、RGB 共有、白色炉、再衝突時の色別追跡](../tests/subsurface_regression.h)を検査します。終了コード0が合格です。個別の測定には以下の研究用手順を使います。試験名が不明な場合は既定のガラス試験を実行せずエラーを返します。
+
+- [反射率と空間分布](#半無限媒質の照合)・[出口と透過の形状比較](#sssの中央領域比較)
+- [RGB 共有](#rgb共通経路の検査)・[単一散乱 MIS](#単一散乱misの本体比較)・[SNEE](#sneeの検算)
+- [研究記録と測定条件](research/subsurface.md)・[既定設定での使用方法](guide.md#表面下散乱)
+
+### 半無限媒質の照合
+
+平滑な境界に光を垂直に当てたときの[総反射率の基準値と測定結果](research/subsurface.md#半無限媒質の垂直入射)を再現します。リポジトリ直下で実行してください。HDRI やユーザーのモデルは不要です。
+
+```powershell
+python tests/subsurface_half_space.py
+.\tests\glass_furnace.cmd --sss-half-space
+python tests/subsurface_half_space.py --mitsuba
+```
+
+1. Python と NumPy で散乱の積分方程式を解き、求積点数を変えて基準値を検算します。
+2. 通常ビルド（`.\run.cmd --build-only`）後に Waltzkin の追跡結果を照合します。総反射率と入口反射には回帰テストの許容幅として各5標準誤差を使い、成分の和と側面・底面への漏れも検査します。
+3. 任意の別実装との比較です。NumPy と Mitsuba 3 が同じ Python 環境に必要です（3.9.1 の `scalar_rgb` で確認）。物体の座標と単位を変えた結果も表示します。Mitsuba の値に対する自動の合否判定はありません。
+
+### SSSの距離別反射率
+
+通常ビルド後、平滑な半無限媒質の[光の空間分布](research/subsurface.md#bssrdfの空間分布)を計測します。必要なものは上記のビルド環境と NumPy です。PowerShell の出力を ASCII で保存してください。
+
+```powershell
+.\tests\glass_furnace.cmd --sss-profile | Out-File -Encoding ascii build\sss-profile.txt
+python tests/subsurface_profile.py build\sss-profile.txt
+```
+
+前半で Waltzkin と独立した前方追跡の組ごとの測定値を出力します。後半で数値積分を実行し、距離別の光量、空間周波数応答、単一散乱と多重散乱、始点移動の対照を確認します。0 は前方追跡、32・64・128 は側面までの距離を自由行程で表した値、−128 は128の始点移動縮小試験です。統計的な回帰検査の許容幅は5標準誤差と丸め分です。
+
+### 薄板の距離別反射率と透過率
+
+通常ビルド後、[平滑な板の両面に届く光の分布](research/subsurface.md#薄板の反射と透過の空間分布)を調べます。NumPy を使います。最薄板の追試を省略する場合は2行目と3行目の `--repeat` 以降の引数を省いてください。
+
+```powershell
+.\tests\glass_furnace.cmd --sss-slab | Out-File -Encoding ascii build\sss-slab.txt
+.\build\glass_furnace.exe --sss-slab-repeat | Out-File -Encoding ascii build\sss-slab-repeat.txt
+python tests/subsurface_slab.py build\sss-slab.txt --repeat build\sss-slab-repeat.txt
+```
+
+モード0は独立した前方追跡、1は通常版、2は始点移動と境界直前の丸め対策に使う半径を1/4にした対照、3は境界での確率的な打ち切りだけを停止した対照です。4は境界番号64、128、256…、体積内の連続散乱のステップ4096、8192…で判定します。3と4でも寄与が小さい場合の打ち切りは有効です。
+
+`WARNING: under-sampled tail` は半径1 mm 以遠の寄与を観測できた組が片面でも半数未満だった場合に表示します。この場合も内側の区間は照合しますが、遠方の光量と分布全体の一致は未判定です。
+
+### 逆光での境界の終了判定
+
+[Dragon の内部反射と色むら](research/subsurface.md#dragonの内部反射と色むら)を比較するテストです。通常ビルド、OIDN、NumPy、ユーザー設定済みの単一の閉じたメッシュと指向性ライト付きの照明が必要です。下の2変数には手元のモデルと照明の ID を指定してください。
+
+```powershell
+$model = '<model-id>'
+$lighting = '<lighting-id>'
+.\tests\glass_furnace.cmd --sss-boundary-audit $model $lighting 900 860000 4 shared
+python tests/subsurface_boundary_audit.py build shared 900 860000 4
+```
+
+引数は順にモデル、照明、画像の一辺、開始乱数、組数、追跡方式。以下の3方式では1組につき通常判定と間引きの2枚を生成します。集計には3組以上が必要です。出力先は `build/sss-rr-*` で、同じ方式・サイズ・乱数・判定のファイルは上書きします。900×900で4組につき約778 MBです。
+
+- `shared` は RGB 共有＋SNEE、カメラ4区画で計18経路。900、860000、4 と 900、880004、4 で比較しました。
+- `split` は色別追跡の最初の16 spp。900、880000、4 と 450、880000、6 です。
+- `detail` は900×900のうち左上 (211, 177) から128×128を、色別追跡で SSS 256 spp まで計算します。両コマンドとも 128、890000、8 に置き換えてください。OIDN は128×128に適用し、内側64×64の画素と、その中に中心がある31×31の窓を評価します。座標は今回の Dragon の構図に固定しています。
+
+256 spp の保存結果から[明暗と色比率の対照](research/subsurface.md#角の明暗と色比率の対照)を再実行する場合は、次のように OIDN のコマンドライン版を指定します。
+
+```powershell
+python tests/subsurface_boundary_audit.py build detail 128 890000 8 --oidn build/oidn/bin/oidnDenoise.exe
+```
+
+### 角の経路とSNEE
+
+[角の経路別の色むら](research/subsurface.md#角の経路別の色むら)を再現します。前節のモデル・照明と OIDN のコマンドライン版を使います。画像サイズ引数は128に固定。モデルや照明を替えるときは、古い結果と混ぜないよう全方式を再実行してください。
+
+```powershell
+.\tests\glass_furnace.cmd --sss-boundary-audit $model $lighting 128 890000 8 paths
+.\tests\glass_furnace.cmd --sss-boundary-audit $model $lighting 128 890000 8 paths-snee
+python tests/subsurface_path_controls.py build 890000 8
+python tests/subsurface_path_controls.py build 890000 8 --mode paths-snee
+.\tests\glass_furnace.cmd --sss-boundary-audit $model $lighting 128 894000 128 grid
+.\tests\glass_furnace.cmd --sss-boundary-audit $model $lighting 128 894128 128 grid
+python tests/subsurface_path_controls.py build 890000 8 --mode compare --grid 894000 128 --grid 894128 128
+```
+
+- `paths` と `paths-snee` は `detail` の通常判定だけを描画し、前景の11成分を `.parts` に記録します。後者だけ最初の媒質の SNEE が有効です。既存の `detail` と完全一致を確認する場合は最初の集計に `--check-detail` を追加します。
+- [集計](../tests/subsurface_path_controls.py)の `fix Y` は指定成分の輝度、`vary Y` はそれ以外の輝度、`fix RGB` は指定成分の RGB を同じ画素の全組平均に固定します。前二者は前景の RGB 比率を保ちます。`--groups "disk multiple" rehit sky` などで対象を絞れます。
+- `compare` は両方式を同じ乱数で4〜12組比較し、通常追跡を2組ずつ線形平均してからデノイズする対照も計算します。`grid` と `--grid` は参照誤差を測る場合に使います。16×16点を1組256 spp で両方式とも描画し、デノイズせず線形平均します。ファイル名は `sss-rr-grid-開始乱数-組数.bin`。比較対象と参照の乱数が重なると集計を中止します。
+
+### 角での再衝突の検査
+
+[再衝突後にも SNEE を追加する試験](research/subsurface.md#角での再衝突後のsnee)では、前節の `paths`、`paths-snee` と同じモデル、照明、開始乱数、組数を使います。比較のみなら以下の2行で実行できます。
+
+```powershell
+.\tests\glass_furnace.cmd --sss-boundary-audit $model $lighting 128 890000 8 rehit
+python tests/subsurface_rehit.py build 890000 8
+```
+
+最初の体積散乱を経て同じメッシュに当たり直したときだけ、再衝突先の媒質にも SNEE と対応する MIS を適用します。通常の光路と最初の媒質の乱数は保持します。[記録処理](../tests/subsurface_rehit.h)と[集計](../tests/subsurface_rehit.py)は検証専用です。`.returns` は各画素・最初の散乱回数区分ごとに再衝突先の10成分と MIS 前の2成分を線形 RGB の合計で保存します。
+
+処理時間が近い対照を作るには `tail` で次の16 spp を計算します。次の集計には前節の2組の `grid` も必要です。`--groups` で成分別の明るさの対照を追加し、名前を省くと全分類を検査します。
+
+```powershell
+.\tests\glass_furnace.cmd --sss-boundary-audit $model $lighting 128 890000 8 tail
+python tests/subsurface_rehit.py build 890000 8 --tail --grid 894000 128 --grid 894128 128 --groups
+```
+
+### 再衝突の部位別比較
+
+[部位と照明を変えた比較](research/subsurface.md#部位と照明を変えた再衝突の比較)では、上記と同じ `$model` と `$lighting` を使います。[集計](../tests/subsurface_regions.py)の座標は Dragon 用です。`region` の末尾3引数は900×900内の左上 X、Y と、照明に加えるヨー角です。`region-base` は追加接続を行わない照合用です。異なるモデルや照明で同じ出力名を再利用する場合は、結果を混ぜないよう注意してください。
+
+```powershell
+.\tests\glass_furnace.cmd --sss-boundary-audit $model $lighting 64 896000 1 region-base 418 418 180
+if ($LASTEXITCODE) { throw "Control failed" }
+Push-Location build
+try {
+    foreach ($angle in 180, 0) {
+        foreach ($pos in @(@(418,418), @(793,418), @(243,209))) {
+            .\glass_furnace.exe --sss-boundary-audit $model $lighting 64 896000 6 region $pos[0] $pos[1] $angle
+            if ($LASTEXITCODE) { throw "Region failed" }
+        }
+    }
+} finally { Pop-Location }
+python tests/subsurface_regions.py build 896000 6 --controls
+```
+
+`--controls` を外すと経路ごとに明るさを固定する対照実験を省略します。前節の128画素の `paths-snee` と `rehit` の各8組があれば、`--context` で同じ画素を64画素幅に切り出し直し、OIDN に与える周囲の範囲を比較できます。
+
+次の `point` は幅を1にし、指定した1画素だけを別の乱数で繰り返します。集計時は先に元の乱数の値を上の64画素の記録と照合します。OIDN を適用せず、各組の256 spp の結果を使います。
+
+```powershell
+Push-Location build
+try {
+    foreach ($batch in @(@(896005,1), @(910000,32768), @(1000000,65536))) {
+        .\glass_furnace.exe --sss-boundary-audit $model $lighting 1 $batch[0] $batch[1] point 272 243 180
+        if ($LASTEXITCODE) { throw "Pixel failed" }
+    }
+} finally { Pop-Location }
+python tests/subsurface_regions.py build 910000 32768 --point 272 243 180 896005
+python tests/subsurface_regions.py build 1000000 65536 --point 272 243 180 896005
+```
+
+### SSSの中央領域比較
+
+[測定結果](research/subsurface.md#dragonの900画素相当での色むら)。glass_furnace を再ビルドし、ID は屋外昼光の照明 ID に置換します。親がリポジトリの空フォルダを使います。
+
+```powershell
+foreach ($seed in 712000,713000) {
+    $dir = New-Item -ItemType Directory "build-crop-$seed" -ErrorAction Stop
+    Push-Location $dir
+    try {
+        foreach ($v in 3,0,1,2) {
+            if ($seed -eq 713000 -and $v -ne 3) { continue }
+            $s = (32,112,16,64)[$v]
+            ..\build\glass_furnace.exe --sss-crop ID dragon 96 $v $s 4 $seed > "mode$v.log"
+            if ($LASTEXITCODE) { throw "Crop failed" }
+        }
+    } finally { Pop-Location }
+}
+python tests/subsurface_crop.py build-crop-712000 --second build-crop-713000 --oidn build/oidn/bin/oidnDenoise.exe --exposure 0.07512059
+```
+
+引数は照明、モデル、中央の幅、方式（RGB共有が下位ビット、SNEE が上位ビット）、spp、系列数、開始種です。集計は96画素幅・4系列用で、露出倍率はログ末尾の値に合わせます。--references を付ける場合は最初のフォルダに ar0.exr〜ar3.exr と cy0.exr〜cy3.exr を用意し、Mitsuba の Bitmap で読みます。どちらも開始種723000、900×900の左上 (402,402) から96×96の露出前リニア Beauty です。生成画像はローカルにのみ保存します。
+### 散乱後の拡散出口
+
+[比較結果](research/subsurface.md#内部反射を残した拡散出口)。前項の方式0〜3に加え、5は散乱後に無条件で拡散出射、7は GGX で透過した場合だけ拡散出射します。どちらも RGB 共有あり、SNEE なし。[アプリの既定](research/subsurface.md#拡散出口の標準採用)は方式7です。最初に既定設定、経路ごとの設定の復元、屈折専用サンプラーの有効条件、滑面の直接光を検査し、続いて白色炉の FURNACE 行を方式5、方式7の順に各6行出力します。各行は視線余弦、色番号、通常値、比較値、差の推定標準誤差です。
+
+本体の画像比較は同じ Dragon に Skin 1（粗さ0.1）を適用し、昼光、距離9、縦画角50°、288×288、OIDN オンで実行します。SNEE と単一散乱 MIS がオフの状態から、`control.ps1` の `sssexit diffuse` ＋ `sssrgb 1`（新既定）、`sssexit refracted` ＋ `sssrgb 1`、`sssexit refracted` ＋ `sssrgb 0`（旧既定）を順に選びます。各回 `status` が `spp=256`、`denoised=1` になってから `saveimage png` で保存し、次の保存前に別名で控えます。[局所色差](#ggx境界での1枚の色むら)の計算には保存した RGB を255で割って `subsurface_spatial.bands` に渡します。表示変換や OIDN は再適用しません。
+
+```powershell
+cmd /c "tests\glass_furnace.cmd --sss-exit-furnace"
+if ($LASTEXITCODE) { throw "Exit check failed" }
+foreach ($n in 64,128) {
+    $dir = New-Item -ItemType Directory "build-exit-$n" -ErrorAction Stop
+    Push-Location $dir
+    try {
+        foreach ($v in 3,5,7) {
+            if ($n -eq 128 -and $v -ne 7) { continue }
+            ..\build\glass_furnace.exe --sss-crop ID dragon 96 $v $n 4 712000 > "mode$v.log"
+            if ($LASTEXITCODE) { throw "Crop failed" }
+        }
+    } finally { Pop-Location }
+    python tests/subsurface_crop.py $dir.FullName --oidn build/oidn/bin/oidnDenoise.exe --exposure 0.07512059
+}
+```
+
+### 角の無散乱透過の比較
+
+[測定結果](research/subsurface.md#dragonの角の透け方)。正面の Dragon に Skin 1 を適用し、900² の左上 (416,184) から128²を測ります。ローカルのモデルと指向性ライト付き昼光の ID を指定します。まずテストをビルドし、次の照明では同じ実行ファイルを使います。
+
+```powershell
+& .\tests\glass_furnace.cmd --sss-boundary-audit $model $lighting 128 0 2 thin 416 184 0
+if ($LASTEXITCODE) { throw "Front lighting failed" }
+Push-Location build
+try {
+    .\glass_furnace.exe --sss-boundary-audit $model $lighting 128 0 2 thin 416 184 180
+    if ($LASTEXITCODE) { throw "Rotated lighting failed" }
+} finally { Pop-Location }
+python tests/subsurface_thin.py build --oidn build/oidn/bin/oidnDenoise.exe
+```
+
+各系列で屈折・拡散と色別・RGB 共有の4通りを同じ256 spp で記録します。`.clear` は無散乱で環境に直接到達した寄与の RGB 積算値です。集計では256で割り、出口間の一致と `.parts` からの Beauty 再構成を検査します。表示差はこの成分を除いて OIDN と表示変換をやり直し、元の表示から引きます。
+
+### 単一散乱と多重散乱で出口を分ける試験
+
+[測定結果](research/subsurface.md#単一散乱だけ屈折する出口)。前節の2方向の `thin` 出力を残して実行します。試験専用の方式9は、同じ媒質での2回目の体積散乱から拡散出口を使います。`mixed` は角の比較を追加し、`exit-frame` は正面からの全体像を屈折・方式9・拡散の順で描きます。いずれも RGB 共有、256 spp、2系列です。
+
+```powershell
+& .\tests\glass_furnace.cmd --sss-mixed-furnace
+if ($LASTEXITCODE) { throw "Mixed furnace failed" }
+Push-Location build
+try {
+    foreach ($angle in 0,180) {
+        .\glass_furnace.exe --sss-boundary-audit $model $lighting 128 0 2 mixed 416 184 $angle
+        if ($LASTEXITCODE) { throw "Horn render failed" }
+    }
+    .\glass_furnace.exe --sss-boundary-audit $model $lighting 288 0 2 exit-frame
+    if ($LASTEXITCODE) { throw "Frame render failed" }
+} finally { Pop-Location }
+python tests/subsurface_thin.py build --oidn build/oidn/bin/oidnDenoise.exe --mixed
+```
+
+`--mixed` は各画像の[輝度分布](research/subsurface.md#出口別の輝度分布とデノイズ)も集計します。`top %` は線形 Y 上位1%の画素が総和に占める割合、`direct in top %` はその上位画素内で最初の媒質からの SSS 直接光が占める割合です。`reduced display` はその直接光を全画素から除外し、残りの成分を合計して OIDN を再実行した表示 Y′ の平均です。
+
+### 屈折出口の高spp比較
+
+[結果と限界](research/subsurface.md#屈折出口の高spp比較)。前節と同じモデルと順光の照明を指定します。256 spp ごとに乱数を変えて屈折出口を追い、線形値を保存します。OIDN は実行しません。別の照明やモデルはファイル名に入らないため、同じ試験の出力だけを組み合わせてください。
+
+```powershell
+& .\tests\glass_furnace.cmd --sss-boundary-audit $model $lighting 288 120000 16 raw-frame
+if ($LASTEXITCODE) { throw "Frame render failed" }
+Push-Location build
+try {
+    foreach ($x in 432,496) {
+        .\glass_furnace.exe --sss-boundary-audit $model $lighting 64 130000 32 raw-crop $x 208 0
+        if ($LASTEXITCODE) { throw "Crop render failed" }
+    }
+    .\glass_furnace.exe --sss-boundary-audit $model $lighting 64 130000 1 raw-horn
+    if ($LASTEXITCODE) { throw "Horn overlap check failed" }
+    foreach ($i in 1..7) {
+        .\glass_furnace.exe --sss-boundary-audit $model $lighting 64 (130000 + 32*$i) 32 raw-horn
+        if ($LASTEXITCODE) { throw "Horn batch failed" }
+    }
+} finally { Pop-Location }
+python tests/subsurface_raw.py build --compare --deep
+```
+
+`--compare` には前節の `exit-frame`、さらに `--deep` を併用する場合は順光の `thin` と `mixed` が必要です。単独の高 spp 測定では `--compare` を省きます。`--frames 0` で全体を、`--horn 0` で角を省略できます。`--deep` は `raw-horn` と最初の `raw-crop` の共通画素が一致することを検査し、重複を除いて集計します。
+
+全体と角の切り出しは背景込みの線形 RGB を `.npy`、表示変換後を PNG に保存します。`horn-65536.npz` は先端と付け根側の離れた各32×48画素を左右に格納した前景と有効画素マスクです。
+
+### 耳型メッシュの透過試験
+
+**通常版で見る場合**　NumPy が使える環境で `python tests/subsurface_ear.py build` を実行し、生成した `build/sss-ear.ply` を `assets/user/meshes/ear.ply` にコピーします。既定のユーザーモデルフォルダなら `assets/user/models/ear.json` に以下を保存し、再起動後に **Renderer → Models → Ear** を選びます。形状は高さ60 mm、既定の192分割です。ファイルはローカルで管理します。
+
+```json
+{
+  "name": "Ear",
+  "meshes": [
+    { "file": "../meshes/ear.ply", "center": [0, 0, 0], "radius": 3.1036725, "material": "subsurface.skin-10" }
+  ]
+}
+```
+
+**計測する場合**　[結果と限界](research/subsurface.md#耳型メッシュの順光と逆光)。通常ビルド後、以下の試験で正投影を使い、順光と逆光、屈折と拡散をまとめて記録します。引数は正方形の一辺、4の倍数の spp、系列番号です。集計は下記のサイズ・系列専用です。
+
+```powershell
+python tests/subsurface_ear.py build
+if ($LASTEXITCODE) { throw "Ear generation failed" }
+& .\tests\glass_furnace.cmd --sss-ear 320 256 0
+if ($LASTEXITCODE) { throw "Ear render failed" }
+foreach ($k in 1,2,3) {
+    Push-Location build
+    try {
+        .\glass_furnace.exe --sss-ear 320 256 $k
+        if ($LASTEXITCODE) { throw "Ear render failed" }
+    } finally { Pop-Location }
+}
+foreach ($n in 96,384,192) {
+    python tests/subsurface_ear.py build --rings $n
+    if ($LASTEXITCODE) { throw "Ear generation failed" }
+    Push-Location build
+    try {
+        .\glass_furnace.exe --sss-ear 320 64 8
+        if ($LASTEXITCODE) { throw "Tessellation check failed" }
+    } finally { Pop-Location }
+}
+python tests/subsurface_ear.py build --report build --check-mesh --oidn build/oidn/bin/oidnDenoise.exe
+```
+
+分割数の検査を省く場合は2つ目のループと `--check-mesh` を省きます。`--oidn` とその引数を省くと未処理の PNG のみ保存します。`ear-raw.png` と `ear-oidn.png` は左が拡散、右が屈折、上が順光、下が逆光。`ear-back-layers.png` は既定の逆光を左から Beauty、無散乱で環境まで届く成分、SSS の順に表示します。全て露出倍率3.6、Soft Clip 0.8、sRGB で、背景は比較用の単色です。
+
+[屋外光と色むら](research/subsurface.md#耳型メッシュの屋外光と色むら)の試験では、同じ192分割の耳と上記の試験用実行ファイルを使います。`$lighting` に指向性ライト付きのローカル照明 ID を指定してください。最後の引数は照明全体に加える方位角です。光源がカメラ側かどうかは出力の方向ベクトルの Z 成分で確認できます。別の照明に切り替えるときは全系列を再実行します。
+
+屋外光では `.day` ファイルに面数、解像度、spp、系列、方位角、照明 ID、照明の値と画素をまとめます。集計には同じ照明 ID を渡します。2026-12-31 の変更前の分割形式（`.txt` と `.bin`）を集計する場合は変更前のスクリプトを使うか、次の手順で再描画してください。広い光源の試験は従来の `.bin` のままです。
+
+```powershell
+Push-Location build
+try {
+    foreach ($k in 0..3) {
+        foreach ($angle in 0,180) {
+            .\glass_furnace.exe --sss-ear 320 256 $k $lighting $angle
+            if ($LASTEXITCODE) { throw "Daylight ear render failed" }
+        }
+    }
+} finally { Pop-Location }
+python tests/subsurface_ear_daylight.py build --lighting $lighting --report build
+```
+
+`ear-daylight-256-*` は系列0、`ear-daylight-1024-*` は4系列を線形平均した画像です。左が拡散、右が屈折、上が0°、下が180°。露出は照明設定に従います。`minus-direct-sss` は最初の媒質から指向性ライトへ直接つながる散乱光だけを引いてから OIDN をかけた診断用です。
+
+### 形状別の透過試験
+
+[結果と限界](research/subsurface.md#平板角柱丸棒の透け方)。通常のビルド後、組み込みの Skin 1 と試験中に生成する閉じたメッシュを使用します。外部のモデルや HDRI は不要です。
+
+```powershell
+& .\tests\glass_furnace.cmd --sss-exit-shapes
+```
+
+`SHAPE` 行は中心厚み（mm）、断面の辺数（0は平板）、中心厚みの半分を単位とする横位置、視線方向の厚み（mm）、照明、屈折と拡散の Beauty、対応差の標準誤差、屈折の SSS と Transmission、屈折の Beauty の標準誤差、視線と表面法線の余弦の順です。光量は線形 Y。`white` は白色炉、`back` は真後ろ、`oblique` は真後ろから右へ60°、`front` は正面の各半角30°、`wide` は真後ろの半角45°です。
+
+### 薄板の逆光試験
+
+[測定結果](research/subsurface.md#薄板の逆光とtyphoon)。組み込み材質だけを使い、HDRI は不要です。
+
+```powershell
+cmd /c "tests\glass_furnace.cmd --sss-exit-slab"
+```
+
+SLAB 行は材質、厚み、方向範囲（rear は背後半球、axial は真後ろ、oblique は斜め）、比較方式、色番号、GGX 平均、比較平均、対応差の推定標準誤差です。方式7は既定の拡散、5は内部反射を省く試験、9は多重散乱のみ拡散。変化率は（比較平均 / GGX 平均 − 1）×100 です。
+
+### 係数の逆変換と経路の終了条件
+
+本体のビルド後に実行します。全域の集計を含む長時間の試験です。
+
+```powershell
 .\tests\glass_furnace.cmd --sss-lut
 .\tests\glass_furnace.cmd --sss-high
 .\tests\glass_furnace.cmd --sss-roulette
 ```
-
-[ガラスのテスト](../tests/glass_furnace.cpp) は Fresnel の正面反射と全反射、半球平均と角度帯別の透過の相反性、白色炉での球のエネルギー収支、出口の光源サンプリングを検証します。[Colored Glass](../assets/builtin/materials/glass.json) の4色についても、内部反射を含む吸収と RGB 間の光路長の整合性を調べます。終了コード 0 が合格です。[測定条件と限界](research/arnold-transmission.md)を参照してください。
 
 `--sss-lut` は[逆変換の比較](research/subsurface.md#逆変換lutの検証)だけを実行します。各 LUT 行は IOR、粗さ、目標色、LUT・内部反射補正・Hyperion の戻り率、LUT の推定標準誤差、側面と底面への流出、LUT の単一散乱アルベドの順です。
 
@@ -86,6 +431,8 @@ CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています�
 VOLUME 行は通常の追跡（normal）と終了確率を使わない対照（reference）を比較します。列は方式、IOR、辺長（平均自由行程単位）、目標色、正面への戻り率、側面と背面からの出射率、正面の推定標準誤差、正面の最大寄与、平均体積衝突数、未出射数、α の丸めによる正面の差です。最後の2列は対照専用です。
 
 `--sss-roulette` は[体積経路の終了条件](research/subsurface.md#体積経路の終了条件)を比較します。RR 行の列は条件名、方式（0 通常、1 重みのみ、2 遅い開始、3 早い開始）、系列番号、入口透過数、正面への戻り率、全出射率、全出口での最大寄与、平均体積衝突数、系列の所要時間（ms）、正面寄与の二乗平均です。終了コードは数値の健全性と方式1の無吸収時の収支を検査します。速度やノイズに合否のしきい値は設けていません。
+
+### HDRIでの比較と出口の直接光
 
 [HDRI での12球比較](research/subsurface.md#hdriでの12球比較)には設定済みの Lighting ID と NumPy が必要です。以下の ID は手元の値に置き換えます。指向性ライトを除く場合は末尾の 10 に続けて `sky-only` を指定します。
 
@@ -107,7 +454,7 @@ python tests/subsurface_exit.py build/exit.log
 
 [散乱回数の内訳](research/subsurface.md#内部散乱から光源への接続)は、入射から対象の直接光評価までに体積散乱が1回だけの寄与（single）と、直前の境界から連続2回以上の寄与（consecutive）を示します。Mean は直接光の平均 Y に占める比、Share は直接光の分散に対する共分散の比です。計測データを1画素22から28個の float に変更したので、旧データは再生成してください。
 
-通常版の **Path Tracing → Subsurface SNEE** は[共通の推定器](../src/subsurface_snee.h)を使用します。最初の交点が均質な SSS 解析球または閉じた SSS メッシュで、IOR > 1、粗さ > 0.01、指向性ライトありの場合に限ります。粗さ 0.3 未満、0.3 以上 0.7 未満、0.7 以上の順に接続確率の倍率は 1、0.5、0.25 です。通常の出口サンプルと追加接続の両方でこの確率を MIS に含めます。球では深さに応じて間引きます。[メッシュ](research/subsurface.md#メッシュへのsnee)では倍率をそのまま確率に使います。閉じた形状かどうかの自動検査はありません。
+屈折モードの **Path Tracing → Subsurface → Experimental → SNEE** は[共通の推定器](../src/subsurface_snee.h)を使用します。最初の交点が均質な SSS 解析球または閉じた SSS メッシュで、IOR > 1、粗さ > 0.01、指向性ライトありの場合に限ります。粗さ 0.3 未満、0.3 以上 0.7 未満、0.7 以上の順に接続確率の倍率は 1、0.5、0.25 です。通常の出口サンプルと追加接続の両方でこの確率を MIS に含めます。球では深さに応じて間引きます。[メッシュ](research/subsurface.md#メッシュへのsnee)では倍率をそのまま確率に使います。閉じた形状かどうかの自動検査はありません。
 
 通常版のビルド後に `tests\glass_furnace.cmd --sss-mesh` で凸・凹メッシュの遮蔽、乱数系列、通常追跡と併用の平均差を検査できます。外部モデルは不要です。
 
@@ -173,6 +520,16 @@ python tests/subsurface_pilot.py build/pilot.log --stops 2
 
 linear は線形 SSS の輝度分散で選ぶ方式です。linearSD は各画素の線形 SSS 輝度の標準偏差の RMS、omit は1組ずつ除いたときの最小・最大です。--stops は表示だけを変更し、線形指標にはログの基準倍率を使います。dense は予備判定後に全有効画素を使って複数の spp で通常と併用の表示ノイズを比較します。
 
+### 色別追跡の再帰検査
+
+リポジトリ直下から次を実行します。外部のモデルや照明ファイルは不要です。
+
+```powershell
+.\tests\glass_furnace.cmd --sss-channels
+```
+
+[8条件の回帰試験](../tests/subsurface_channels.h)で、再衝突のたびに3色を計算する処理と、親の色だけを追跡する処理に同じ乱数を与えます。6成分、Direct Specular の内訳、処理後の乱数状態を比較します。[検証結果と速度測定](research/subsurface.md#色別追跡での再衝突)も参照してください。
+
 ### RGB共通経路の検査
 
 [RGB 共通経路と MIS](research/subsurface.md#rgb共通経路の試験)は通常版でも選択できます。以下の試験では SNEE をオフにします。通常版のビルド後、白色炉と外部モデル不要の12球を次の順で実行します。画像比較には指向性ライトのある設定済みの Lighting ID と NumPy が必要です。
@@ -212,7 +569,7 @@ python tests/subsurface_rgb_convergence.py build-rgb-high-361000/rgb-dragon.log 
 
 ### RGB経路共有とSNEEの統合
 
-[検証結果](research/subsurface.md#rgb経路共有とsneeの統合)。上記の白色炉試験をビルド後、ID を指向性ライトのある照明 ID に置き換えて実行します。独立積分は外部アセット不要です。
+[検証結果](research/subsurface.md#rgb経路共有とsneeの統合)。上記の白色炉試験をビルド後、ID を指向性ライトのある照明 ID に置き換えて実行します。独立積分は外部アセット不要です。 単一散乱アルベド (0.93, 0.77, 0.51) と (0.05, 0.3, 0.9) を検査します。
 
 ```powershell
 cmd /c "cd build && glass_furnace.exe --sss-rgb-integral"
@@ -223,9 +580,45 @@ python tests/subsurface_rgb.py build/rgb-snee-spheres.log
 
 Dragon は `spheres 96` を `dragon 64` に、ログ名を `rgb-snee-dragon.log` に変更します。両方式で SNEE を有効にし、左が色別、右が共有です。通常の画像に加え、出口の指向性ライトの寄与を32 spp の合計で `direct-rgb-snee-*.bin` に保存します。exit direct はこれを平均した値、remaining は線形 SSS からの差し引きです。同名の出力は再実行時に上書きします。
 
+### SNEEの散乱距離の検査
+
+本体のビルド後、リポジトリ直下で実行します。
+
+```powershell
+.\tests\glass_furnace.cmd --sss-distance
+```
+
+RGB 経路共有時に、光源側の散乱点までの距離を選ぶ分布だけを切り替えます。従来の指数分布に[等角分布](../tests/subsurface_distance.h)を0・25・50・75%混ぜ、粗さ3段階と RGB の組み合わせを[球内の数値積分](../tests/subsurface_integral.h)と比較します。混合時には重みの総和と平均距離も検査します。[Dragon の全画面比較](research/subsurface.md#散乱距離の混合率)は別途実施したローカル計測です。このコマンドにメッシュや HDRI は不要です。
+
+### SNEEの照明別の確率検査
+
+本体をビルドした後、リポジトリ直下から実行します。最初の行で[照明の判定](../tests/subsurface_light_rate.h)と RGB 共有時の[解析球の数値積分](../tests/subsurface_integral.h)を検査します。2行目は粗さ0.1だけを長時間実行し、同じ乱数で倍率 1/3 と 1、0 を比較します。
+
+```powershell
+.\tests\glass_furnace.cmd --sss-light-rate
+cmd /c "cd build && glass_furnace.exe --sss-light-rate-long"
+cmd /c "cd build && glass_furnace.exe --sss-light-rate ID"
+cmd /c "cd build && glass_furnace.exe --sss-light-rate ID 0.25"
+```
+
+後半2行では `ID` をローカルの照明 ID に置き換えます。末尾の非負の数値は指向性ライトの照度倍率で、省略時は1です。出力は法線照度、全天からの平均照度、SNEE の確率に掛ける候補倍率です。画像の描画や本体の設定変更は行いません。[Dragon の画像試験](research/subsurface.md#照明によるsnee実行確率の選択)は別途ローカルで実施しました。
+
+[見える面での比較](research/subsurface.md#見える面と自己遮蔽によるsneeの判定)には、同じ試験用実行ファイルを使います。`ID` は照明、`MODEL` はモデルのローカル ID です。続く数値はカメラのヨー、ピッチ（度）、任意の直射倍率、任意の光の角度（度）です。
+
+```powershell
+cmd /c "cd build && glass_furnace.exe --sss-view-rate ID MODEL 60 -10"
+cmd /c "cd build && glass_furnace.exe --sss-view-rate ID MODEL 75 -22 0.25 85"
+```
+
+光の角度を省くと元の照明を使います。指定時はカメラ側が0°、カメラの右が90°、奥が180°です。試験中のモデルのコピーに Skin 1（粗さ0.1）を一括適用し、正方形の画面で16、32、64、96、192分割を調べます。`hits` は対象の交点数、`incident` と `visible` は面の向きだけの場合と遮蔽も考慮した場合の平均照度です。`multipliers` は同じ順の候補倍率です。結果はコンソールに表示します。
+
+`--sss-view-rate` が調べるのはカメラレイが最初に当たる面です。[逆光での SNEE と参照画像の比較](research/subsurface.md#逆光でのsneeと参照画像の比較)では、別途ローカルで散乱後の出口への寄与も記録しました。入口の照度だけでは、内部を通って別の面から届く光を評価できません。
+
 ### Dragonの散乱回数とノイズ
 
 [経路別の分散](research/subsurface.md#dragonの散乱回数とノイズ)を調べるには、上記の試験用実行ファイルを再ビルドし、ID を指向性ライトが有効な照明に置き換えます。ローカルの Dragon、NumPy、デノイズ比較には OIDN が必要です。
+
+[逆光の追試](research/subsurface.md#逆光での散乱回数と色むら)では、ローカルで最初の媒質内の散乱回数と、出口の先で同一メッシュに再衝突したかを追加で記録しました。[再衝突先の光源別の分解と、再衝突後にも SNEE を使う比較](research/subsurface.md#逆光の再衝突と光源別の寄与)と、[抽出画素の収束](research/subsurface.md#逆光での赤の収束と参照画像)、900×900の[逆光](research/subsurface.md#逆光の900px比較)と[順光](research/subsurface.md#順光の900px比較)の比較、[色比率を固定した OIDN の対照実験](research/subsurface.md#明暗の揺れと緑の比率)、[最初の媒質と再衝突の輝度を分けた対照実験](research/subsurface.md#最初の媒質と再衝突の明暗)、[散乱点を固定して SNEE の接続だけを再試行する比較](research/subsurface.md#散乱点を固定したsneeの比較)、[出口と散乱距離を分けた比較](research/subsurface.md#sneeの出口と散乱距離)、[散乱距離の重点サンプリング](research/subsurface.md#散乱距離の重点サンプリング)の全画面比較はローカルの検証に限ります。アプリで SNEE を有効にした場合、出口からの距離は現在も指数分布で選びます。下記の `--sss-orders` では再衝突分は SSS の残りに含まれます。
 
 ```powershell
 $logs = foreach ($seed in 361000,371000,381000,391000) {
@@ -252,6 +645,24 @@ python tests/subsurface_blotches.py @logs --oidn build/oidn/bin/oidnDenoise.exe 
 ```
 
 [単一散乱の内訳](research/subsurface.md#dragonの単一散乱と内部反射)を調べる場合は、新しい空の出力先を使います。再ビルドした同じ計測で `single-*.bin` に8分類の RGB を記録します。添字は「散乱前の内部反射あり × 4 ＋ 散乱後の内部反射あり × 2 ＋ 出口の2回目以降の微小面 × 1」です。各フラグは0か1。追加の集計は OIDN 不要です。no reflections は添字0と1、eligible は0と4を合算した後に分散を求めます。両者は重複します。shares は各分類と単一散乱、出口直接光、SSS 全体の共分散をそれぞれの総分散で割った百分率です。Omit は単一散乱の分散が最大の1画素を除いた感度検査です。
+
+### Arnoldの粗さとSSSの色むら
+
+[結果](research/subsurface.md#arnoldの粗さとsssの色むら)。[旧比較](research/subsurface.md#dragonとarnoldの色むら)の面法線 Dragon を使い、Standard Surface の `specular_roughness` を0、0.1、0.5、`AA_seed` を1、5300、5301に設定。各組で Beauty（RGBA）と `sss`（RGB）を Box で別々に線形 EXR に出力します。負値を0にして各全画面に単独で OIDN RT CPU HDR を適用し、下記と同じ倍率、Soft Clip、sRGB で表示します。
+
+透かし付き画像のため、下記のモデルマスクのうち上から155行に限ります（11,221画素、17×17の有効窓3,786か所）。背中は左上 (80,127) の16×12画素です。各画像で G−R の空間標準偏差と色差 RMS を計算し、別途、同じ乱数指定の粗さ0との差の絶対値をマスク内の全 RGB で平均します。各値は3組の中央値で比較します。
+
+### GGX境界での1枚の色むら
+
+[測定条件と結果](research/subsurface.md#ggx境界での1枚の色むら)。正方形の線形 Beauty を同じカメラ・露出前・同じ spp で用意します。NPY 形式で各ファイルは上から順に H×W×3 の RGB、マスクは画素中心のレイがモデルに当たる H×W の真偽値です。背景を含めた全画面を使います。Mitsuba の RGB 出力はそのまま、Cycles の32 bit RGB EXR は表示変換せずに読み出します。
+
+```powershell
+$frames = 0..5 | ForEach-Object { "build/frames/beauty-$_.npy" }
+$reference = 6..17 | ForEach-Object { "build/frames/beauty-$_.npy" }
+python tests/subsurface_spatial.py build/frames/mask.npy @frames --reference @reference
+```
+
+参照を用意しない場合は `--reference` 以降を省略します。各画像と、線形で平均した画像を別々に OIDN に通します。主指標は各1枚の表示色で、中心5×5と周囲を含む17×17の平均 a*、b* の差ベクトルの RMS。参照ありの場合は、同じ中心で参照の差ベクトルを引いた後の RMS も出します。系列間の変動は別欄です。288² の場合は旧 Arnold 比較の背中・頭の G−R も量子化前に測ります。
 
 ### Dragonの出口応答の比較
 
@@ -653,6 +1064,15 @@ cmd /c "tests\glass_furnace.cmd --sss-angles"
 
 ## TODO
 
+- [x] [RGB 共有で無散乱透過が消える問題](research/subsurface.md#rgb共有での無散乱透過)を修正し、回帰試験に追加（2026-12-31）。
+- [x] [SSS の試験手順を整理](research/subsurface.md#sssの検証手順の点検)し、未知の試験名を拒否。耳型の照明情報と画素データを同じファイルに保存（2026-12-31）。
+- [x] 耳型の順光と逆光を[広い光源](research/subsurface.md#耳型メッシュの順光と逆光)と[屋外昼光](research/subsurface.md#耳型メッシュの屋外光と色むら)で比較（2026-12-31）。SSS の直接光を分けて色むらを確認。
+- [x] [平板・角柱・丸棒で厚みと照明方向を切り分ける](research/subsurface.md#平板角柱丸棒の透け方)（2026-12-31）。散乱せずに抜けた光を含めて屈折と拡散を比較。
+- [x] [屈折出口の高 spp 参照と256 spp の3方式を比較](research/subsurface.md#屈折出口の高spp比較)（2026-12-31）。順光の Dragon は全体4,096 spp、角の2領域65,536 spp。全画素の収束は未確認。
+- [x] [単一散乱だけ屈折で追う方式を検証](research/subsurface.md#単一散乱だけ屈折する出口)（2026-12-31）。正面逆光の薄板では屈折に近づいたが、順光の角の明暗差と首の色むらに課題が残り、試験専用とした。
+- [x] [拡散出口と RGB 経路共有を SSS の既定に変更](research/subsurface.md#拡散出口の標準採用)（2026-12-30）。屈折モードは比較用に残し、2026-12-31 に初回プレビューにも選択中の設定を反映。
+- [x] 屈折出口の色むらの調査は[屋外昼光の耳型比較](research/subsurface.md#耳型メッシュの屋外光と色むら)で一区切りとした（2026-12-31）。[再衝突後の SNEE](research/subsurface.md#部位と照明を変えた再衝突の比較)は試験専用。内部反射後の寄与を散乱回数別に分けた追加検証は未実施。
+
 - [x] [Arnold と Waltzkin の背景とクロームの鮮明さを比較](research/arnold-sharpness.md)（2026-12-19）。BNS Cafe の Box で背景の平均勾配差は0.2%以内。クロームの細部には差が残る。
 - [x] [Stochastic SSR と Hit Lighting](research/dragon.md#stochastic-ssr-と-hit-lighting) の CPU 検証（2026-12-18）。金の Dragon で交点の直接光を再評価して画面色参照と比較した。
 - [x] [少数レイの静止画比較](research/dragon.md#少数レイでの自己反射)（2026-12-18）。2本×8フレーム相当の蓄積と空間フィルターを評価した。
@@ -674,56 +1094,5 @@ cmd /c "tests\glass_furnace.cmd --sss-angles"
 - [ ] PS5 実機で他の描画処理と共存させ、上記予算とフレーム全体の安定性を確認する。
 - [x] [静的メッシュのラスタ表示と自己影](research/dragon.md#ラスタの自己影)（2026-12-18）。[不透明面の頂点法線](research/dragon.md#頂点法線)、幾何法線、材質スロットをパストレと共有。自己反射をオフにしたラスタの環境反射には[同一メッシュ内の再反射](research/dragon.md#金の自己反射)が含まれない。
 - [x] [金属フレネルの角度比較とラスタの検証](research/metal-fresnel.md)（2026-12-18）。組み込みの金は約74°で青の反射率に最大0.199の差が残る。[軽量近似の候補](research/metal-fresnel.md#軽量近似の調査)も数値比較済み。[本体シェーダーの GPU 比較](research/metal-fresnel.md#本体シェーダーの計測)では Split-Sum、Precomputed 4、Filtered 16・64 を計測。[Dragon の試験](research/metal-fresnel.md#dragon-の試験)は専用の計測コードを使用。既定は Schlick を維持。
+- [ ] 車のクリアコートに付いた微細な洗車傷の反射を検証する。同じ傷の配置で、粗さだけを変える場合と、傷ごとに接線方向を指定する異方性 GGX を比較する。光源や視点を動かしたとき、ハイライトの周囲で弧状に光る傷の分布とちらつきをパストレとラスタで見比べる。
 - [ ] Rough Glass の直接光サンプリングを改善する。Dragon の[固定2分岐の比較](research/dragon.md#固定2分岐の照明と構図による違い)では Eitai の900×900で等時間換算の前景ノイズが約7%減った。ほかの照明で優位を確認できず、初回集積も遅くなるため既定は1本を維持する。[256 spp と OIDN 後の検証](research/dragon.md#固定2分岐の長時間集積とデノイズ)でも、所要時間の中央値が近い条件での表示ノイズ差は約0.5%だった。[EARS](research/dragon.md#最初の内面に限定した-ears)・[適応サンプリング](research/dragon.md#画素単位の適応サンプリング)・[微小面法線の誘導](research/dragon.md#面列を固定した微小面法線の誘導)の検証結果も参照。
-
-### SSSの中央領域比較
-
-[測定結果](research/subsurface.md#dragonの900画素相当での色むら)。glass_furnace を再ビルドし、ID は屋外昼光の照明 ID に置換します。親がリポジトリの空フォルダを使います。
-
-```powershell
-foreach ($seed in 712000,713000) {
-    $dir = New-Item -ItemType Directory "build-crop-$seed" -ErrorAction Stop
-    Push-Location $dir
-    try {
-        foreach ($v in 3,0,1,2) {
-            if ($seed -eq 713000 -and $v -ne 3) { continue }
-            $s = (32,112,16,64)[$v]
-            ..\build\glass_furnace.exe --sss-crop ID dragon 96 $v $s 4 $seed > "mode$v.log"
-            if ($LASTEXITCODE) { throw "Crop failed" }
-        }
-    } finally { Pop-Location }
-}
-python tests/subsurface_crop.py build-crop-712000 --second build-crop-713000 --oidn build/oidn/bin/oidnDenoise.exe --exposure 0.07512059
-```
-
-引数は照明、モデル、中央の幅、方式（RGB共有が下位ビット、SNEE が上位ビット）、spp、系列数、開始種です。集計は96画素幅・4系列用で、露出倍率はログ末尾の値に合わせます。--references を付ける場合は最初のフォルダに ar0.exr〜ar3.exr と cy0.exr〜cy3.exr を用意し、Mitsuba の Bitmap で読みます。どちらも開始種723000、900×900の左上 (402,402) から96×96の露出前リニア Beauty です。生成画像はローカルにのみ保存します。
-### 散乱後の拡散出口
-
-[比較結果](research/subsurface.md#内部反射を残した拡散出口)。前項の方式0〜3に加え、5は散乱後に無条件で拡散出射、7は GGX で透過した場合だけ拡散出射します。どちらも RGB 共有あり、SNEE なし。白色炉は冒頭6行が方式5、続く6行が方式7です。各行は視線余弦、色番号、通常値、比較値、差の推定標準誤差です。
-
-```powershell
-cmd /c "tests\glass_furnace.cmd --sss-exit-furnace"
-if ($LASTEXITCODE) { throw "Exit check failed" }
-foreach ($n in 64,128) {
-    $dir = New-Item -ItemType Directory "build-exit-$n" -ErrorAction Stop
-    Push-Location $dir
-    try {
-        foreach ($v in 3,5,7) {
-            if ($n -eq 128 -and $v -ne 7) { continue }
-            ..\build\glass_furnace.exe --sss-crop ID dragon 96 $v $n 4 712000 > "mode$v.log"
-            if ($LASTEXITCODE) { throw "Crop failed" }
-        }
-    } finally { Pop-Location }
-    python tests/subsurface_crop.py $dir.FullName --oidn build/oidn/bin/oidnDenoise.exe --exposure 0.07512059
-}
-```
-
-### 薄板の逆光試験
-
-[測定結果](research/subsurface.md#薄板の逆光とtyphoon)。組み込み材質だけを使い、HDRI は不要です。
-
-```powershell
-cmd /c "tests\glass_furnace.cmd --sss-exit-slab"
-```
-
-SLAB 行は材質、厚み、方向範囲（rear は背後半球、axial は真後ろ、oblique は斜め）、比較方式、色番号、GGX 平均、比較平均、対応差の推定標準誤差です。変化率は（比較平均 / GGX 平均 − 1）×100 です。

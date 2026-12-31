@@ -2,10 +2,21 @@
 // Exercise the actual CPU sphere integrator without starting the desktop UI.
 #define WALTZKIN_COMPARE_SPHERES
 #include "../src/main.cpp"
+#include <cstdlib>
+#include <cstring>
 #include <random>
 #include <queue>
 
 namespace {
+enum class ExitTest { Physical, Diffuse, DiffuseOnTransmission, DiffuseMultiple };
+
+void setTestExit(ExitTest mode)
+{
+    rgbWalk::exitMode = mode == ExitTest::Physical ? SubsurfaceExit::Refracted : SubsurfaceExit::Diffuse;
+    forceDiffuseExit = mode == ExitTest::Diffuse;
+    diffuseMultipleOnly = mode == ExitTest::DiffuseMultiple;
+}
+
 constexpr int bands = 4;
 constexpr int trials = 1 << 20;
 
@@ -224,7 +235,7 @@ bool checkTintedSheet(EnvironmentLighting& env)
     return true;
 }
 
-Sphere furnaceCube(bool dent = false, float halfDepth=1)
+Sphere furnaceCube(bool dent = false, float halfDepth=1, bool splitSlots=false)
 {
     // The center of the top face approximates a half-space. Record leakage separately.
     const auto path = std::filesystem::temp_directory_path() /
@@ -233,10 +244,13 @@ Sphere furnaceCube(bool dent = false, float halfDepth=1)
         std::ofstream file(path);
         for (float z : {-halfDepth,halfDepth})
             file << "v -1 -1 " << z << "\nv 1 -1 " << z << "\nv 1 1 " << z << "\nv -1 1 " << z << "\n";
+        if (splitSlots) file << "usemtl first\n";
         file << "f 4 3 2 1\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n";
-        if (dent)
-            file << "v 0 0 -0.4\nf 5 6 9\nf 6 7 9\nf 7 8 9\nf 8 5 9\n";
-        else file << "f 5 6 7 8\n";
+        if (dent) {
+            file << "v 0 0 -0.4\nf 5 6 9\nf 6 7 9\n";
+            if (splitSlots) file << "usemtl other\n";
+            file << "f 7 8 9\nf 8 5 9\n";
+        } else file << "f 5 6 7 8\n";
     }
     Sphere cube{{},std::sqrt(2.f+halfDepth*halfDepth),{}};
     cube.mesh = waltzkin::Mesh::load(path,{},cube.radius);
@@ -264,9 +278,11 @@ bool loadUniformSky(EnvironmentLighting& env)
 }
 
 #include "subsurface_cap_audit.h"
+#include "subsurface_channels.h"
 #include "subsurface_cap_flights.h"
 #include "subsurface_images.h"
 #include "subsurface_integral.h"
+#include "subsurface_light_rate.h"
 #include "subsurface_angles.h"
 #include "subsurface_plane.h"
 #include "subsurface_triangle.h"
@@ -274,6 +290,11 @@ bool loadUniformSky(EnvironmentLighting& env)
 #include "subsurface_fold.h"
 #include "subsurface_slope.h"
 #include "subsurface_dragon.h"
+#include "subsurface_profile.h"
+#include "subsurface_slab.h"
+#include "subsurface_shapes.h"
+#include "subsurface_ear.h"
+#include "subsurface_boundary_audit.h"
 
 bool checkMeshSnee(EnvironmentLighting& env,bool cap=false)
 {
@@ -341,55 +362,76 @@ bool checkMeshSnee(EnvironmentLighting& env,bool cap=false)
     return passed;
 }
 
-bool checkRgbWalk(const EnvironmentLighting& env)
+bool loadFurnaceMaterials()
 {
-    for (bool mesh : {false,true}) for (bool absorbing : {false,true}) {
-        Sphere s=mesh ? furnaceCube() : Sphere{{},1,{}};
-        if (mesh && !s.mesh) return false;
-        auto& m=s.material;
-        m.ior=absorbing ? 1.3f : 1.f;
-        m.roughness=.5f;
-        m.meanFreePath=absorbing ? waltzkin::Vec3{.129533679f,.095238095f,.067114094f}
-                                 : waltzkin::Vec3{2,1,.5f};
-        m.scatteringAlbedo=absorbing ? waltzkin::Vec3{.958549223f,.838095238f,.677852349f}
-                                     : waltzkin::Vec3{1,1,1};
-        constexpr int batches=64, samples=4096;
-        double rows[batches][2][6]{};
-        lut::parallel(batches,[&](int b){
-            std::mt19937 seeds(9821+b);
-            const waltzkin::Vec3 n{0,0,1};
-            for (int k=0;k<samples;++k) {
-                const auto seed=seeds();
-                for (int mode=0;mode<2;++mode) {
-                    rgbWalk::enabled=mode!=0;
-                    std::uint32_t rng=seed;
-                    const auto l=traceSurface(env,{},n,n,n,n,s,false,2,rng,false,true,
-                                              MetalScattering::KullaConty);
-                    const auto total=l.sum(allLightingComponents), straight=l.terms[transmissionTerm];
-                    int ch=0;
-                    for (float value:{total.x,total.y,total.z,straight.x,straight.y,straight.z})
-                        rows[b][mode][ch++]+=double(value)/samples;
+    return loadMaterials("../assets/builtin/materials/dielectric.json") &&
+           loadMaterials("../assets/builtin/materials/metal.json") &&
+           loadMaterials("../assets/builtin/materials/glass.json") &&
+           loadMaterials("../assets/builtin/materials/subsurface.json");
+}
+
+#include "subsurface_regression.h"
+
+// Normal incidence on a smooth, thick, isotropically scattering half-space.
+// The reverse path starts at the face center. A unit sky weights every exit
+// equally. Count exits on other faces separately to check the finite domain.
+bool checkSubsurfaceHalfSpace(const EnvironmentLighting& env)
+{
+    auto cube = furnaceCube();
+    if (!cube.mesh) return false;
+    auto& material = cube.material;
+    material.roughness = 0;
+    material.scatteringAlbedo = {.9f,.9f,.9f};
+    constexpr waltzkin::Vec3 n{0,0,1};
+    constexpr int batches = 64, samples = 131072;
+    bool ok = true;
+    struct Case { float ior, extinction; double reference; };
+    // Independent half-space quadrature in subsurface_half_space.py.
+    for (auto test : {Case{1,64,.41494747913}, Case{1.5f,64,.25991856992},
+                      Case{1.5f,128,.25991856992}}) {
+        material.ior = test.ior;
+        const float m = 1/test.extinction;
+        material.meanFreePath = {m,m,m};
+        struct Batch { double front=0, spec=0, sss=0, leak=0; };
+        std::array<Batch,batches> rows{};
+        lut::parallel(batches,[&](int b) {
+            rgbWalk::Scope shared(false);
+            std::mt19937 seeds(624000+b);
+            auto& row = rows[b];
+            for (int i=0; i<samples; ++i) {
+                std::uint32_t rng = seeds();
+                spherePath = {};
+                const auto light = traceSurface(env,{},n,n,n,n,cube,false,2,rng,false,true,
+                                                MetalScattering::KullaConty);
+                const double value = light.sum(allLightingComponents).x;
+                if (spherePath.exitPosition.z < .99999f) {
+                    row.leak += value/samples;
+                } else {
+                    row.front += value/samples;
+                    row.spec += double(light.terms[3].x)/samples;
+                    row.sss += double(light.terms[subsurfaceTerm].x)/samples;
                 }
             }
-            rgbWalk::enabled=false;
         });
-        for (int ch=0;ch<(absorbing?3:6);++ch) {
-            const double reference=ch<3 ? 1. : std::exp(-double(1<<(ch-3)));
-            double base=0,shared=0,mean=0,sq=0;
-            for (const auto& row:rows) {
-                base+=row[0][ch]/batches;
-                shared+=row[1][ch]/batches;
-                const double delta=row[1][ch]-(absorbing ? row[0][ch] : reference);
-                mean+=delta/batches;
-                sq+=delta*delta/batches;
-            }
-            const double se=std::sqrt(std::max(0.,sq-mean*mean)/(batches-1));
-            printf("mesh %d skin %d ch %d base %.6f shared %.6f error %+.6f SE %.6f\n",
-                   mesh,absorbing,ch,base,shared,mean,se);
-            if (!std::isfinite(shared) || std::abs(mean)>5*se+1.e-5) return false;
+        double mean=0, spec=0, sss=0, leak=0, sum=0;
+        for (auto row : rows) {
+            mean += row.front/batches;
+            spec += row.spec/batches;
+            sss += row.sss/batches;
+            leak += row.leak/batches;
         }
+        for (auto row : rows) sum += (row.front-mean)*(row.front-mean);
+        const double se = std::sqrt(sum/(batches*(batches-1)));
+        const double fresnel = std::pow((test.ior-1.)/(test.ior+1.),2);
+        const double specSE = std::sqrt(fresnel*(1-fresnel)/(batches*samples));
+        std::printf("Half-space IOR %.1f extinction %.0f R %.8f SE %.8f spec %.8f "
+                    "SSS %.8f leak %.8g ref %.8f\n",test.ior,test.extinction,mean,
+                    se,spec,sss,leak,test.reference);
+        ok &= se>0 && std::abs(mean-test.reference)<=5*se &&
+              std::abs(spec-fresnel)<=5*specSE && std::abs(mean-spec-sss)<1.e-8 &&
+              leak>=0 && leak<1.e-6;
     }
-    return true;
+    return ok;
 }
 
 bool checkSubsurfaceReflectance(const EnvironmentLighting& env)
@@ -459,29 +501,32 @@ bool checkExitSlab(const EnvironmentLighting& env)
             int index=materialIndex(std::string("subsurface.")+id);
             if (index<0) return false;
             slab.material=materialLibrary[index].value;
-            // Same seed per triplet. Integrate two rear cones and the rear
+            // Same seed per mode. Integrate two rear cones and the rear
             // hemisphere separately, excluding unscattered transmission.
-            using Sample=std::array<waltzkin::Vec3,9>;
+            constexpr ExitTest modes[]={ExitTest::Physical,ExitTest::DiffuseOnTransmission,
+                                        ExitTest::Diffuse,ExitTest::DiffuseMultiple};
+            constexpr int codes[]={0,7,5,9};
+            constexpr int stride=int(std::size(modes));
+            using Sample=std::array<waltzkin::Vec3,3*stride>;
             std::vector<Sample> samples(count);
             renderPixelRanges(count,[&](size_t begin,size_t end) {
                 rgbWalk::Scope shared(true);
-                constexpr ExitTest modes[]={ExitTest::Physical,ExitTest::DiffuseOnTransmission,ExitTest::Diffuse};
-                for (auto i=begin;i<end;++i) for (int m=0;m<3;++m) {
-                    exitTest=modes[m];
+                for (auto i=begin;i<end;++i) for (int m=0;m<stride;++m) {
+                    setTestExit(modes[m]);
                     std::uint32_t rng=0x9e3779b9u*unsigned(i+1);
                     spherePath={};
                     auto s=traceSurface(env,{},{0,0,h},n,n,n,slab,false,2,rng,false,true,
                                         MetalScattering::KullaConty,false,subsurfaceComponent);
                     const auto c=s.terms[subsurfaceTerm];
                     if (spherePath.exit.z<0) samples[i][m]=c;
-                    if (spherePath.exit.z<-.8660254f) samples[i][3+m]=c;
+                    if (spherePath.exit.z<-.8660254f) samples[i][stride+m]=c;
                     if (.8660254f*spherePath.exit.x-.5f*spherePath.exit.z>.8660254f)
-                        samples[i][6+m]=c;
+                        samples[i][2*stride+m]=c;
                 }
-                exitTest=ExitTest::Physical;
+                setTestExit(ExitTest::Physical);
                 return true;
             });
-            for (int k : {0,3,6}) for (int m : {1,2}) for (int j=0;j<3;++j) {
+            for (int k : {0,stride,2*stride}) for (int m=1;m<stride;++m) for (int j=0;j<3;++j) {
                 auto channel=[j](waltzkin::Vec3 c){return double(j==0 ? c.x : j==1 ? c.y : c.z);};
                 double a=0,b=0,sq=0;
                 for (const auto& s:samples) {
@@ -492,7 +537,7 @@ bool checkExitSlab(const EnvironmentLighting& env)
                 const double se=std::sqrt(std::max(0.,sq/count-(a-b)*(a-b))/(count-1));
                 if (!(a>0 && b>0 && std::isfinite(a+b+se))) return false;
                 printf("SLAB %s %.2f %s %d %d %.8g %.8g %.8g\n",id,2*h,
-                       k==0?"rear":k==3?"axial":"oblique",m==1?7:5,j,a,b,se);
+                       k==0?"rear":k==stride?"axial":"oblique",codes[m],j,a,b,se);
             }
             fflush(stdout);
         }
@@ -500,137 +545,9 @@ bool checkExitSlab(const EnvironmentLighting& env)
     return true;
 }
 
-bool checkWalkFurnace(const EnvironmentLighting& env, ExitTest test=ExitTest::Physical)
-{
-    const bool compareExit=test!=ExitTest::Physical;
-    rgbWalk::Scope shared(true);
-    Sphere s{{},1,{}};
-    auto& m=s.material;
-    m.ior=1.3f;
-    m.roughness=.1f;
-    m.meanFreePath={.129533679f,.095238095f,.067114094f};
-    m.scatteringAlbedo={.958549223f,.838095238f,.677852349f};
-    const waltzkin::Vec3 n{0,0,1};
-    constexpr int furnaceSamples=131072;
-    bool ok=true;
-    for (float z:{1.f,.25f}) {
-        double sum[2][3]{},squares[2][3]{};
-        for (int mode=0;mode<2;++mode) {
-            dwivedi::enabled=!compareExit && mode!=0;
-            exitTest=mode ? test : ExitTest::Physical;
-            std::uint32_t rng=817109u+mode;
-            for (int i=0;i<furnaceSamples;++i) {
-                const auto sample=traceSurface(env,{},n,n,n,{std::sqrt(1-z*z),0,z},s,false,2,
-                    rng,false,true,MetalScattering::KullaConty,false,subsurfaceComponent);
-                const auto v=sample.terms[subsurfaceTerm];
-                int j=0;
-                for (double x:{v.x,v.y,v.z}) {
-                    sum[mode][j]+=x;
-                    squares[mode][j++]+=x*x;
-                }
-            }
-        }
-        for (int j=0;j<3;++j) {
-            const double a=sum[0][j]/furnaceSamples,b=sum[1][j]/furnaceSamples;
-            const double se=std::sqrt(((squares[0][j]+squares[1][j])/furnaceSamples-a*a-b*b)/(furnaceSamples-1));
-            printf("FURNACE %.2f %d %.9g %.9g %.9g\n",z,j,a,b,se);
-            ok=ok && a>0 && b>0 && (test==ExitTest::Diffuse ? (a<=1 && b<=1) : std::abs(a-b)<=5*se);
-        }
-    }
-    dwivedi::enabled=false;
-    exitTest=ExitTest::Physical;
-    return ok;
-}
-
-bool checkSubsurface(const EnvironmentLighting& env)
-{
-    auto model = readAssetSet("../assets/builtin/models/spheres.json");
-    if (!model || !selectPreset(*model,"subsurface")) return false;
-    for (const auto& obj : *model->spheres)
-        if (!(obj.material.meanFreePath.x > 0) || obj.material.thinWalled) return false;
-
-    Sphere s{{},1,{}};
-    auto& m = s.material;
-    m.meanFreePath = {1,1,1};
-    m.ior = 1;
-    m.scatteringAlbedo = {1,1,1};
-    const waltzkin::Vec3 n{0,0,1};
-    std::uint32_t rng = 1618;
-    const auto eval = [&](unsigned active) {
-        return traceSurface(env,{},n,n,n,n,s,false,2,rng,false,true,
-                            MetalScattering::KullaConty,false,active);
-    };
-    constexpr int count = 131072;
-    double straight = 0, scattered = 0, isolated = 0;
-    int displaced = 0;
-    for (int i=0; i<count; ++i) {
-        const auto l = eval(allLightingComponents);
-        straight += l.terms[transmissionTerm].x;
-        scattered += l.terms[subsurfaceTerm].x;
-        if (std::abs(l.sum(allLightingComponents).x-1) > 1.e-5f) return false;
-        const auto only = eval(subsurfaceComponent);
-        isolated += only.terms[subsurfaceTerm].x;
-        if (only.terms[transmissionTerm].x != 0) return false;
-
-        auto p=n;
-        waltzkin::Vec3 inward{0,0,-1}, wi=inward, w{1,1,1};
-        unsigned term = transmissionTerm;
-        waltzkin::Vec3 unused{};
-        snee::Segment segment{};
-        if (!walkSubsurface(s,m.meanFreePath.x,p,inward,wi,w,term,allLightingComponents,rng,
-                            0,1,env.direct,{},unused,segment,nullptr) ||
-            std::abs(dot(p,p)-1) > 1.e-5f || dot(inward,wi) >= 0) return false;
-        if (term == subsurfaceTerm && p.x*p.x+p.y*p.y > .01f) ++displaced;
-    }
-    const double expected = std::exp(-2.);
-    std::printf("SSS straight %.6f scattered %.6f isolated %.6f displaced %.6f\n",
-                straight/count,scattered/count,isolated/count,double(displaced)/count);
-    if (!(std::abs(straight/count-expected)<.005 && std::abs(scattered/count+expected-1)<.005 &&
-          std::abs(isolated/count+expected-1)<.005 && displaced > count/2)) return false;
-
-    m.scatteringAlbedo = {1,.5f,0};
-    double green = 0;
-    for (int i=0; i<count; ++i) {
-        const auto rgb = eval(allLightingComponents).terms[subsurfaceTerm];
-        if (!(rgb.x >= rgb.y && rgb.z == 0)) return false;
-        green += rgb.y;
-    }
-    if (!(green>0 && green<scattered)) return false;
-    m = readMaterial(jsonApi::JsonObject::Parse(
-        LR"({"baseColor":[1,1,1],"ior":1,"subsurface":{"meanFreePath":[2,1,0.5]}})"),.5);
-    double rgbStraight[3]{};
-    for (int i=0;i<count;++i) {
-        const auto l = eval(allLightingComponents);
-        const auto v = l.terms[transmissionTerm];
-        const auto total = l.sum(allLightingComponents);
-        for (float e : {total.x,total.y,total.z}) if (!(std::abs(e-1)<1.e-5f)) return false;
-        rgbStraight[0]+=v.x;
-        rgbStraight[1]+=v.y;
-        rgbStraight[2]+=v.z;
-    }
-    std::printf("SSS RGB straight %.6f %.6f %.6f\n",rgbStraight[0]/count,rgbStraight[1]/count,rgbStraight[2]/count);
-    for (int i=0;i<3;++i)
-        if (std::abs(rgbStraight[i]/count-std::exp(-double(1<<i)))>.005) return false;
-    m.ior = 1.4f;
-    m.scatteringAlbedo = {1,1,1};
-    m.meanFreePath = {.25f,.25f,.25f};
-    double sum = 0, squares = 0;
-    for (int i=0; i<count; ++i) {
-        const double energy = eval(allLightingComponents).sum(allLightingComponents).x;
-        sum += energy;
-        squares += energy*energy;
-    }
-    const double mean = sum/count, se = std::sqrt(std::max(0.,squares/count-mean*mean)/count);
-    std::printf("SSS rough furnace %.6f SE %.6f\n",mean,se);
-    return std::abs(mean-1)<.001+5*se && std::abs(mean-1)<.01;
-}
-
 bool checkAbsorption(const EnvironmentLighting& env)
 {
-    if (!loadMaterials("../assets/builtin/materials/dielectric.json") ||
-        !loadMaterials("../assets/builtin/materials/metal.json") ||
-        !loadMaterials("../assets/builtin/materials/glass.json") ||
-        !loadMaterials("../assets/builtin/materials/subsurface.json")) return false;
+    if (!loadFurnaceMaterials()) return false;
     auto model = readAssetSet("../assets/builtin/models/spheres.json");
     if (!model || model->spheres->size() != 12) return false;
     if (model->preset().id != "standard" || model->presets.size() != 5 ||
@@ -752,113 +669,16 @@ bool checkReciprocity(float ior, float rough)
             pass &= compare(air.pairs[i][j], glass.pairs[j][i], i, j);
     return pass;
 }
+
+#include "subsurface_commands.h"
 }
 
 int main(int argc, char** argv)
 {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
-    if (argc==3 && std::string(argv[1])=="--sss-dragon-sweep") return dragonSearch::check(argv[2],dragonSearch::Mode::Sweep) ? 0 : 1;
-    if (argc==3 && std::string(argv[1])=="--sss-dragon-sharp") return dragonSearch::check(argv[2],dragonSearch::Mode::Sharp) ? 0 : 1;
-    if (argc==3 && std::string(argv[1])=="--sss-dragon-outliers") return dragonSearch::check(argv[2],dragonSearch::Mode::Outliers) ? 0 : 1;
-    if (argc==3 && std::string(argv[1])=="--sss-dragon-mixture") return dragonSearch::check(argv[2],dragonSearch::Mode::Mixture) ? 0 : 1;
-    if (argc==3 && std::string(argv[1])=="--sss-dragon-far") return dragonSearch::check(argv[2],dragonSearch::Mode::Far) ? 0 : 1;
-    if (argc==3 && std::string(argv[1])=="--sss-dragon-replay") return dragonSearch::check(argv[2],dragonSearch::Mode::Replay) ? 0 : 1;
-    if (argc==3 && std::string(argv[1])=="--sss-dragon-pixels-repeat") return dragonSearch::check(argv[2],dragonSearch::Mode::PixelsRepeat) ? 0 : 1;
-    if (argc==3 && std::string(argv[1])=="--sss-dragon-pixels") return dragonSearch::check(argv[2],dragonSearch::Mode::Pixels) ? 0 : 1;
-    if (argc==3 && std::string(argv[1])=="--sss-dragon-random") return dragonSearch::check(argv[2],dragonSearch::Mode::Random) ? 0 : 1;
-    if (argc==3 && std::string(argv[1])=="--sss-dragon-coverage-peak") return dragonSearch::check(argv[2],dragonSearch::Mode::CoveragePeak) ? 0 : 1;
-    if (argc==3 && std::string(argv[1])=="--sss-dragon-coverage") return dragonSearch::check(argv[2],dragonSearch::Mode::Coverage) ? 0 : 1;
-    if (argc==3 && std::string(argv[1])=="--sss-dragon-peak") return dragonSearch::check(argv[2],dragonSearch::Mode::Peak) ? 0 : 1;
-    if (argc==3 && std::string(argv[1])=="--sss-dragon-mass") return dragonSearch::check(argv[2],dragonSearch::Mode::Mass) ? 0 : 1;
-    if (argc==3 && std::string(argv[1])=="--sss-dragon-split") return dragonSearch::check(argv[2],dragonSearch::Mode::Split) ? 0 : 1;
-    if (argc==3 && std::string(argv[1])=="--sss-dragon-mis") return dragonSearch::check(argv[2],dragonSearch::Mode::Mis) ? 0 : 1;
-    if (argc==3 && std::string(argv[1])=="--sss-dragon-search") return dragonSearch::check(argv[2]) ? 0 : 1;
-    if (argc==2 && std::string(argv[1])=="--sss-inside") return slopeTest::check(true) ? 0 : 1;
-    if (argc==2 && std::string(argv[1])=="--sss-slope") return slopeTest::check() ? 0 : 1;
-    if (argc==2 && std::string(argv[1])=="--sss-fold") return foldTest::check() ? 0 : 1;
-    if (argc==2 && std::string(argv[1])=="--sss-faces") return faceTest::check() ? 0 : 1;
-    if (argc==2 && std::string(argv[1])=="--sss-triangle") return triangleTest::check() ? 0 : 1;
-    if (argc==2 && std::string(argv[1])=="--sss-plane") return plane::check() ? 0 : 1;
-    if (argc==2 && std::string(argv[1])=="--sss-angles") return integral::angles() ? 0 : 1;
-    if (argc==2 && std::string(argv[1])=="--sss-integral") return integral::check() ? 0 : 1;
-    const std::string command=argc>1 ? argv[1] : "";
-    if (command=="--sss-exit-slab" && argc==2) {
-        EnvironmentLighting white{};
-        return loadUniformSky(white) && checkExitSlab(white) ? 0 : 1;
-    }
-    if (command=="--sss-exit-furnace" && argc==2) {
-        EnvironmentLighting white{};
-        return loadUniformSky(white) && checkWalkFurnace(white,ExitTest::Diffuse) &&
-            checkWalkFurnace(white,ExitTest::DiffuseOnTransmission) ? 0 : 1;
-    }
-    if (command=="--sss-dwivedi" && argc==2) {
-        EnvironmentLighting white{};
-        return dwivedi::check() && loadUniformSky(white) && checkWalkFurnace(white) ? 0 : 1;
-    }
-    if (command=="--sss-dwivedi" && argc==6)
-        return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,false,false,
-            std::strtoul(argv[5],nullptr,10),false,false,false,"dragon",false,false,false,7) ? 0 : 1;
-    const bool seeds=command=="--sss-cap-seeds";
-    if ((command=="--sss-cap-long" || command=="--sss-cap-audit" || command=="--sss-cap-check" || seeds) && argc==5)
-        return compareSubsurfaceImages(argv[2],64,std::atoi(argv[3]),true,false,false,
-            std::strtoul(argv[4],nullptr,10),false,false,false,"dragon",true,false,false,3,true,
-            command=="--sss-cap-audit" || seeds,command=="--sss-cap-check",seeds) ? 0 : 1;
-    if (command=="--sss-cap-flights" && argc==7 && (std::atoi(argv[6])==256 || std::atoi(argv[6])==128))
-        return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,false,false,
-            std::strtoul(argv[5],nullptr,10),false,false,false,"dragon",true,false,false,
-            std::atoi(argv[6])==256 ? 4 : 5) ? 0 : 1;
-    if (command=="--sss-cap-rays" && argc==6)
-        return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,false,false,
-            std::strtoul(argv[5],nullptr,10),false,false,false,"dragon",true,false,false,3,
-            false,false,false,false,true) ? 0 : 1;
-    if (command=="--sss-cap" && argc==7) {
-        const int profile=std::atoi(argv[3]);
-        return profile>=0 && profile<4 && compareSubsurfaceImages(argv[2],std::atoi(argv[4]),std::atoi(argv[5]),
-            true,false,false,std::strtoul(argv[6],nullptr,10),false,false,false,"dragon",true,false,false,profile) ? 0 : 1;
-    }
-    if (command=="--sss-orders" && argc==7)
-        return compareSubsurfaceImages(argv[2],std::atoi(argv[4]),std::atoi(argv[5]),true,false,false,
-                                       std::strtoul(argv[6],nullptr,10),false,false,false,argv[3],true,false,true) ? 0 : 1;
-    if (command=="--sss-boundary" && argc==7)
-        return compareSubsurfaceImages(argv[2],std::atoi(argv[4]),std::atoi(argv[5]),true,false,false,
-                                       std::strtoul(argv[6],nullptr,10),false,false,false,argv[3],false,true) ? 0 : 1;
-    if (command=="--sss-crop" && argc==9) {
-        const int variant=std::atoi(argv[5]), samples=std::atoi(argv[6]);
-        if (variant<0 || (variant>3 && variant!=5 && variant!=7) || samples<16 || samples%16) return 1;
-        return compareSubsurfaceImages(argv[2],900,std::atoi(argv[7]),true,false,false,
-            std::strtoul(argv[8],nullptr,10),false,false,false,argv[3],variant==2 || variant==3,
-            false,false,-1,false,false,false,false,false,std::atoi(argv[4]),variant,samples) ? 0 : 1;
-    }
-    if (command=="--sss-rgb-integral") return integral::checkShared() ? 0 : 1;
-    if ((command=="--sss-rgb-snee" && argc==7) || (command=="--sss-rgb" && (argc==7 || (argc==8 && std::string(argv[7])=="sky-only"))))
-        return compareSubsurfaceImages(argv[2],std::atoi(argv[4]),std::atoi(argv[5]),argc==7,false,false,
-                                       std::strtoul(argv[6],nullptr,10),false,false,false,argv[3],command=="--sss-rgb-snee") ? 0 : 1;
-    if (argc==6 && command=="--sss-deep-pilot")
-        return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,false,true,
-                                       std::strtoul(argv[5],nullptr,10),false,true,true) ? 0 : 1;
-    if ((argc==5 || argc==6) && (command=="--sss-snee" || command=="--sss-rates" || command=="--sss-pilot"))
-        return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,false,true,
-                                       argc==6 ? std::strtoul(argv[5],nullptr,10) : 0,
-                                       command=="--sss-rates",command=="--sss-pilot") ? 0 : 1;
-    if (argc==5 && std::string(argv[1])=="--sss-exit")
-        return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),true,true) ? 0 : 1;
-    if ((argc==5 || (argc==6 && std::string(argv[5])=="sky-only")) && std::string(argv[1])=="--sss-images")
-        return compareSubsurfaceImages(argv[2],std::atoi(argv[3]),std::atoi(argv[4]),argc==5) ? 0 : 1;
+    if (argc>1) return runSubsurfaceTest(argc,argv);
     EnvironmentLighting env{};
     if (!loadUniformSky(env)) return 2;
-    if (command=="--sss-rgb-check") return checkRgbWalk(env) ? 0 : 1;
-    if (command=="--sss-cap-check") return checkMeshSnee(env,true) ? 0 : 1;
-    if (command=="--sss-mesh") return checkMeshSnee(env) ? 0 : 1;
-    if (argc==2 && std::string(argv[1])=="--sss-roulette") return lut::compareRoulette(env) ? 0 : 1;
-    if (argc==2 && std::string(argv[1])=="--sss-high") return lut::high::compareHigh(env) ? 0 : 1;
-    if (argc==2 && std::string(argv[1])=="--sss-lut") {
-        for (unsigned offset : {0u,1000000u,2000000u}) {
-            std::printf("Seed offset %u\n",offset);
-            if (!lut::compare(env,offset,false)) return 1;
-        }
-        std::puts("Finite cube");
-        return lut::compare(env,0,true) ? 0 : 1;
-    }
     if (!checkAbsorption(env)) {
         std::puts("Colored Glass absorption failed");
         return 1;

@@ -15,13 +15,19 @@ def display(x):
 def save_pair(path, images, exposure):
     size = int(np.sqrt(images.shape[2]))
     pair = np.hstack(images[..., :3].mean(axis=0).reshape(2, size, size, 3))
-    pixels = np.rint(display(pair * exposure) * 255).astype(np.uint8)
+    save_rgb(path, pair, exposure)
+
+
+def save_rgb(path, linear, exposure):
+    height, width, channels = linear.shape
+    assert channels == 3
+    pixels = np.rint(display(linear * exposure) * 255).astype(np.uint8)
 
     def chunk(tag, data):
         return (struct.pack(">I", len(data)) + tag + data
                 + struct.pack(">I", zlib.crc32(tag + data)))
 
-    header = struct.pack(">IIBBBBB", size * 2, size, 8, 2, 0, 0, 0)
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     scanlines = b"".join(b"\0" + row.tobytes() for row in pixels)
     path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
                      + chunk(b"IDAT", zlib.compress(scanlines)) + chunk(b"IEND", b""))

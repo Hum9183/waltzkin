@@ -1,4 +1,6 @@
 # セットアップと操作
+### 描画と照明の設定
+
 
 [Waltzkin](../README.md)
 
@@ -54,13 +56,24 @@ HDRIの変換結果、ラスタ用の事前積分済み環境光、BRDF LUTは `
 
 **Renderer → Models** で Spheres、Sheet またはユーザーモデルを選ぶと初期材質が自動適用されます。Spheres は **Materials → Preset** で Standard、Metal、Glass、Colored Glass、Subsurface を切り替えられます。候補が1つのモデルでも Preset 欄は残り、選択中の名前をグレーアウトして表示します。照明は **Lighting** で選びます。起動中はモデルごとに選択中のプリセットを記憶します。材質変更で集積をリセットし、メッシュと BVH は再利用します。12球の既定の **Standard** は白・灰・黒・クローム、**Metal** は金・銀・銅・クロムです。この2種類の粗さは上から 0.1、0.5、0.9 です。Metal の色は実測データから算出しています。
 
-**Spheres → Subsurface** は左から Marble、Apple、Potato、Skin 1、上から粗さ 0.1、0.5、0.9 です。**Debug → Subsurface** で内部散乱した光を、**Transmission** で内部散乱せずに出た光を確認できます。**Inter-object bounces** がオフでも物体内部の散乱は続きます。ラスタでは不透明な代替表示になります。
+**Spheres → Subsurface** は左から Marble、Apple、Potato、Skin 1、上から粗さ 0.1、0.5、0.9 です。**Debug → Subsurface** で内部散乱した光を、**Transmission** で内部散乱せずに出た光を確認できます。**Inter-object bounces** がオフでも物体内部の散乱と、外に出て同じメッシュに再び当たる光の追跡は続きます。色別追跡では[結果に寄与しない再分岐](research/subsurface.md#色別追跡での再衝突)を自動で省きます。ラスタでは不透明な代替表示になります。
 
-**Path Tracing → Subsurface RGB sharing**（実験用、既定オフ）は RGB で散乱位置を共有し、色ごとの重みを補正します。切り替えると再集積します。SNEE と独立に設定できます。[併用試験](research/subsurface.md#rgb経路共有とsneeの統合)では色むらが減りましたが、明暗の粒は残ります。
+### 表面下散乱
 
-**Path Tracing → Subsurface single scattering MIS**（実験用、既定オフ）は、直接見える閉じた粗面の SSS メッシュで最初の体積散乱から指向性ライトの方向に追加の1本を飛ばします。切り替えると再集積します。RGB sharing と SNEE は独立に設定できます。[Dragon の比較](research/subsurface.md#dragonの単一散乱misの本体統合)では低 spp の表示ノイズが増えたため、通常はオフを推奨します。
+**Path Tracing → Subsurface → Exit** で、内部散乱を経た光が物体から出るときの方向を選びます。どちらも内部の Random Walk、入口の屈折、内部反射、無散乱の透過を維持します。カメラ操作直後のプレビューから静止時の集積まで同じ SSS 設定を使います。設定を変えると再集積します。
 
-**Path Tracing → Subsurface SNEE**（既定オフ）は、カメラから直接見える粗面の SSS 解析球と閉じた均質メッシュで、内部散乱から指向性ライトへつながる経路を追加でサンプルします。切り替えると再集積します。1 spp の処理時間が増え、[同じ時間での画質](research/subsurface.md#粗さ別のsnee接続確率)は照明によって変わります。[メッシュでの検証](research/subsurface.md#メッシュへのsnee)には Dragon を使用しました。開いた面や非多様体は対象外です。滑面や指向性ライトのない環境では通常の追跡を続けます。
+- **Diffuse (approx.)** が既定です。透過が決まった時だけ外向きの余弦分布で光を追い、[少ないサンプルでの色むらを抑えます](research/subsurface.md#拡散出口の標準採用)。[逆光](research/subsurface.md#薄板の逆光とtyphoon)では明るさや色が変わり、[順光でも薄い部分と厚い部分の明暗差が弱まる場合](research/subsurface.md#dragonの角の透け方)があります。比較するときは RGB sharing をオンのまま Exit だけを切り替えます。
+- **Refracted (reference)** は比較用です。滑面では屈折方向を、粗面では GGX 境界で求めた方向を保ちます。旧既定を再現するにはこのモードで **RGB sharing**、**Single scattering MIS**、**SNEE** をすべてオフにします。
+
+**RGB sharing**（既定オン）は両モードで RGB の散乱位置を共有し、各色の重みを補正します。[散乱しない色の透過](research/subsurface.md#rgb共有での無散乱透過)も考慮します。オフで色ごとに追跡できます。
+
+**Experimental** は初期状態で閉じています。以下の2項目は屈折専用で、拡散時はチェックを保持したまま無効になります。比較用に[耳型メッシュをローカルで用意する手順](rendering.md#耳型メッシュの透過試験)もあります。
+
+**Single scattering MIS**（実験用、既定オフ）は、直接見える閉じた粗面の SSS メッシュで最初の体積散乱から指向性ライトの方向に追加の1本を飛ばします。切り替えると再集積します。[Dragon の比較](research/subsurface.md#dragonの単一散乱misの本体統合)では低 spp の表示ノイズが増えたため、通常はオフを推奨します。
+
+**SNEE**（既定オフ）は、カメラから直接見える粗面の SSS 解析球と閉じた均質メッシュで、内部散乱から指向性ライトへつながる経路を追加でサンプルします。切り替えると再集積します。1 spp の処理時間が増え、[同じ時間での画質](research/subsurface.md#粗さ別のsnee接続確率)は照明によって変わります。[メッシュでの検証](research/subsurface.md#メッシュへのsnee)には Dragon を使用しました。開いた面や非多様体は対象外です。滑面や指向性ライトのない環境では通常の追跡を続けます。[Dragon の等時間比較](research/subsurface.md#高速化後の等時間比較)は屈折モードでの結果です。
+
+### 薄板ガラス
 
 CPU パストレで **Sheet** を選ぶと、平面に Thin Glass が適用されます。**Materials → Preset** で Thin Glass（無色）と Green Thin Glass（緑）をそれぞれ Roughness 0、0.1、0.25、0.5 から選べます。0 では背景が直進透過し、粗面では表裏で散乱してぼけます。Debug の **Transmission** で透過光を確認できます。反射は **Indirect Specular** に入り、粗面で指向性ライトを直接反射する単一散乱分は **Direct Specular** に入ります。板越しに別の物体を見るには **Inter-object bounces** をオンにしてください。
 
@@ -90,6 +103,7 @@ CPU パストレで **Sheet** を選ぶと、平面に Thin Glass が適用さ�
 
 **Path Tracing → Denoise (OIDN)** は集積完了後、Debug で選択した成分を合成した HDR 画像に CPU で一度だけ適用します。Beauty、単一成分、複数成分、Direct Specular の各項の切り替えに対応します。None では適用しません。切り替え時は集積を再利用し、新しい結果が届くまで未処理画像を表示します。背景は処理後に合成します。
 輝度を定量比較するときはオフにしてください。Eitai で256 spp 描画した[形状と透過の比較](research/dragon.md#形状と透過の比較)では、デノイズ後の前景平均輝度はガラスの Dragon で2.43%、不透明な Dragon で0.42%、同じガラスのメッシュ球で0.23%低下しました。
+[順光と逆光の比較](research/subsurface.md#順光の900px比較)では、明暗の揺れが小さくなっても緑のむらが残りました。[散乱点を固定した比較](research/subsurface.md#散乱点を固定したsneeの比較)では、順光での緑の揺れの大小がデノイズの前後で逆転しました。[出口と散乱距離の比較](research/subsurface.md#sneeの出口と散乱距離)では、棄却率だけでは色の安定性を判断できません。[散乱距離の混合率の比較](research/subsurface.md#散乱距離の混合率)では、順光で緑の揺れが最小の設定と、高 spp 参照との表示色の差が最小の設定が異なりました。色が揺れるときは、[少数の明るい点と広い範囲の色むら](research/subsurface.md#少数の画素と広い範囲の揺れ)を分けて [OIDN の前後](research/subsurface.md#明暗の揺れと緑の比率)を比べてください。[収束の確認](research/subsurface.md#逆光での赤の収束と参照画像)では、全体の平均色に加え、乱数を変えた画像で同じ場所の色が安定するかを見ます。**Inter-object bounces** を切っても、光が[同じメッシュに再び当たる経路](research/subsurface.md#逆光の再衝突と光源別の寄与)は残ります。**Debug** で **Subsurface** と **Specular → Direct** を個別に表示すると、散乱と表面反射のどちらに明るい点が出ているか確認できます。
 入力は表示対象の RGB のみで、Albedo と Normal は使用しません。[Dragon の補助入力](research/dragon.md#oidn-の補助入力)では輪郭のノイズは減りましたが、前景全体の輝度低下はほぼ残りました。[Standard と Metal](research/dragon.md#standard-と-metal-の補助入力)では、事前処理した Albedo と Normal で参照画像との差がわずかに縮まり、描画ごとのばらつきは増えました。
 [通常配分での統計フィルター比較](research/dragon.md#通常配分での統計フィルター)では、900×900の Dragon でガラス・不透明材ともに OIDN の表示ノイズと参照画像との平均絶対差が最小でした。[NFOR の検証](research/dragon.md#nfor-の検証)では OIDN より前景平均輝度の変化が小さい一方、ノイズが多く残りました。統計方式と NFOR は検証用です。
 [Open Image Denoise の Windows x64 パッケージ](https://github.com/RenderKit/oidn/releases)を使う場合は、
@@ -166,17 +180,21 @@ Waltzkinのウィンドウを開いた状態で、リポジトリのルートか
 .\control.ps1 materials reset
 .\control.ps1 metalfresnel approx
 .\control.ps1 metalfresnel exact
+.\control.ps1 sssexit refracted
 .\control.ps1 sssrgb 1
 .\control.ps1 sssrgb 0
 .\control.ps1 ssscap 1
 .\control.ps1 ssscap 0
 .\control.ps1 snee 1
 .\control.ps1 snee 0
+.\control.ps1 sssrgb 1
+.\control.ps1 sssexit diffuse
 .\control.ps1 metalms approx
 .\control.ps1 metalms smith
 .\control.ps1 metalms kulla
 .\control.ps1 section rasterization
 .\control.ps1 section 'rasterization closed'
+.\control.ps1 section 'sss-experimental open'
 .\control.ps1 raster
 .\control.ps1 rasterfresnel belcour
 .\control.ps1 rasterfresnel schlick
@@ -200,6 +218,8 @@ Waltzkinのウィンドウを開いた状態で、リポジトリのルートか
 ```
 
 `mask` は16進数で、`0x01` は Direct Diffuse、`0x02` は Direct Specular、`0x04` は Indirect Diffuse、`0x08` は Indirect Specular、`0x10` は Transmission、`0x20` は Subsurface です。全成分は `0x3F` です。変更はパネルにも反映されます。コマンドは一つずつ実行し、応答を待ちます。
+
+`sssexit` は `diffuse` または `refracted` を指定します。`snee 1` と `ssscap 1` は `refracted` でのみ有効です。`status` の `snee` と `ssscap` は描画に使う値を返します。
 
 `samples` の引数は成分番号と上限を空白で区切った文字列です。成分番号は上の表記順に0〜5で、Transmission は4、Subsurface は5です。上の例では Indirect Diffuse の上限を128 sppに設定します。
 
