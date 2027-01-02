@@ -37,5 +37,5 @@ try {
 
 ## 条件を揃える比較実験
 
-- [表面下散乱の検査と集計](subsurface/)は [試験コマンド一覧](subsurface/subsurface_commands.h)からたどれます。Python の解析には NumPy、実験によっては OIDN や外部の照明とモデルが必要です。
+- [表面下散乱の実験手順](../docs/subsurface-tests.md)には、[試験ごとの引数](subsurface/subsurface_commands.h)と[集計スクリプト](subsurface/)の使用例があります。Python の解析には NumPy、実験によっては OIDN や外部の照明とモデルが必要です。
 - [Dragon の比較](../docs/research/dragon.md)と [GPU の計測](../docs/guide.md#1080p-の比較計測)はローカルのモデルや照明を使います。計測用の入力や出力は Git の管理対象に含めません。
