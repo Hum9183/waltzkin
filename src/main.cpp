@@ -2115,8 +2115,8 @@ waltzkin::Vec3 shadowTransmission(const std::vector<Sphere>& spheres, waltzkin::
 #include "subsurface_rgb.h"
 #include "subsurface_snee.h"
 #ifdef WALTZKIN_SSS_EXIT_TEST
-#include "../tests/subsurface_dwivedi.h"
-#include "../tests/subsurface_probes.h"
+#include "../tests/subsurface/subsurface_dwivedi.h"
+#include "../tests/subsurface/subsurface_probes.h"
 #endif
 #include "subsurface_walk.h"
 

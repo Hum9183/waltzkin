@@ -31,7 +31,7 @@ CPU パストレーサーを、ラスタライズの近似精度を測るため�
 
 - `src/main.cpp`：シーン、CPU側の光輸送、集積、カメラ操作。
 - [src/subsurface_walk.h](../src/subsurface_walk.h) は均質媒質の内部散乱と拡散出口を担当します。[RGB 経路共有](../src/subsurface_rgb.h)と[屈折出口への追加接続](../src/subsurface_snee.h)を使い分けます。ガラスと共通の境界判定は main.cpp にあります。
-- [SSS の回帰試験](../tests/subsurface_regression.h)、[試験コマンド](../tests/subsurface_commands.h)、[出口の計測処理](../tests/subsurface_probes.h)はテスト用です。
+- [SSS の回帰試験](../tests/subsurface/subsurface_regression.h)、[試験コマンド](../tests/subsurface/subsurface_commands.h)、[出口の計測処理](../tests/subsurface/subsurface_probes.h)はテスト用です。
 - `src/brdf.hlsli`：共通BRDFの式。CPU側は `src/brdf.cpp` から読み込みます。
 - `src/mesh.cpp`：静的メッシュの読み込み、BVH の構築、レイとの交差判定。
 - [src/belcour.h](../src/belcour.h) はラスタ用金属フレネルの基底生成と係数計算を担当します。
@@ -120,7 +120,7 @@ CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています�
 .\tests\glass_furnace.cmd --sss-regression
 ```
 
-[既定の出口、無散乱透過率、RGB 共有、白色炉、再衝突時の色別追跡](../tests/subsurface_regression.h)を検査します。終了コード0が合格です。個別の測定には以下の研究用手順を使います。試験名が不明な場合は既定のガラス試験を実行せずエラーを返します。
+[既定の出口、無散乱透過率、RGB 共有、白色炉、再衝突時の色別追跡](../tests/subsurface/subsurface_regression.h)を検査します。終了コード0が合格です。個別の測定には以下の研究用手順を使います。試験名が不明な場合は既定のガラス試験を実行せずエラーを返します。
 
 - [反射率と空間分布](#半無限媒質の照合)・[出口と透過の形状比較](#sssの中央領域比較)
 - [RGB 共有](#rgb共通経路の検査)・[単一散乱 MIS](#単一散乱misの本体比較)・[SNEE](#sneeの検算)
@@ -131,9 +131,9 @@ CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています�
 平滑な境界に光を垂直に当てたときの[総反射率の基準値と測定結果](research/subsurface.md#半無限媒質の垂直入射)を再現します。リポジトリ直下で実行してください。HDRI やユーザーのモデルは不要です。
 
 ```powershell
-python tests/subsurface_half_space.py
+python tests/subsurface/subsurface_half_space.py
 .\tests\glass_furnace.cmd --sss-half-space
-python tests/subsurface_half_space.py --mitsuba
+python tests/subsurface/subsurface_half_space.py --mitsuba
 ```
 
 1. Python と NumPy で散乱の積分方程式を解き、求積点数を変えて基準値を検算します。
@@ -146,7 +146,7 @@ python tests/subsurface_half_space.py --mitsuba
 
 ```powershell
 .\tests\glass_furnace.cmd --sss-profile | Out-File -Encoding ascii build\sss-profile.txt
-python tests/subsurface_profile.py build\sss-profile.txt
+python tests/subsurface/subsurface_profile.py build\sss-profile.txt
 ```
 
 前半で Waltzkin と独立した前方追跡の組ごとの測定値を出力します。後半で数値積分を実行し、距離別の光量、空間周波数応答、単一散乱と多重散乱、始点移動の対照を確認します。0 は前方追跡、32・64・128 は側面までの距離を自由行程で表した値、−128 は128の始点移動縮小試験です。統計的な回帰検査の許容幅は5標準誤差と丸め分です。
@@ -158,7 +158,7 @@ python tests/subsurface_profile.py build\sss-profile.txt
 ```powershell
 .\tests\glass_furnace.cmd --sss-slab | Out-File -Encoding ascii build\sss-slab.txt
 .\build\glass_furnace.exe --sss-slab-repeat | Out-File -Encoding ascii build\sss-slab-repeat.txt
-python tests/subsurface_slab.py build\sss-slab.txt --repeat build\sss-slab-repeat.txt
+python tests/subsurface/subsurface_slab.py build\sss-slab.txt --repeat build\sss-slab-repeat.txt
 ```
 
 モード0は独立した前方追跡、1は通常版、2は始点移動と境界直前の丸め対策に使う半径を1/4にした対照、3は境界での確率的な打ち切りだけを停止した対照です。4は境界番号64、128、256…、体積内の連続散乱のステップ4096、8192…で判定します。3と4でも寄与が小さい場合の打ち切りは有効です。
@@ -173,7 +173,7 @@ python tests/subsurface_slab.py build\sss-slab.txt --repeat build\sss-slab-repea
 $model = '<model-id>'
 $lighting = '<lighting-id>'
 .\tests\glass_furnace.cmd --sss-boundary-audit $model $lighting 900 860000 4 shared
-python tests/subsurface_boundary_audit.py build shared 900 860000 4
+python tests/subsurface/subsurface_boundary_audit.py build shared 900 860000 4
 ```
 
 引数は順にモデル、照明、画像の一辺、開始乱数、組数、追跡方式。以下の3方式では1組につき通常判定と間引きの2枚を生成します。集計には3組以上が必要です。出力先は `build/sss-rr-*` で、同じ方式・サイズ・乱数・判定のファイルは上書きします。900×900で4組につき約778 MBです。
@@ -185,7 +185,7 @@ python tests/subsurface_boundary_audit.py build shared 900 860000 4
 256 spp の保存結果から[明暗と色比率の対照](research/subsurface.md#角の明暗と色比率の対照)を再実行する場合は、次のように OIDN のコマンドライン版を指定します。
 
 ```powershell
-python tests/subsurface_boundary_audit.py build detail 128 890000 8 --oidn build/oidn/bin/oidnDenoise.exe
+python tests/subsurface/subsurface_boundary_audit.py build detail 128 890000 8 --oidn build/oidn/bin/oidnDenoise.exe
 ```
 
 ### 角の経路とSNEE
@@ -195,15 +195,15 @@ python tests/subsurface_boundary_audit.py build detail 128 890000 8 --oidn build
 ```powershell
 .\tests\glass_furnace.cmd --sss-boundary-audit $model $lighting 128 890000 8 paths
 .\tests\glass_furnace.cmd --sss-boundary-audit $model $lighting 128 890000 8 paths-snee
-python tests/subsurface_path_controls.py build 890000 8
-python tests/subsurface_path_controls.py build 890000 8 --mode paths-snee
+python tests/subsurface/subsurface_path_controls.py build 890000 8
+python tests/subsurface/subsurface_path_controls.py build 890000 8 --mode paths-snee
 .\tests\glass_furnace.cmd --sss-boundary-audit $model $lighting 128 894000 128 grid
 .\tests\glass_furnace.cmd --sss-boundary-audit $model $lighting 128 894128 128 grid
-python tests/subsurface_path_controls.py build 890000 8 --mode compare --grid 894000 128 --grid 894128 128
+python tests/subsurface/subsurface_path_controls.py build 890000 8 --mode compare --grid 894000 128 --grid 894128 128
 ```
 
 - `paths` と `paths-snee` は `detail` の通常判定だけを描画し、前景の11成分を `.parts` に記録します。後者だけ最初の媒質の SNEE が有効です。既存の `detail` と完全一致を確認する場合は最初の集計に `--check-detail` を追加します。
-- [集計](../tests/subsurface_path_controls.py)の `fix Y` は指定成分の輝度、`vary Y` はそれ以外の輝度、`fix RGB` は指定成分の RGB を同じ画素の全組平均に固定します。前二者は前景の RGB 比率を保ちます。`--groups "disk multiple" rehit sky` などで対象を絞れます。
+- [集計](../tests/subsurface/subsurface_path_controls.py)の `fix Y` は指定成分の輝度、`vary Y` はそれ以外の輝度、`fix RGB` は指定成分の RGB を同じ画素の全組平均に固定します。前二者は前景の RGB 比率を保ちます。`--groups "disk multiple" rehit sky` などで対象を絞れます。
 - `compare` は両方式を同じ乱数で4〜12組比較し、通常追跡を2組ずつ線形平均してからデノイズする対照も計算します。`grid` と `--grid` は参照誤差を測る場合に使います。16×16点を1組256 spp で両方式とも描画し、デノイズせず線形平均します。ファイル名は `sss-rr-grid-開始乱数-組数.bin`。比較対象と参照の乱数が重なると集計を中止します。
 
 ### 角での再衝突の検査
@@ -212,21 +212,21 @@ python tests/subsurface_path_controls.py build 890000 8 --mode compare --grid 89
 
 ```powershell
 .\tests\glass_furnace.cmd --sss-boundary-audit $model $lighting 128 890000 8 rehit
-python tests/subsurface_rehit.py build 890000 8
+python tests/subsurface/subsurface_rehit.py build 890000 8
 ```
 
-最初の体積散乱を経て同じメッシュに当たり直したときだけ、再衝突先の媒質にも SNEE と対応する MIS を適用します。通常の光路と最初の媒質の乱数は保持します。[記録処理](../tests/subsurface_rehit.h)と[集計](../tests/subsurface_rehit.py)は検証専用です。`.returns` は各画素・最初の散乱回数区分ごとに再衝突先の10成分と MIS 前の2成分を線形 RGB の合計で保存します。
+最初の体積散乱を経て同じメッシュに当たり直したときだけ、再衝突先の媒質にも SNEE と対応する MIS を適用します。通常の光路と最初の媒質の乱数は保持します。[記録処理](../tests/subsurface/subsurface_rehit.h)と[集計](../tests/subsurface/subsurface_rehit.py)は検証専用です。`.returns` は各画素・最初の散乱回数区分ごとに再衝突先の10成分と MIS 前の2成分を線形 RGB の合計で保存します。
 
 処理時間が近い対照を作るには `tail` で次の16 spp を計算します。次の集計には前節の2組の `grid` も必要です。`--groups` で成分別の明るさの対照を追加し、名前を省くと全分類を検査します。
 
 ```powershell
 .\tests\glass_furnace.cmd --sss-boundary-audit $model $lighting 128 890000 8 tail
-python tests/subsurface_rehit.py build 890000 8 --tail --grid 894000 128 --grid 894128 128 --groups
+python tests/subsurface/subsurface_rehit.py build 890000 8 --tail --grid 894000 128 --grid 894128 128 --groups
 ```
 
 ### 再衝突の部位別比較
 
-[部位と照明を変えた比較](research/subsurface.md#部位と照明を変えた再衝突の比較)では、上記と同じ `$model` と `$lighting` を使います。[集計](../tests/subsurface_regions.py)の座標は Dragon 用です。`region` の末尾3引数は900×900内の左上 X、Y と、照明に加えるヨー角です。`region-base` は追加接続を行わない照合用です。異なるモデルや照明で同じ出力名を再利用する場合は、結果を混ぜないよう注意してください。
+[部位と照明を変えた比較](research/subsurface.md#部位と照明を変えた再衝突の比較)では、上記と同じ `$model` と `$lighting` を使います。[集計](../tests/subsurface/subsurface_regions.py)の座標は Dragon 用です。`region` の末尾3引数は900×900内の左上 X、Y と、照明に加えるヨー角です。`region-base` は追加接続を行わない照合用です。異なるモデルや照明で同じ出力名を再利用する場合は、結果を混ぜないよう注意してください。
 
 ```powershell
 .\tests\glass_furnace.cmd --sss-boundary-audit $model $lighting 64 896000 1 region-base 418 418 180
@@ -240,7 +240,7 @@ try {
         }
     }
 } finally { Pop-Location }
-python tests/subsurface_regions.py build 896000 6 --controls
+python tests/subsurface/subsurface_regions.py build 896000 6 --controls
 ```
 
 `--controls` を外すと経路ごとに明るさを固定する対照実験を省略します。前節の128画素の `paths-snee` と `rehit` の各8組があれば、`--context` で同じ画素を64画素幅に切り出し直し、OIDN に与える周囲の範囲を比較できます。
@@ -255,8 +255,8 @@ try {
         if ($LASTEXITCODE) { throw "Pixel failed" }
     }
 } finally { Pop-Location }
-python tests/subsurface_regions.py build 910000 32768 --point 272 243 180 896005
-python tests/subsurface_regions.py build 1000000 65536 --point 272 243 180 896005
+python tests/subsurface/subsurface_regions.py build 910000 32768 --point 272 243 180 896005
+python tests/subsurface/subsurface_regions.py build 1000000 65536 --point 272 243 180 896005
 ```
 
 ### SSSの中央領域比較
@@ -276,7 +276,7 @@ foreach ($seed in 712000,713000) {
         }
     } finally { Pop-Location }
 }
-python tests/subsurface_crop.py build-crop-712000 --second build-crop-713000 --oidn build/oidn/bin/oidnDenoise.exe --exposure 0.07512059
+python tests/subsurface/subsurface_crop.py build-crop-712000 --second build-crop-713000 --oidn build/oidn/bin/oidnDenoise.exe --exposure 0.07512059
 ```
 
 引数は照明、モデル、中央の幅、方式（RGB共有が下位ビット、SNEE が上位ビット）、spp、系列数、開始種です。集計は96画素幅・4系列用で、露出倍率はログ末尾の値に合わせます。--references を付ける場合は最初のフォルダに ar0.exr〜ar3.exr と cy0.exr〜cy3.exr を用意し、Mitsuba の Bitmap で読みます。どちらも開始種723000、900×900の左上 (402,402) から96×96の露出前リニア Beauty です。生成画像はローカルにのみ保存します。
@@ -299,7 +299,7 @@ foreach ($n in 64,128) {
             if ($LASTEXITCODE) { throw "Crop failed" }
         }
     } finally { Pop-Location }
-    python tests/subsurface_crop.py $dir.FullName --oidn build/oidn/bin/oidnDenoise.exe --exposure 0.07512059
+    python tests/subsurface/subsurface_crop.py $dir.FullName --oidn build/oidn/bin/oidnDenoise.exe --exposure 0.07512059
 }
 ```
 
@@ -315,7 +315,7 @@ try {
     .\glass_furnace.exe --sss-boundary-audit $model $lighting 128 0 2 thin 416 184 180
     if ($LASTEXITCODE) { throw "Rotated lighting failed" }
 } finally { Pop-Location }
-python tests/subsurface_thin.py build --oidn build/oidn/bin/oidnDenoise.exe
+python tests/subsurface/subsurface_thin.py build --oidn build/oidn/bin/oidnDenoise.exe
 ```
 
 各系列で屈折・拡散と色別・RGB 共有の4通りを同じ256 spp で記録します。`.clear` は無散乱で環境に直接到達した寄与の RGB 積算値です。集計では256で割り、出口間の一致と `.parts` からの Beauty 再構成を検査します。表示差はこの成分を除いて OIDN と表示変換をやり直し、元の表示から引きます。
@@ -336,7 +336,7 @@ try {
     .\glass_furnace.exe --sss-boundary-audit $model $lighting 288 0 2 exit-frame
     if ($LASTEXITCODE) { throw "Frame render failed" }
 } finally { Pop-Location }
-python tests/subsurface_thin.py build --oidn build/oidn/bin/oidnDenoise.exe --mixed
+python tests/subsurface/subsurface_thin.py build --oidn build/oidn/bin/oidnDenoise.exe --mixed
 ```
 
 `--mixed` は各画像の[輝度分布](research/subsurface.md#出口別の輝度分布とデノイズ)も集計します。`top %` は線形 Y 上位1%の画素が総和に占める割合、`direct in top %` はその上位画素内で最初の媒質からの SSS 直接光が占める割合です。`reduced display` はその直接光を全画素から除外し、残りの成分を合計して OIDN を再実行した表示 Y′ の平均です。
@@ -361,7 +361,7 @@ try {
         if ($LASTEXITCODE) { throw "Horn batch failed" }
     }
 } finally { Pop-Location }
-python tests/subsurface_raw.py build --compare --deep
+python tests/subsurface/subsurface_raw.py build --compare --deep
 ```
 
 `--compare` には前節の `exit-frame`、さらに `--deep` を併用する場合は順光の `thin` と `mixed` が必要です。単独の高 spp 測定では `--compare` を省きます。`--frames 0` で全体を、`--horn 0` で角を省略できます。`--deep` は `raw-horn` と最初の `raw-crop` の共通画素が一致することを検査し、重複を除いて集計します。
@@ -370,7 +370,7 @@ python tests/subsurface_raw.py build --compare --deep
 
 ### 耳型メッシュの透過試験
 
-**通常版で見る場合**　NumPy が使える環境で `python tests/subsurface_ear.py build` を実行し、生成した `build/sss-ear.ply` を `assets/user/meshes/ear.ply` にコピーします。既定のユーザーモデルフォルダなら `assets/user/models/ear.json` に以下を保存し、再起動後に **Renderer → Models → Ear** を選びます。形状は高さ60 mm、既定の192分割です。ファイルはローカルで管理します。
+**通常版で見る場合**　NumPy が使える環境で `python tests/subsurface/subsurface_ear.py build` を実行し、生成した `build/sss-ear.ply` を `assets/user/meshes/ear.ply` にコピーします。既定のユーザーモデルフォルダなら `assets/user/models/ear.json` に以下を保存し、再起動後に **Renderer → Models → Ear** を選びます。形状は高さ60 mm、既定の192分割です。ファイルはローカルで管理します。
 
 ```json
 {
@@ -384,7 +384,7 @@ python tests/subsurface_raw.py build --compare --deep
 **計測する場合**　[結果と限界](research/subsurface.md#耳型メッシュの順光と逆光)。通常ビルド後、以下の試験で正投影を使い、順光と逆光、屈折と拡散をまとめて記録します。引数は正方形の一辺、4の倍数の spp、系列番号です。集計は下記のサイズ・系列専用です。
 
 ```powershell
-python tests/subsurface_ear.py build
+python tests/subsurface/subsurface_ear.py build
 if ($LASTEXITCODE) { throw "Ear generation failed" }
 & .\tests\glass_furnace.cmd --sss-ear 320 256 0
 if ($LASTEXITCODE) { throw "Ear render failed" }
@@ -396,7 +396,7 @@ foreach ($k in 1,2,3) {
     } finally { Pop-Location }
 }
 foreach ($n in 96,384,192) {
-    python tests/subsurface_ear.py build --rings $n
+    python tests/subsurface/subsurface_ear.py build --rings $n
     if ($LASTEXITCODE) { throw "Ear generation failed" }
     Push-Location build
     try {
@@ -404,7 +404,7 @@ foreach ($n in 96,384,192) {
         if ($LASTEXITCODE) { throw "Tessellation check failed" }
     } finally { Pop-Location }
 }
-python tests/subsurface_ear.py build --report build --check-mesh --oidn build/oidn/bin/oidnDenoise.exe
+python tests/subsurface/subsurface_ear.py build --report build --check-mesh --oidn build/oidn/bin/oidnDenoise.exe
 ```
 
 分割数の検査を省く場合は2つ目のループと `--check-mesh` を省きます。`--oidn` とその引数を省くと未処理の PNG のみ保存します。`ear-raw.png` と `ear-oidn.png` は左が拡散、右が屈折、上が順光、下が逆光。`ear-back-layers.png` は既定の逆光を左から Beauty、無散乱で環境まで届く成分、SSS の順に表示します。全て露出倍率3.6、Soft Clip 0.8、sRGB で、背景は比較用の単色です。
@@ -423,7 +423,7 @@ try {
         }
     }
 } finally { Pop-Location }
-python tests/subsurface_ear_daylight.py build --lighting $lighting --report build
+python tests/subsurface/subsurface_ear_daylight.py build --lighting $lighting --report build
 ```
 
 `ear-daylight-256-*` は系列0、`ear-daylight-1024-*` は4系列を線形平均した画像です。左が拡散、右が屈折、上が0°、下が180°。露出は照明設定に従います。`minus-direct-sss` は最初の媒質から指向性ライトへ直接つながる散乱光だけを引いてから OIDN をかけた診断用です。
@@ -472,7 +472,7 @@ VOLUME 行は通常の追跡（normal）と終了確率を使わない対照（r
 
 ```powershell
 cmd /c "tests\glass_furnace.cmd --sss-images ID 480 10 > build\walk.log"
-python tests/subsurface_images.py build/walk.log
+python tests/subsurface/subsurface_images.py build/walk.log
 ```
 
 引数は Lighting ID、正方形の辺長、系列数です。次の描画で同名の `build/walk-系列番号-方式.bin` が上書きされるため、毎回集計します。ログと同じ場所に左右比較の PNG を出力します。集計行は成分、色空間、対象、画素数、通常と候補の RGB 標準偏差、同一 spp 比、等時間換算比、通常と候補の平均 Y、Y の変化率（%）の順です。display の Y は表示 RGB の加重平均です。
@@ -481,7 +481,7 @@ python tests/subsurface_images.py build/walk.log
 
 ```powershell
 cmd /c "tests\glass_furnace.cmd --sss-exit ID 480 10 > build\exit.log"
-python tests/subsurface_exit.py build/exit.log
+python tests/subsurface/subsurface_exit.py build/exit.log
 ```
 
 ログと同じ場所にある `exit-系列番号-0.bin` を集計します。出力 PNG の左は通常の Beauty、右は SSS の出口だけを円盤4方向の平均に置換した Beauty です。計測専用の経路再生と記録を含むため、ログの時間を通常描画の性能比較には使えません。
@@ -496,7 +496,7 @@ python tests/subsurface_exit.py build/exit.log
 
 ```powershell
 cmd /c "tests\glass_furnace.cmd --sss-snee ID 480 12 > build\snee.log"
-python tests/subsurface_snee.py build/snee.log
+python tests/subsurface/subsurface_snee.py build/snee.log
 ```
 
 再実行すると同名の `snee-系列番号-方式.bin` と `delta-系列番号.bin` を上書きします。次の実行前に集計してください。PNG は左が通常、右が SNEE 併用です。`-budget.png` は通常側の系列数を右の2倍にします。Y0、Y1、added、removed は線形 SSS 平均輝度と加減した寄与、diff と SE は対応ありの輝度差と標準誤差です。sd0 と sd1 は線形 SSS の RGB 標準偏差、ratio と equalTime は同一 spp 比と時間換算比です。最後の4列は表示 Beauty の標準偏差で、前半は各32 spp、後半は通常64 spp と SNEE 32 spp です。
@@ -515,7 +515,7 @@ $logs = foreach ($offset in 4100,6100,8100,10100,31100,33100,35100,37100) {
         Join-Path $dir.FullName run.log
     } finally { Pop-Location }
 }
-python tests/subsurface_convergence.py @logs
+python tests/subsurface/subsurface_convergence.py @logs
 ```
 
 同じ解像度・系列数で開始オフセットの重複しない偶数組を渡します。ログには照明 ID と開始オフセットが残らないため、実行時に管理してください。先頭ログの隣に左が通常、右が併用の平均 Beauty を保存します。Y0、Y1、diff、SE、z は露出後の線形 SSS の通常平均、併用平均、対応差、標準誤差、差と標準誤差の比です。half1、half2 は前後半の差。spatialRMS は平均差画像の RMS、spatialZ は前後半の差画像の内積を帰無仮説下の推定標準偏差で割った参考値です。rms0、rms1 は系列間分散から推定した平均画像の画素ごとの標準誤差の RMS、equalTime はその併用対通常比に所要時間比の平方根を掛けた値です。split0、split1 は各方式の前後半の表示 RGB 平均絶対差、displayMAE は全系列平均の方式間の表示 RGB 平均絶対差です。
@@ -526,7 +526,7 @@ python tests/subsurface_convergence.py @logs
 
 ```powershell
 cmd /c "tests\glass_furnace.cmd --sss-rates ID 160 48 51000 > build\rates.log"
-python tests/subsurface_rates.py build/rates.log
+python tests/subsurface/subsurface_rates.py build/rates.log
 ```
 
 出力はログと同じ場所の `rate-系列-設定.bin` と `delta-rate-系列-設定.bin` です。同じ場所で再実行すると上書きします。rates は粗さ0.1、0.5、0.9の順の倍率、sec は32 spp の平均秒数です。group は全体が −1、上から順に0、1、2です。Y0、delta、SE、z、equalTimeY は長時間集積の通常平均、対応差、標準誤差、その比、等時間換算比に相当します。
@@ -539,7 +539,7 @@ python tests/subsurface_rates.py build/rates.log
 
 ```powershell
 cmd /c "tests\glass_furnace.cmd --sss-pilot ID 160 64 111100 > build\pilot.log"
-python tests/subsurface_pilot.py build/pilot.log
+python tests/subsurface/subsurface_pilot.py build/pilot.log
 ```
 
 同じ場所の `pilot-*.bin`、`eval-*.bin` と対応する `delta-*.bin` は次の実行で上書きします。照明を変更する前に集計してください。scaled は分散と時間の積、matched は通常64 spp と併用32 spp の表示分散を比べます。cached は最初の matched 判定を全組に適用します。on は併用を選んだ組数、cost は通常の時間に対する予備計測の割合、budget は予備計測込みの時間比です。displaySD は前節と同じ指標です。deltaY と SE は全系列を同一 spp で比較した線形 SSS の平均輝度差と標準誤差です。
@@ -548,8 +548,8 @@ python tests/subsurface_pilot.py build/pilot.log
 
 ```powershell
 cmd /c "tests\glass_furnace.cmd --sss-pilot uniform-side 128 64 151000 > build\pilot.log"
-python tests/subsurface_pilot.py build/pilot.log
-python tests/subsurface_pilot.py build/pilot.log --stops 2
+python tests/subsurface/subsurface_pilot.py build/pilot.log
+python tests/subsurface/subsurface_pilot.py build/pilot.log --stops 2
 ```
 
 linear は線形 SSS の輝度分散で選ぶ方式です。linearSD は各画素の線形 SSS 輝度の標準偏差の RMS、omit は1組ずつ除いたときの最小・最大です。--stops は表示だけを変更し、線形指標にはログの基準倍率を使います。dense は予備判定後に全有効画素を使って複数の spp で通常と併用の表示ノイズを比較します。
@@ -562,7 +562,7 @@ linear は線形 SSS の輝度分散で選ぶ方式です。linearSD は各画�
 .\tests\glass_furnace.cmd --sss-channels
 ```
 
-[8条件の回帰試験](../tests/subsurface_channels.h)で、再衝突のたびに3色を計算する処理と、親の色だけを追跡する処理に同じ乱数を与えます。6成分、Direct Specular の内訳、処理後の乱数状態を比較します。[検証結果と速度測定](research/subsurface.md#色別追跡での再衝突)も参照してください。
+[8条件の回帰試験](../tests/subsurface/subsurface_channels.h)で、再衝突のたびに3色を計算する処理と、親の色だけを追跡する処理に同じ乱数を与えます。6成分、Direct Specular の内訳、処理後の乱数状態を比較します。[検証結果と速度測定](research/subsurface.md#色別追跡での再衝突)も参照してください。
 
 ### RGB共通経路の検査
 
@@ -571,7 +571,7 @@ linear は線形 SSS の輝度分散で選ぶ方式です。linearSD は各画�
 ```powershell
 .\tests\glass_furnace.cmd --sss-rgb-check
 cmd /c "cd build && glass_furnace.exe --sss-rgb ID spheres 128 16 272000 > rgb-spheres.log"
-python tests/subsurface_rgb.py build/rgb-spheres.log
+python tests/subsurface/subsurface_rgb.py build/rgb-spheres.log
 ```
 
 Dragon はローカルにモデルを登録した場合に実行できます。モデル ID が spheres 以外なら全スロットに subsurface.skin-10 を適用します。引数は照明 ID、モデル ID、正方形の辺長、系列数（集計には4以上）、開始シードのオフセットです。同じモデルの出力は上書きするので条件ごとに別の出力先を使います。作業ディレクトリはリポジトリ直下の子フォルダにしてください。
@@ -579,7 +579,7 @@ Dragon はローカルにモデルを登録した場合に実行できます。�
 ```powershell
 New-Item -ItemType Directory build-rgb-dragon-288
 cmd /c "cd build-rgb-dragon-288 && ..\build\glass_furnace.exe --sss-rgb ID dragon 288 8 274000 > rgb-dragon.log"
-python tests/subsurface_rgb.py build-rgb-dragon-288/rgb-dragon.log build/oidn/bin/oidnDenoise.exe
+python tests/subsurface/subsurface_rgb.py build-rgb-dragon-288/rgb-dragon.log build/oidn/bin/oidnDenoise.exe
 ```
 
 ログ名は rgb-モデルID.log とします。PNG の左は色別、右は共有で背景黒。末尾の実行ファイルを省略すると OIDN 比較を省きます。OIDN 版は指定 spp の最初の組を表示します。64-256 は左64 spp・右256 spp で、実測時間の比は別途確認してください。
@@ -596,7 +596,7 @@ foreach ($seed in 361000,371000,381000,391000) {
         ..\build\glass_furnace.exe --sss-rgb ID dragon 64 64 $seed > rgb-dragon.log
     } finally { Pop-Location }
 }
-python tests/subsurface_rgb_convergence.py build-rgb-high-361000/rgb-dragon.log build-rgb-high-371000/rgb-dragon.log build-rgb-high-381000/rgb-dragon.log build-rgb-high-391000/rgb-dragon.log
+python tests/subsurface/subsurface_rgb_convergence.py build-rgb-high-361000/rgb-dragon.log build-rgb-high-371000/rgb-dragon.log build-rgb-high-381000/rgb-dragon.log build-rgb-high-391000/rgb-dragon.log
 ```
 
 同じ解像度・モデル・照明のログをシードが重複しない順に渡してください。照明 ID とシードの範囲はログから判別できません。12球の試験ではモデルを spheres、解像度を96、開始値を361000、371000、381000、391000、ログ名を rgb-spheres.log に変更します。指向性ライトなしの対照は別フォルダで開始値401000、411000の後に `sky-only` を指定し、この2ログだけで集計します。最初のログと同じフォルダに全系列の線形平均を表示変換した比較 PNG が出ます。表の percent は共通版 / 従来版 − 1 の百分率、omit-one は系列を1組ずつ外したときの範囲です。
@@ -608,8 +608,8 @@ python tests/subsurface_rgb_convergence.py build-rgb-high-361000/rgb-dragon.log 
 ```powershell
 cmd /c "cd build && glass_furnace.exe --sss-rgb-integral"
 cmd /c "cd build && glass_furnace.exe --sss-rgb-snee ID spheres 96 64 361000 > rgb-snee-spheres.log"
-python tests/subsurface_rgb_convergence.py build/rgb-snee-spheres.log
-python tests/subsurface_rgb.py build/rgb-snee-spheres.log
+python tests/subsurface/subsurface_rgb_convergence.py build/rgb-snee-spheres.log
+python tests/subsurface/subsurface_rgb.py build/rgb-snee-spheres.log
 ```
 
 Dragon は `spheres 96` を `dragon 64` に、ログ名を `rgb-snee-dragon.log` に変更します。両方式で SNEE を有効にし、左が色別、右が共有です。通常の画像に加え、出口の指向性ライトの寄与を32 spp の合計で `direct-rgb-snee-*.bin` に保存します。exit direct はこれを平均した値、remaining は線形 SSS からの差し引きです。同名の出力は再実行時に上書きします。
@@ -622,11 +622,11 @@ Dragon は `spheres 96` を `dragon 64` に、ログ名を `rgb-snee-dragon.log`
 .\tests\glass_furnace.cmd --sss-distance
 ```
 
-RGB 経路共有時に、光源側の散乱点までの距離を選ぶ分布だけを切り替えます。従来の指数分布に[等角分布](../tests/subsurface_distance.h)を0・25・50・75%混ぜ、粗さ3段階と RGB の組み合わせを[球内の数値積分](../tests/subsurface_integral.h)と比較します。混合時には重みの総和と平均距離も検査します。[Dragon の全画面比較](research/subsurface.md#散乱距離の混合率)は別途実施したローカル計測です。このコマンドにメッシュや HDRI は不要です。
+RGB 経路共有時に、光源側の散乱点までの距離を選ぶ分布だけを切り替えます。従来の指数分布に[等角分布](../tests/subsurface/subsurface_distance.h)を0・25・50・75%混ぜ、粗さ3段階と RGB の組み合わせを[球内の数値積分](../tests/subsurface/subsurface_integral.h)と比較します。混合時には重みの総和と平均距離も検査します。[Dragon の全画面比較](research/subsurface.md#散乱距離の混合率)は別途実施したローカル計測です。このコマンドにメッシュや HDRI は不要です。
 
 ### SNEEの照明別の確率検査
 
-本体をビルドした後、リポジトリ直下から実行します。最初の行で[照明の判定](../tests/subsurface_light_rate.h)と RGB 共有時の[解析球の数値積分](../tests/subsurface_integral.h)を検査します。2行目は粗さ0.1だけを長時間実行し、同じ乱数で倍率 1/3 と 1、0 を比較します。
+本体をビルドした後、リポジトリ直下から実行します。最初の行で[照明の判定](../tests/subsurface/subsurface_light_rate.h)と RGB 共有時の[解析球の数値積分](../tests/subsurface/subsurface_integral.h)を検査します。2行目は粗さ0.1だけを長時間実行し、同じ乱数で倍率 1/3 と 1、0 を比較します。
 
 ```powershell
 .\tests\glass_furnace.cmd --sss-light-rate
@@ -664,9 +664,9 @@ $logs = foreach ($seed in 361000,371000,381000,391000) {
         (Resolve-Path orders-dragon.log).Path
     } finally { Pop-Location }
 }
-python tests/subsurface_orders.py @logs --oidn build/oidn/bin/oidnDenoise.exe
-python tests/subsurface_single.py @logs
-python tests/subsurface_blotches.py @logs --oidn build/oidn/bin/oidnDenoise.exe
+python tests/subsurface/subsurface_orders.py @logs --oidn build/oidn/bin/oidnDenoise.exe
+python tests/subsurface/subsurface_single.py @logs
+python tests/subsurface/subsurface_blotches.py @logs --oidn build/oidn/bin/oidnDenoise.exe
 ```
 
 RGB 共有と SNEE を有効にして測定します。ログは同じモデル・照明・解像度・系列数、異なるシード範囲で揃えます。OIDN がない場合は `--oidn` とその引数を省きます。画像と出口直接光に加え、`classes-*.bin` に通常側の単一散乱・連続散乱・その他、追加接続、通常側からの減算分を画素ごとに RGB で記録します。off reconstructed は連続散乱の追加接続を減算分と入れ替えた値です。shares は順に単一、連続、その他、SSS 全体の集計ではさらに残りの成分を表します。fixed は −1 が元画像、0〜3 がその順の成分だけ系列平均に固定した Beauty です。
@@ -674,8 +674,8 @@ RGB 共有と SNEE を有効にして測定します。ログは同じモデル�
 [色むらの広がり](research/subsurface.md#色むらの広がりと緑の比率)の集計には OIDN が必要です。各ログは8の倍数の系列数で合計16系列以上を用意します。7×7の内部領域が必要です。G-R と g% は1、3、5、7画素幅の順です。追加比較は上の @logs を開始種順に保ち、後述の boundary ログを同じ開始種順に先頭から渡します。条件と開始種は手動で揃えてください。各 boundary の系列数は対応する orders 以下にします。
 
 ```powershell
-python tests/subsurface_blotches.py @logs --oidn build/oidn/bin/oidnDenoise.exe --boundary build/boundary-dragon.log build-boundary-371000/boundary-dragon.log
-python tests/subsurface_blotches.py @logs --oidn build/oidn/bin/oidnDenoise.exe --scales 0.07512059 1 10
+python tests/subsurface/subsurface_blotches.py @logs --oidn build/oidn/bin/oidnDenoise.exe --boundary build/boundary-dragon.log build-boundary-371000/boundary-dragon.log
+python tests/subsurface/subsurface_blotches.py @logs --oidn build/oidn/bin/oidnDenoise.exe --scales 0.07512059 1 10
 ```
 
 [単一散乱の内訳](research/subsurface.md#dragonの単一散乱と内部反射)を調べる場合は、新しい空の出力先を使います。再ビルドした同じ計測で `single-*.bin` に8分類の RGB を記録します。添字は「散乱前の内部反射あり × 4 ＋ 散乱後の内部反射あり × 2 ＋ 出口の2回目以降の微小面 × 1」です。各フラグは0か1。追加の集計は OIDN 不要です。no reflections は添字0と1、eligible は0と4を合算した後に分散を求めます。両者は重複します。shares は各分類と単一散乱、出口直接光、SSS 全体の共分散をそれぞれの総分散で割った百分率です。Omit は単一散乱の分散が最大の1画素を除いた感度検査です。
@@ -693,7 +693,7 @@ python tests/subsurface_blotches.py @logs --oidn build/oidn/bin/oidnDenoise.exe 
 ```powershell
 $frames = 0..5 | ForEach-Object { "build/frames/beauty-$_.npy" }
 $reference = 6..17 | ForEach-Object { "build/frames/beauty-$_.npy" }
-python tests/subsurface_spatial.py build/frames/mask.npy @frames --reference @reference
+python tests/subsurface/subsurface_spatial.py build/frames/mask.npy @frames --reference @reference
 ```
 
 参照を用意しない場合は `--reference` 以降を省略します。各画像と、線形で平均した画像を別々に OIDN に通します。主指標は各1枚の表示色で、中心5×5と周囲を含む17×17の平均 a*、b* の差ベクトルの RMS。参照ありの場合は、同じ中心で参照の差ベクトルを引いた後の RMS も出します。系列間の変動は別欄です。288² の場合は旧 Arnold 比較の背中・頭の G−R も量子化前に測ります。
@@ -704,7 +704,7 @@ python tests/subsurface_spatial.py build/frames/mask.npy @frames --reference @re
 
 ```powershell
 cmd /c "cd build && glass_furnace.exe --sss-boundary ID dragon 64 32 361000 > boundary-dragon.log"
-python tests/subsurface_boundary.py build/boundary-dragon.log
+python tests/subsurface/subsurface_boundary.py build/boundary-dragon.log
 ```
 
 開始値を371000に変えて再測定する前に集計してください。同名のバイナリを上書きします。各ファイルの先頭は通常の RGB 比較の画像、後半は同じ経路の初回出口で記録した屈折と拡散の直接光 RGB の合計です。どちらも SNEE は無効です。
@@ -714,9 +714,9 @@ python tests/subsurface_boundary.py build/boundary-dragon.log
 [表示比較](research/subsurface.md#初回出口の直接光と表示の色むら)には前項の boundary-dragon.log と同じ場所にあるバイナリを使います。開始種ごとに別フォルダで実行してください。
 
 ```powershell
-python tests/subsurface_exit_display.py build/boundary-dragon.log --oidn build/oidn/bin/oidnDenoise.exe
-python tests/subsurface_exit_display.py build/boundary-dragon.log --oidn build/oidn/bin/oidnDenoise.exe --split
-python tests/subsurface_exit_display.py build/boundary-dragon.log --oidn build/oidn/bin/oidnDenoise.exe --split --group 8
+python tests/subsurface/subsurface_exit_display.py build/boundary-dragon.log --oidn build/oidn/bin/oidnDenoise.exe
+python tests/subsurface/subsurface_exit_display.py build/boundary-dragon.log --oidn build/oidn/bin/oidnDenoise.exe --split
+python tests/subsurface/subsurface_exit_display.py build/boundary-dragon.log --oidn build/oidn/bin/oidnDenoise.exe --split --group 8
 ```
 
 GGX は元の Beauty、omit は初回出口の直接光を除いた診断、diffuse は同じ寄与を拡散で置換した診断です。--split は置換の代わりに元の寄与と残りを別々にデノイズして線形加算します。--group は線形平均する32 spp 画像の枚数です。
@@ -736,7 +736,7 @@ foreach ($seed in 361000,371000) {
         if ($LASTEXITCODE) { throw "Render failed" }
     } finally { Pop-Location }
 }
-python tests/subsurface_dwivedi.py build-dw-361000/cap7.log build-dw-371000/cap7.log --oidn build/oidn/bin/oidnDenoise.exe
+python tests/subsurface/subsurface_dwivedi.py build-dw-361000/cap7.log build-dw-371000/cap7.log --oidn build/oidn/bin/oidnDenoise.exe
 ```
 
 引数なしの検算で SPHERE は位置、項目、独立積分、推定値、標準誤差の順です。項目は RGB ごとに境界到達、衝突、境界到達方向の余弦の一次モーメントです。FURNACE は視線余弦、色番号、通常、誘導、差の標準誤差です。画像集計は64系列を使い、--oidn を省くとデノイズ前のみを比較します。
@@ -755,7 +755,7 @@ $logs = foreach ($seed in 361000,371000,381000,391000,401000,411000,421000,43100
         (Resolve-Path rgb-snee-dragon.log).Path
     } finally { Pop-Location }
 }
-python tests/subsurface_rgb_convergence.py @logs
+python tests/subsurface/subsurface_rgb_convergence.py @logs
 ```
 
 系列順にログを渡します。各時点の平均に全系列共通の画素を使います。block は各ログ単独、excluding first log は最初のログを除いた集計です。paired bootstrap は32 spp の画像対を単位に復元抽出し、共有平均 / 色別平均 − 1 の百分率の2.5、97.5パーセンタイルを出します。各項目20,000回、乱数シード71391。omit-log はログを1つずつ除いた相対差の範囲です。
@@ -778,7 +778,7 @@ foreach ($seed in 151000,201000,301000) {
         }
     } finally { Pop-Location }
 }
-python tests/subsurface_reference.py "build-$id-151000" "build-$id-201000" "build-$id-301000" --deep
+python tests/subsurface/subsurface_reference.py "build-$id-151000" "build-$id-201000" "build-$id-301000" --deep
 ```
 
 集計は64系列、倍率0.25専用です。引数は評価、参照A、参照Bの順です。ログに照明名とシードは含まれないため実行時に管理します。mode 0 は通常、1 は併用。2列の誤差は左が通常参照、右が併用参照です。--deep を省略すると追加の予備データは不要です。--stops で表示露出のオフセットを複数指定できます（既定 0 2）。
@@ -874,11 +874,11 @@ BLOCK は地点番号（行×10＋列）、粗さ、方式（0 通常、1 併用
 ```bat
 cmd /c "tests\glass_furnace.cmd --sss-dragon-coverage ID > build\grid.log"
 cmd /c "tests\glass_furnace.cmd --sss-dragon-coverage-peak ID > build\grid-peak.log"
-python tests/subsurface_dragon_coverage.py build/grid.log
-python tests/subsurface_dragon_coverage.py build/grid-peak.log
+python tests/subsurface/subsurface_dragon_coverage.py build/grid.log
+python tests/subsurface/subsurface_dragon_coverage.py build/grid-peak.log
 ```
 
-[集計](../tests/subsurface_dragon_coverage.py)の score は各ログ内の128 / 16を100とする等時間換算分散合計です。wins は改善地点数、median_ratio と worst_ratio は地点別の倍率の中央値と最大値。1地点を除いて最小の組み合わせが変われば、その地点と新しい組み合わせを表示します。補正の有無で基準が変わるため、ログ間の比較には換算分散の合計そのものを使います。
+[集計](../tests/subsurface/subsurface_dragon_coverage.py)の score は各ログ内の128 / 16を100とする等時間換算分散合計です。wins は改善地点数、median_ratio と worst_ratio は地点別の倍率の中央値と最大値。1地点を除いて最小の組み合わせが変われば、その地点と新しい組み合わせを表示します。補正の有無で基準が変わるため、ログ間の比較には換算分散の合計そのものを使います。
 
 ### Dragonのランダム散乱点試験
 
@@ -886,12 +886,12 @@ python tests/subsurface_dragon_coverage.py build/grid-peak.log
 
 ```bat
 cmd /c "tests\glass_furnace.cmd --sss-dragon-random ID > build\flights.log"
-python tests/subsurface_dragon_random.py build/flights.log
+python tests/subsurface/subsurface_dragon_random.py build/flights.log
 ```
 
 FLIGHT は系列、地点番号、抽選番号、散乱点 XYZ、平均自由行程単位の飛行距離、細・粗積分の平均。RISK は系列、地点番号、方式（0 通常追跡、1 従来128 / 16、2 384 / 64、3 384 / 64部分補正）、細・粗積分の分散、中央値時間（µs）、標本平均・分散、候補外二次モーメント。BATCH は系列、入射レイ数、命中数、透過数、出口なし・内外判定不一致の件数、採用数です。
 
-[集計](../tests/subsurface_dragon_random.py)の fixed_score は各点の分散×時間の平均、mixed_score は地点間分散を加えた分散×平均時間です。wins_vs_128 は fixed_score の地点別比較です。どちらも低いほど効率が良く、入口の費用は除いています。Break-even shared cost は通常と部分補正の mixed_score が並ぶ共通費用の試算です。
+[集計](../tests/subsurface/subsurface_dragon_random.py)の fixed_score は各点の分散×時間の平均、mixed_score は地点間分散を加えた分散×平均時間です。wins_vs_128 は fixed_score の地点別比較です。どちらも低いほど効率が良く、入口の費用は除いています。Break-even shared cost は通常と部分補正の mixed_score が並ぶ共通費用の試算です。
 
 ### Dragonの画素別等時間試験
 
@@ -900,10 +900,10 @@ FLIGHT は系列、地点番号、抽選番号、散乱点 XYZ、平均自由行
 ```bat
 cmd /c "tests\glass_furnace.cmd --sss-dragon-pixels ID > build\pixels-a.log"
 cmd /c "tests\glass_furnace.cmd --sss-dragon-pixels-repeat ID > build\pixels-b.log"
-python tests/subsurface_dragon_pixels.py build/pixels-a.log build/pixels-b.log
+python tests/subsurface/subsurface_dragon_pixels.py build/pixels-a.log build/pixels-b.log
 ```
 
-[集計](../tests/subsurface_dragon_pixels.py)には1組だけでも指定できます。PIXEL は画素 XY、区間番号（−1 は1,024試行固定）、方式（0 通常、1 従来128 / 16、2 部分補正384 / 64）、試行数、初回散乱数、実時間 µs、平均と標本分散です。timed_var は画素ごとの区間平均の標本分散を全画素で平均した値、fixed_var_us は固定試行での画素ごとの分散×1試行時間を平均した値です。
+[集計](../tests/subsurface/subsurface_dragon_pixels.py)には1組だけでも指定できます。PIXEL は画素 XY、区間番号（−1 は1,024試行固定）、方式（0 通常、1 従来128 / 16、2 部分補正384 / 64）、試行数、初回散乱数、実時間 µs、平均と標本分散です。timed_var は画素ごとの区間平均の標本分散を全画素で平均した値、fixed_var_us は固定試行での画素ごとの分散×1試行時間を平均した値です。
 
 `tests\glass_furnace.cmd --sss-dragon-replay ID` は2組目の画素 (521, 732)、区間3、方式2の先頭37試行を時間制限なしで再生します。REPLAY は寄与1以上の試行番号（0始まり）、通常側と接続側の値、通常側の命中面 ID、通常側の重み、探索面数、訪問順と上位128件内の順位（0 は該当なし）。PREFIX は37試行の平均と分散です。同じモデル、照明、乱数列での診断用です。
 
@@ -914,7 +914,7 @@ python tests/subsurface_dragon_pixels.py build/pixels-a.log build/pixels-b.log
 ```bat
 cmd /c "tests\glass_furnace.cmd --sss-dragon-replay ID > build\replay.log"
 cmd /c "tests\glass_furnace.cmd --sss-dragon-far ID > build\cap.log"
-python tests/subsurface_dragon_pixels.py --far build/cap.log
+python tests/subsurface/subsurface_dragon_pixels.py --far build/cap.log
 ```
 
 再生の DISTANCE は面 ID、全探索した場合の訪問順、距離、平均自由行程を単位とした距離、内部方向と光源方向の内積、面法線と光源方向の内積。CAP は幅、方向 PDF、通常側の重み、重み付き寄与。CHECK_CAP は方式、面積積分の平均、標本平均、標準誤差で、差が6標準誤差＋基準の0.5%を超えると失敗します。
@@ -926,7 +926,7 @@ python tests/subsurface_dragon_pixels.py --far build/cap.log
 ```bat
 cmd /c "tests\glass_furnace.cmd --sss-dragon-sweep ID > build\sweep.log"
 cmd /c "tests\glass_furnace.cmd --sss-dragon-sharp ID > build\sharp.log"
-python tests/subsurface_dragon_sweep.py build/sweep.log build/sharp.log
+python tests/subsurface/subsurface_dragon_sweep.py build/sweep.log build/sharp.log
 ```
 
 SWEEP は粗さ、照明番号（水平回転90°単位）、画素番号、組、方式、試行数、時間 µs、平均、分散です。組 −1 は256試行固定、0〜15は各3 ms。方式は0 通常、1 範囲内一様、2 GGX 幅＝粗さ²、3 GGX 幅0.25。SHARP は粗さ0.1で照明番号、画素番号、組、方式、平均、分散を記録します。各組4,096試行固定です。等時間の実測だけを集計する場合は第2ログを省略できます。
@@ -943,7 +943,7 @@ PEAK は照明番号、画素 X・Y、最大試行番号、標本分散、最大
 
 ```bat
 cmd /c "tests\glass_furnace.cmd --sss-dragon-mixture ID > build\mixture.log"
-python tests/subsurface_dragon_mixture.py build/mixture.log
+python tests/subsurface/subsurface_dragon_mixture.py build/mixture.log
 ```
 
 MOMENT は照明番号、幅0.01の選択確率、固定点での条件付き分散です。FIXED は5%混合を検算します。COST と MIX は照明番号、画素番号、組、選択確率、1試行の時間 µs、平均、標本分散です。集計は直列の COST の時間と並列の MIX の分散を使います。cost_ratio% は分散×時間の合計の幅0.25単独比です。
@@ -960,7 +960,7 @@ try {
         .\glass_furnace.exe --sss-cap ID $i 96 8 653700 > "cap$i.log"
         if ($LASTEXITCODE) { throw "Image comparison failed" }
     }
-    python ..\tests\subsurface_cap.py --oidn oidn/bin/oidnDenoise.exe cap0.log cap1.log cap2.log cap3.log
+    python ..\tests\subsurface\subsurface_cap.py --oidn oidn/bin/oidnDenoise.exe cap0.log cap1.log cap2.log cap3.log
 } finally { Pop-Location }
 ```
 
@@ -971,13 +971,13 @@ try {
 [表示範囲別の分解](research/subsurface.md#単一散乱misの表示分散の逆転)は前節のログ、cap-*.bin、direct-cap-*.bin を使います。後半の再測定は上書きを避けるため別の空の作業フォルダで実行してください。ID は前節と同じ照明です。
 
 ```powershell
-python tests/subsurface_cap_range.py --oidn build/oidn/bin/oidnDenoise.exe build/cap0.log build/cap1.log build/cap2.log build/cap3.log
+python tests/subsurface/subsurface_cap_range.py --oidn build/oidn/bin/oidnDenoise.exe build/cap0.log build/cap1.log build/cap2.log build/cap3.log
 New-Item -ItemType Directory build-cap-pool -ErrorAction Stop
 Push-Location build-cap-pool
 try {
     ..\build\glass_furnace.exe --sss-cap ID 3 64 64 853102 > cap3.log
     if ($LASTEXITCODE) { throw "Image comparison failed" }
-    python ..\tests\subsurface_cap_range.py cap3.log
+    python ..\tests\subsurface\subsurface_cap_range.py cap3.log
 } finally { Pop-Location }
 ```
 
@@ -996,7 +996,7 @@ foreach ($seed in 905000,906000) {
         if ($LASTEXITCODE) { throw "Reference render failed" }
     } finally { Pop-Location }
 }
-python tests/subsurface_cap_reference.py --oidn build/oidn/bin/oidnDenoise.exe build-cap-pool/cap3.log build-cap-905000/cap3.log build-cap-906000/cap3.log
+python tests/subsurface/subsurface_cap_reference.py --oidn build/oidn/bin/oidnDenoise.exe build-cap-pool/cap3.log build-cap-905000/cap3.log build-cap-906000/cap3.log
 ```
 
 最初が評価ログ、次の2つが参照ログです。--oidn を省略するとデノイズ前だけを比較します。各2列の順序は単一散乱 MIS オフ、オン。delta MSE はオンからオフを引いた値です。alternate deltas は参照を各半分、オフだけ、オンだけに変更した場合の差です。
@@ -1007,7 +1007,7 @@ python tests/subsurface_cap_reference.py --oidn build/oidn/bin/oidnDenoise.exe b
 
 ```powershell
 cmd /c "tests\glass_furnace.cmd --sss-cap-long ID 64 1150000 > build\long.log"
-python tests/subsurface_cap_long.py build/long.log --evaluation build-cap-pool/cap3.log
+python tests/subsurface/subsurface_cap_long.py build/long.log --evaluation build-cap-pool/cap3.log
 ```
 
 ID の後は系列数（偶数4〜64）と開始種。1系列は画素ごとに32 spp×512組です。long-cap-*.bin と direct-long-cap-*.bin は再実行で上書きされるため、複数回実行する場合はログと一緒に別フォルダに保管します。解析はオフ、オンの順で、差はオンからオフを引きます。評価ログは開始種の範囲が重ならない64系列を使います。
@@ -1019,7 +1019,7 @@ ID の後は系列数（偶数4〜64）と開始種。1系列は画素ごとに3
 ```powershell
 cmd /c "tests\glass_furnace.cmd --sss-cap-audit ID 64 1150000 > build\audit.log"
 cmd /c "tests\glass_furnace.cmd --sss-cap-check ID 64 1150000 > build\audit-full.log"
-python tests/subsurface_cap_audit.py build/audit.log build/audit-full.log --paired build/long.log
+python tests/subsurface/subsurface_cap_audit.py build/audit.log build/audit-full.log --paired build/long.log
 ```
 
 最初のコマンドが build に audit-*.bin を生成します。2番目は同じファイルを読み、出口の積分と通常経路の再抽選を行います。ファイル名には照明や材質を含まないので、条件を変えたら最初から実行します。対象は Dragon 単体、Skin 1、提案幅0.25、RGB 共有、SNEE 有効です。出力の added と removed は正の輝度量で、net はその差です。
@@ -1030,7 +1030,7 @@ python tests/subsurface_cap_audit.py build/audit.log build/audit-full.log --pair
 
 ```powershell
 cmd /c "tests\glass_furnace.cmd --sss-cap-seeds ID 64 4000000 > build\seed-32.log"
-python tests/subsurface_cap_seeds.py build/seed-32.log
+python tests/subsurface/subsurface_cap_seeds.py build/seed-32.log
 ```
 
 各開始種で64系列を実行し、系列ごとに初回散乱点の出口の乱数状態をそのまま使う場合（original）、点の間で並べ替える場合（shuffled）、新しく生成する場合（fresh）を比較します。added は追加接続、integral は一様立体角による別推定です。集計には NumPy が必要です。
@@ -1041,7 +1041,7 @@ python tests/subsurface_cap_seeds.py build/seed-32.log
 
 ```powershell
 cmd /c "tests\glass_furnace.cmd --sss-cap-rays ID 64 64 853102 > build\cap-rays.log"
-python tests/subsurface_cap_rays.py build/cap-rays.log build-cap-pool/cap3.log build-cap-905000/cap3.log build-cap-906000/cap3.log --oidn build/oidn/bin/oidnDenoise.exe
+python tests/subsurface/subsurface_cap_rays.py build/cap-rays.log build-cap-pool/cap3.log build-cap-905000/cap3.log build-cap-906000/cap3.log --oidn build/oidn/bin/oidnDenoise.exe
 ```
 
 cap-rays-*.bin はログと同じ場所に置きます。1本目の追加寄与と、2本目から4、16、64本目までの累計を保存します。mix は追加接続1本の MIS オンとオフを線形空間で混合し、数字はオンの比率です。--oidn を省略するとデノイズ前のみを集計します。
@@ -1055,7 +1055,7 @@ cmd /c "tests\glass_furnace.cmd --sss-cap-flights ID 64 64 7230000 256 > build\f
 cmd /c "cd build && glass_furnace.exe --sss-cap-flights ID 64 32 7220000 128 > flight-722.log"
 New-Item -ItemType Directory build-flight-base -ErrorAction Stop
 cmd /c "cd build-flight-base && ..\build\glass_furnace.exe --sss-cap ID 3 64 16 853102 > cap3.log"
-python tests/subsurface_cap_flights.py build-cap-pool/cap3.log build-cap-905000/cap3.log build-cap-906000/cap3.log build-flight-base/cap3.log build build/flight-723.log build/flight-722.log --oidn build/oidn/bin/oidnDenoise.exe
+python tests/subsurface/subsurface_cap_flights.py build-cap-pool/cap3.log build-cap-905000/cap3.log build-cap-906000/cap3.log build-flight-base/cap3.log build build/flight-723.log build/flight-722.log --oidn build/oidn/bin/oidnDenoise.exe
 ```
 
 追加試験の引数は照明、正方形の一辺、系列数、開始種、追加試行数です。各系列の flight-*.bin とログを同じフォルダに置きます。時間の比はマシンに依存します。集計の秒数を確認してください。

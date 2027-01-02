@@ -1,7 +1,7 @@
 // Top-down subdivision for a closed homogeneous sphere or triangle mesh.
 // Koerner et al. (2016), sections 4-5. The terminal event is one GGX facet.
 #ifdef WALTZKIN_SSS_EXIT_TEST
-#include "../tests/subsurface_distance.h"
+#include "../tests/subsurface/subsurface_distance.h"
 #endif
 
 namespace snee {

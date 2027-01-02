@@ -258,9 +258,9 @@ Sphere furnaceCube(bool dent = false, float halfDepth=1, bool splitSlots=false)
     return cube;
 }
 
-#include "subsurface_lut.h"
-#include "subsurface_high.h"
-#include "subsurface_roulette.h"
+#include "subsurface/subsurface_lut.h"
+#include "subsurface/subsurface_high.h"
+#include "subsurface/subsurface_roulette.h"
 bool loadUniformSky(EnvironmentLighting& env)
 {
     env.rotation = {0,1,0,1};
@@ -277,24 +277,24 @@ bool loadUniformSky(EnvironmentLighting& env)
     return loaded;
 }
 
-#include "subsurface_cap_audit.h"
-#include "subsurface_channels.h"
-#include "subsurface_cap_flights.h"
-#include "subsurface_images.h"
-#include "subsurface_integral.h"
-#include "subsurface_light_rate.h"
-#include "subsurface_angles.h"
-#include "subsurface_plane.h"
-#include "subsurface_triangle.h"
-#include "subsurface_faces.h"
-#include "subsurface_fold.h"
-#include "subsurface_slope.h"
-#include "subsurface_dragon.h"
-#include "subsurface_profile.h"
-#include "subsurface_slab.h"
-#include "subsurface_shapes.h"
-#include "subsurface_ear.h"
-#include "subsurface_boundary_audit.h"
+#include "subsurface/subsurface_cap_audit.h"
+#include "subsurface/subsurface_channels.h"
+#include "subsurface/subsurface_cap_flights.h"
+#include "subsurface/subsurface_images.h"
+#include "subsurface/subsurface_integral.h"
+#include "subsurface/subsurface_light_rate.h"
+#include "subsurface/subsurface_angles.h"
+#include "subsurface/subsurface_plane.h"
+#include "subsurface/subsurface_triangle.h"
+#include "subsurface/subsurface_faces.h"
+#include "subsurface/subsurface_fold.h"
+#include "subsurface/subsurface_slope.h"
+#include "subsurface/subsurface_dragon.h"
+#include "subsurface/subsurface_profile.h"
+#include "subsurface/subsurface_slab.h"
+#include "subsurface/subsurface_shapes.h"
+#include "subsurface/subsurface_ear.h"
+#include "subsurface/subsurface_boundary_audit.h"
 
 bool checkMeshSnee(EnvironmentLighting& env,bool cap=false)
 {
@@ -371,7 +371,7 @@ bool loadFurnaceMaterials()
            loadMaterials("../assets/builtin/materials/subsurface.json");
 }
 
-#include "subsurface_regression.h"
+#include "subsurface/subsurface_regression.h"
 
 // Normal incidence on a smooth, thick, isotropically scattering half-space.
 // The reverse path starts at the face center. A unit sky weights every exit
@@ -387,7 +387,7 @@ bool checkSubsurfaceHalfSpace(const EnvironmentLighting& env)
     constexpr int batches = 64, samples = 131072;
     bool ok = true;
     struct Case { float ior, extinction; double reference; };
-    // Independent half-space quadrature in subsurface_half_space.py.
+    // Independent half-space quadrature in subsurface/subsurface_half_space.py.
     for (auto test : {Case{1,64,.41494747913}, Case{1.5f,64,.25991856992},
                       Case{1.5f,128,.25991856992}}) {
         material.ior = test.ior;
@@ -674,7 +674,7 @@ bool checkReciprocity(float ior, float rough)
     return pass;
 }
 
-#include "subsurface_commands.h"
+#include "subsurface/subsurface_commands.h"
 }
 
 int main(int argc, char** argv)

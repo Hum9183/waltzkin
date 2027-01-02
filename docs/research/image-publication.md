@@ -9,7 +9,7 @@
 | 画像に使うもの | README での扱い | 確認した範囲 |
 |---|---|---|
 | [Spheres](../../assets/builtin/models/spheres.json)・[Paint](../../assets/builtin/models/paint.json)・[Sheet](../../assets/builtin/meshes/sheet.ply) | 掲載候補 | 組み込みの解析球と2三角形の板。外部のスキャン形状を使わない |
-| [Ear](../../tests/subsurface_ear.py) | 掲載候補 | 数式で生成した耳型。192分割で再生成した146,688面の PLY が検証用ファイルとバイト一致 |
+| [Ear](../../tests/subsurface/subsurface_ear.py) | 掲載候補 | 数式で生成した耳型。192分割で再生成した146,688面の PLY が検証用ファイルとバイト一致 |
 | Stanford Dragon | 許可の範囲が判明するまで掲載を保留 | 加工後も Stanford のスキャン由来。数値による検証は[調査記録](dragon.md)に掲載 |
 | TrueHDRI の下記3環境 | 照明・背景として利用可 | 公式の各素材ページで HDRI とライト情報の CC0 提供を確認 |
 | Arnold など別のレンダラーの出力を含む比較図 | 使った製品の条件も個別に確認 | モデル、照明、比較対象の出力をすべて確認する必要がある |
