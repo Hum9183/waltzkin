@@ -18,7 +18,9 @@ Visual Studio 2022 Community の「C++ によるデスクトップ開発」と C
 
 ### 2. 照明を用意する
 
-HDRI は同梱していません。手持ちの HDRI を `assets/user/studio.hdr` に置き、次の例を `assets/user/lighting.json` として保存します。`assets/user/` は必要に応じて作成してください。このフォルダと `assets/settings.json` は Git の管理対象外です。
+HDRI は同梱していません。`assets/user/` を作成し、手持ちの HDRI を `assets/user/studio.hdr` に置き、次の例を `assets/user/lighting.json` として保存します。
+
+[`.gitignore`](../.gitignore) では `assets/` のうち、同梱素材を置く `builtin/` だけを Git の管理対象にしています。`assets/user/`、`assets/settings.json`、ビルドや測定に使う `build/` と `build-*/` はローカル専用です。
 
 照明ファイルの場所は `assets/settings.json` の `lightingFile` で変更できます。設定と HDRI・LightData の相対パスは `assets/` が基準です。
 

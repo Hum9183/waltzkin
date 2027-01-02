@@ -21,7 +21,7 @@ CPU 版では光源の直接サンプリング（NEE）と、HDRI・BRDF の多�
 Direct3D 12 対応 GPU（Feature Level 11_0 以上）、Visual Studio 2022 Community の C++ デスクトップ開発環境と C++ CMake ツールが必要です。HDRI は同梱していません。
 
 1. リポジトリ直下の PowerShell で初回のみ `.\setup-mesh.ps1` を実行し、Assimp をビルドします。
-2. `assets/user/` を作成し、2:1 の緯度経度 HDRI（Radiance RGBE、線形 sRGB）を `studio.hdr` として置きます。
+2. Git 管理外の `assets/user/` を作成し、2:1 の緯度経度 HDRI（Radiance RGBE、線形 sRGB）を `studio.hdr` として置きます。
 3. 同じフォルダに次の `lighting.json` を保存します。
 
 ```json

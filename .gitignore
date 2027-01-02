@@ -1,79 +1,53 @@
-# Prerequisites
-*.d
+# Only bundled assets belong in the repository.
+/assets/*
+!/assets/builtin/
 
-# Compiled Object files
-*.slo
-*.lo
-*.o
-*.obj
-
-# Precompiled Headers
-*.gch
-*.pch
-
-# Linker files
-*.ilk
-
-# Debugger Files
-*.pdb
-
-# Compiled Dynamic libraries
-*.so
-*.dylib
-*.dll
-*.so.*
-
-
-# Fortran module files
-*.mod
-*.smod
-
-# Compiled Static libraries
-*.lai
-*.la
-*.a
-*.lib
-
-# Executables
-*.exe
-*.out
-*.app
-
-# Build directories
+# Local builds, measurements and dependencies
 build/
 Build/
 build-*/
+vcpkg_installed/
 
-# CMake generated files
+# CMake and CTest
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
 Makefile
 install_manifest.txt
 compile_commands.json
+Testing/
 
-# Temporary files
+# Compiler, linker and debugger outputs
+*.d
+*.slo
+*.lo
+*.o
+*.obj
+*.gch
+*.pch
+*.ilk
+*.pdb
+*.dwo
+*.mod
+*.smod
+
+# Libraries and executables
+*.so
+*.dylib
+*.dll
+*.so.*
+*.lai
+*.la
+*.a
+*.lib
+*.exe
+*.out
+*.app
+
+# Caches and temporary files
+__pycache__/
+.cache/
 *.tmp
 *.log
 *.bak
 *.swp
-
-# vcpkg
-vcpkg_installed/
-
-# debug information files
-*.dwo
-
-# test output & cache
-__pycache__/
-Testing/
-.cache/
-
-# Local lighting and model settings
-/assets/user/
-/assets/lighting.json
-/assets/environments.json
-/assets/environments/
-/assets/truehdri/
-/assets/user-presets/
-/assets/settings.json
