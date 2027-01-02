@@ -102,6 +102,8 @@ CPU パストレで **Sheet** を選ぶと、平面に Thin Glass が適用さ�
 - **Debug** では Diffuse、Specular、Coat を展開して Direct と Indirect を個別に選べます。親をオフにすると子の設定を保持したままグレーアウトします。パストレでは Transmission と Subsurface も個別に表示できます。Direct Specular の D（微小面法線分布）、F（フレネル）、V（可視性）は下地に作用します。Post Process と Debug の変更では既存の集積を使います。
 - **Coat** はコート材質を含むシーンのパストレで有効です。非表示にしても下地の減衰は残ります。コートを物理的に外した状態は **Bare Copper** などのコートなし材質で確認してください。上層の Direct と Indirect はそれぞれ Direct Specular と Indirect Specular のサンプル上限を共有します。
 
+### 金属の反射
+
 - **Path Tracing → Metal → Fresnel** は不透明な金属の角度ごとの反射率を切り替えます。既定の **Exact** は複素屈折角を考慮します。**Approximate (Arnold-like)** は [Kick で測ったクロームの反射率](research/dragon.md#導体フレネルの切り分け)に近い簡略式です。どちらも同じ材質の複素 IOR を使います。標準設定と簡略式を比較するときは次の多重散乱設定を固定してください。
 - **Path Tracing → Metal → Multiple scattering** は不透明な金属の Direct / Indirect Specular に適用されます。既定は **Kulla-Conty** です。**Smith random walk** は GGX の単一散乱を解析的に評価し、微小面での2回目以降の反射を確率的に積分します。低 spp では輝点が残る場合があります。**Approximate (Arnold-like)** は白い edgeTint で測定した[比較用の経験式](research/dragon.md#金属補償項の一般化)です。相反性を満たしません。Fresnel は独立に選べます。検証時の簡略式と補償項を組み合わせるには両方を Approximate にします。球同士の反射設定とは独立です。ラスタとガラスの散乱モデルは変わりません。
 - **Path Tracing → Metal → Limit GGX width (Arnold-like)** は異方性金属の広い軸だけを最大1に制限します。既定はオフです。Fresnel と Multiple scattering は独立に切り替えられます。Brushed Metal の12球は粗さ0.35で上限に届きません。違いを見るには **Materials → Assignments** で1球に **Brushed → Copper 0 deg (Roughness 0.9)** を割り当ててください。[Arnold との比較結果](research/anisotropic-ggx.md#粗さを上げたときの幅の上限)

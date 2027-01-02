@@ -128,6 +128,8 @@ CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています�
 
 ## 調査記録
 
+[分野別の索引](research/README.md)から、各比較の入力条件、測定結果、既知の制約を確認できます。
+
 - [Stanford Dragon の検証](research/dragon.md) — 形状検査、白色炉、解析球との比較、Cycles・Mitsuba との Glass、Green Glass、Rough Glass の比較。モデルは同梱していません。旧 Arnold 保存画像は[Dragon の向き](research/dragon.md#maya-の形状の向き)が異なるため材質比較から除外しました。[Kick での比較](research/dragon.md#kick-での比較)では、Chromium の輝度差を光路別に測り、導体フレネル式の影響を調べました。
 
 - [ガラスの反射・透過と Arnold Standard Surface の比較](research/arnold-transmission.md) — 内部反射と Shadow Density、Maya の球間バウンス設定による球内反射の消失、円盤光源と OIDN の検証。解析球で TTT と TRT の球内反射、粗い面の全反射条件、長い光路での微小面衝突回数と入射角別・深度別の寄与、均一白環境での減衰と入口固定時の透過応答、半球平均の測定と Autodesk が公表した相反性の制約、Cycles の GGX 補償との違い、屈折率・粗さ・光路別の深度制限を調べ、Skydome の影を切り分け、実用角の円盤による増分を 12 組の乱数シードで測定。12 球では透過サンプル数と周囲の球が輝点に及ぼす影響を 24 シードで検証。
@@ -135,6 +137,21 @@ CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています�
 - [太陽を含む Skydome の検証](research/dragon.md#太陽を含むskydomeの検証) — Rough Glass の透過成分で同じ描画時間に換算したノイズが約12倍になったため、Skydome 単独方式は不採用。Directional Light 併用を継続する。
 
 ## TODO
+
+### 材質とサンプリング
+
+- [ ] [異方性金属](research/anisotropic-ggx.md#通常版の金属)を静的メッシュで使う場合の UV 接線の連続性と、ラスタの直接反射・環境反射を評価する。
+- [ ] [塗装面の傷とクリアコート](research/anisotropic-ggx.md#通常版の塗装面)のラスタ対応と、視点移動時に画素より細い傷がちらつく問題を評価する。
+- [ ] Rough Glass の直接光サンプリングを改善する。Dragon の[固定2分岐の比較](research/dragon.md#固定2分岐の照明と構図による違い)では Eitai の900×900で等時間換算の前景ノイズが約7%減った。ほかの照明で優位を確認できず、初回集積も遅くなるため既定は1本を維持する。[256 spp と OIDN 後の検証](research/dragon.md#固定2分岐の長時間集積とデノイズ)でも、所要時間の中央値が近い条件での表示ノイズ差は約0.5%だった。[EARS](research/dragon.md#最初の内面に限定した-ears)・[適応サンプリング](research/dragon.md#画素単位の適応サンプリング)・[微小面法線の誘導](research/dragon.md#面列を固定した微小面法線の誘導)の検証結果も参照。
+
+### 自己反射と GPU 負荷
+
+- [ ] [Expensive](research/dragon.md#クロームの自己反射) で粗さ、照明、接写の条件を変え、局所的な画質差と GPU 負荷を評価する。
+- [ ] PS5 実機で他の描画処理と併用し、[自己反射の予算とフレーム全体の安定性](research/ps5-performance.md#採用判断)を確認する。既存の開発機での予算評価は旧方式の測定値。
+
+## 完了した検証
+
+### 表面下散乱
 
 - [x] [RGB 共有で無散乱透過が消える問題](research/subsurface.md#rgb共有での無散乱透過)を修正し、回帰試験に追加（2026-12-31）。
 - [x] [SSS の試験手順を整理](research/subsurface.md#sssの検証手順の点検)し、未知の試験名を拒否。耳型の照明情報と画素データを同じファイルに保存（2026-12-31）。
@@ -145,11 +162,13 @@ CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています�
 - [x] [拡散出口と RGB 経路共有を SSS の既定に変更](research/subsurface.md#拡散出口の標準採用)（2026-12-30）。屈折モードは比較用に残し、2026-12-31 に初回プレビューにも選択中の設定を反映。
 - [x] 屈折出口の色むらの調査は[屋外昼光の耳型比較](research/subsurface.md#耳型メッシュの屋外光と色むら)で一区切りとした（2026-12-31）。[再衝突後の SNEE](research/subsurface.md#部位と照明を変えた再衝突の比較)は試験専用。内部反射後の寄与を散乱回数別に分けた追加検証は未実施。
 
+### 背景と自己反射
+
 - [x] [Arnold と Waltzkin の背景とクロームの鮮明さを比較](research/arnold-sharpness.md)（2026-12-19）。BNS Cafe の Box で背景の平均勾配差は0.2%以内。クロームの細部には差が残る。
 - [x] [Stochastic SSR と Hit Lighting](research/dragon.md#stochastic-ssr-と-hit-lighting) の CPU 検証（2026-12-18）。金の Dragon で交点の直接光を再評価して画面色参照と比較した。
 - [x] [少数レイの静止画比較](research/dragon.md#少数レイでの自己反射)（2026-12-18）。2本×8フレーム相当の蓄積と空間フィルターを評価した。
 - [x] [自己反射の GPU 予算と開発機の基準値](research/ps5-performance.md)を設定（2026-12-18）。通常版 PS5、内部1080p・60 fps を想定し、追加時間の P95 を1.00 ms 以内とする設計目標。
-- [x] [金属メッシュの自己反射を D3D12 で計測](research/ps5-performance.md#自己反射の実測)（2026-12-19）。接写の探索解像度を制限し、開発機の静止・旋回予算を満たした。既定オフ。
+- [x] [金属メッシュの自己反射を D3D12 で計測](research/ps5-performance.md#自己反射の実測)（2026-12-19）。当時の方式は接写の探索解像度を制限し、開発機の静止・旋回予算を満たした。その後、画質差を理由にこの方式を削除した。
 - [x] [クロームで SSR の深度交差を両方向に変更し PT と比較](research/dragon.md#クロームの自己反射)（2026-12-19）。
 - [x] [反射先で環境光と金属の多重散乱を評価](research/dragon.md#反射先での環境光と多重散乱)（2026-12-19）。
 - [x] [Expensive で GPU BVH を使った1回反射を比較](research/dragon.md#クロームの自己反射)（2026-12-19）。交点探索だけを替えても輝度差は残った。
@@ -162,16 +181,14 @@ CPU パストレと既存の HLSL（Shader Model 5.0）を維持しています�
 - [x] [Box 合成と低粗さの16経路を採用し、ハイライトと孤立した光点を比較](research/dragon.md#box合成と反射サンプリング)（2026-12-19）。
 - [x] [粗い金属の表面を追跡して旋回時の変動を比較](research/dragon.md#粗い金属の表面追跡)（2026-12-19）。
 - [x] [低粗さのクロームで探索解像度と反射フィルターを比較](research/dragon.md#低粗さのクローム)（2026-12-19）。
-- [ ] 別の粗さ、照明、接写での局所的な画質差と GPU 負荷を評価する。PS5 実機の性能は未確認。
-- [ ] PS5 実機で他の描画処理と共存させ、上記予算とフレーム全体の安定性を確認する。
+
+### メッシュと材質
+
 - [x] [静的メッシュのラスタ表示と自己影](research/dragon.md#ラスタの自己影)（2026-12-18）。[不透明面の頂点法線](research/dragon.md#頂点法線)、幾何法線、材質スロットをパストレと共有。自己反射をオフにしたラスタの環境反射には[同一メッシュ内の再反射](research/dragon.md#金の自己反射)が含まれない。
 - [x] [金属フレネルの角度比較とラスタの検証](research/metal-fresnel.md)（2026-12-18）。組み込みの金は約74°で青の反射率に最大0.199の差が残る。[軽量近似の候補](research/metal-fresnel.md#軽量近似の調査)も数値比較済み。[本体シェーダーの GPU 比較](research/metal-fresnel.md#本体シェーダーの計測)では Split-Sum、Precomputed 4、Filtered 16・64 を計測。[Dragon の試験](research/metal-fresnel.md#dragon-の試験)は専用の計測コードを使用。既定は Schlick を維持。
 - [x] [異方性 GGX の単一散乱を独立積分と比較し、直線の傷が弧状に光る条件を検証](research/anisotropic-ggx.md)（2026-12-31）。試験用の曲面で光源を13方向に変え、同じ配置の等方性と比較した。
 - [x] [金属の異方性をパストレの直接光・間接光・Debug に導入](research/anisotropic-ggx.md#通常版の金属)（2027-01-01）。法線と上方向から接線を作り、方位角対応の多重散乱補償と等方性テーブルを白色炉で比較した。
 - [x] [異方性金属を Arnold と同じ2軸の幅と向きで比較](research/anisotropic-ggx.md#異方性金属と-arnold)（2027-01-02）。4材質の球と銅の平面で比較し、[広い軸の幅を1に制限するオプション](research/anisotropic-ggx.md#粗さを上げたときの幅の上限)をパストレに追加した。既定オフ。
-- [ ] 異方性金属を静的メッシュで使う場合の UV 接線の連続性と、ラスタの直接反射・環境反射を評価する。
 - [x] [塗装面の傷を CPU パストレに実装](research/anisotropic-ggx.md#通常版の塗装面)（2027-01-01）。同じ傷の配置で等方性と異方性を比較し、光源3方向で円周に沿う傷の光量比を測定した。
 - [x] [不透明な下地と独立したクリアコートを CPU パストレに実装](research/anisotropic-ggx.md#クリアコート)（2027-01-01）。傷を上層だけに指定し、直接・間接反射を分離。白色炉での損失と数値積分との差を測定した。
 - [x] [同じ傷の配置・方向で Arnold の Coat と比較](research/anisotropic-ggx.md#arnold-実測)（2027-01-02）。GGX の幅を揃えると傷の直接反射はほぼ一致した。斜光時の下地の減衰には差が残る。
-- [ ] [塗装面の傷とクリアコート](research/anisotropic-ggx.md#通常版の塗装面)のラスタ対応と、視点移動時に画素より細い傷がちらつく問題を評価する。
-- [ ] Rough Glass の直接光サンプリングを改善する。Dragon の[固定2分岐の比較](research/dragon.md#固定2分岐の照明と構図による違い)では Eitai の900×900で等時間換算の前景ノイズが約7%減った。ほかの照明で優位を確認できず、初回集積も遅くなるため既定は1本を維持する。[256 spp と OIDN 後の検証](research/dragon.md#固定2分岐の長時間集積とデノイズ)でも、所要時間の中央値が近い条件での表示ノイズ差は約0.5%だった。[EARS](research/dragon.md#最初の内面に限定した-ears)・[適応サンプリング](research/dragon.md#画素単位の適応サンプリング)・[微小面法線の誘導](research/dragon.md#面列を固定した微小面法線の誘導)の検証結果も参照。
