@@ -44,4 +44,4 @@ Direct3D 12 対応 GPU（Feature Level 11_0 以上）、Visual Studio 2022 Commu
 - [モデルと材質](docs/assets.md) · [描画技術と検証](docs/rendering.md) · [異方性GGXと洗車傷の試験](docs/research/anisotropic-ggx.md) · [TODO](docs/rendering.md#todo)
 - [Arnold との透過比較](docs/research/arnold-transmission.md) · [Dragon の材質比較](docs/research/dragon.md#kick-での比較) · [Arnold の金属反射と近似式](docs/research/dragon.md#arnold-の金属反射の推定) · [Smith の角度検証](docs/research/dragon.md#smith-の角度分布と相反性)
 
-[MIT License](LICENSE)
+[MIT License](LICENSE) · [作例に使うモデルと照明の公開条件](docs/research/image-publication.md)

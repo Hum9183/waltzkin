@@ -1,6 +1,6 @@
 # モデルと材質
 
-[Waltzkin](../README.md)
+[Waltzkin](../README.md) · [モデルと照明を使った画像の公開条件](research/image-publication.md)
 
 ## モデルプリセットの追加
 

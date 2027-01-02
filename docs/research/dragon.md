@@ -1,6 +1,8 @@
 # Stanford Dragon の形状検査
 
-2026-12-13。Transmission の検証候補として [Stanford Computer Graphics Laboratory の Dragon](https://graphics.stanford.edu/data/3Dscanrep/) の復元版を調べた。モデルと画像の利用条件は配布元を参照。
+2027-01-02。描画用メッシュと原本の対応を再確認した。[配布条件と README への掲載判断](image-publication.md#stanford-dragon)に基づき、モデルとレンダリング画像は同梱していない。
+
+2026-12-13。Transmission の検証候補として [Stanford Computer Graphics Laboratory の Dragon](https://graphics.stanford.edu/data/3Dscanrep/) の復元版を調べた。
 
 頂点番号で無向辺を集計した。境界辺は隣接面が1枚、多重辺は3枚以上。数値は穴の個数ではない。
 
