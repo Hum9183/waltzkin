@@ -366,6 +366,7 @@ bool loadFurnaceMaterials()
 {
     return loadMaterials("../assets/builtin/materials/dielectric.json") &&
            loadMaterials("../assets/builtin/materials/metal.json") &&
+           loadMaterials("../assets/builtin/materials/brushed.json") &&
            loadMaterials("../assets/builtin/materials/glass.json") &&
            loadMaterials("../assets/builtin/materials/subsurface.json");
 }
@@ -545,13 +546,16 @@ bool checkExitSlab(const EnvironmentLighting& env)
     return true;
 }
 
+#include "brushed_furnace.h"
+#include "paint_furnace.h"
+#include "coat_furnace.h"
+
 bool checkAbsorption(const EnvironmentLighting& env)
 {
     if (!loadFurnaceMaterials()) return false;
     auto model = readAssetSet("../assets/builtin/models/spheres.json");
     if (!model || model->spheres->size() != 12) return false;
-    if (model->preset().id != "standard" || model->presets.size() != 5 ||
-        !selectPreset(*model, "metal") || !selectPreset(*model, "glass") ||
+    if (model->preset().id != "standard" || !selectPreset(*model, "metal") || !selectPreset(*model, "glass") ||
         !selectPreset(*model, "colored_glass")) return false;
     // Linear transmittance at one scene unit, in preset column order.
     constexpr double colors[4][3] = {
@@ -676,6 +680,9 @@ bool checkReciprocity(float ior, float rough)
 int main(int argc, char** argv)
 {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
+    if (argc == 2 && std::strcmp(argv[1],"--brushed") == 0) return brushed::check() ? 0 : 1;
+    if (argc == 2 && std::strcmp(argv[1],"--paint") == 0) return paint::check() ? 0 : 1;
+    if (argc == 2 && std::strcmp(argv[1],"--coat") == 0) return clearCoat::check() ? 0 : 1;
     if (argc>1) return runSubsurfaceTest(argc,argv);
     EnvironmentLighting env{};
     if (!loadUniformSky(env)) return 2;

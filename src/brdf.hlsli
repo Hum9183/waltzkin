@@ -18,6 +18,34 @@ float smithVisibility(float nDotI, float nDotO, float alphaSquared)
     return 0.5f / (nDotO * i + nDotI * o);
 }
 
+// Local tangent frame, positive GGX widths and upper-hemisphere directions.
+float anisotropicGgxDistribution(float3 h, float alphaT, float alphaB)
+{
+    const float x = h.x / alphaT;
+    const float y = h.y / alphaB;
+    const float d = x*x + y*y + h.z*h.z;
+    return 1.0f / (pi * alphaT * alphaB * d * d);
+}
+
+float anisotropicSmithRoot(float3 w, float alphaT, float alphaB)
+{
+    const float x = w.x * alphaT;
+    const float y = w.y * alphaB;
+    return sqrt(x*x + y*y + w.z*w.z);
+}
+
+float anisotropicSmithVisibility(float3 l, float3 v, float alphaT, float alphaB)
+{
+    return 0.5f / (v.z * anisotropicSmithRoot(l, alphaT, alphaB)
+                 + l.z * anisotropicSmithRoot(v, alphaT, alphaB));
+}
+
+// VNDF density converted to solid angle of the reflected direction.
+float anisotropicGgxReflectionPdf(float distribution, float3 v, float alphaT, float alphaB)
+{
+    return distribution / (2.0f * (v.z + anisotropicSmithRoot(v, alphaT, alphaB)));
+}
+
 float dielectricF0(float ior)
 {
     const float ratio = (ior - 1.0f) / (ior + 1.0f);

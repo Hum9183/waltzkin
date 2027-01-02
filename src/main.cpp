@@ -6,6 +6,7 @@
 #include <winrt/Windows.Data.Json.h>
 
 #include "brdf.h"
+#include "scratches.h"
 #include "mesh.h"
 #include "environment.h"
 #include "indirect_lighting.h"
@@ -55,7 +56,7 @@ struct SettingsSection {
 
 enum class Section { renderer, postProcess, pathTracing, rasterization, debug, camera,
                      exposure, softClip, sampleLimits, diffuse, specular, directSpecular, fresnel, visibility, materials, assignments,
-                     subsurface, subsurfaceExperimental, metal, rasterMetal, profiler };
+                     subsurface, subsurfaceExperimental, metal, rasterMetal, profiler, coat };
 SettingsSection settingsSections[]{
     {"renderer", L"renderer", true}, {"post-process", L"post-process", true},
     {"path-tracing", L"path-tracing", true}, {"rasterization", L"rasterization", true},
@@ -67,9 +68,9 @@ SettingsSection settingsSections[]{
     {"materials", L"materials", true}, {"assignments", L"assignments", false},
     {"subsurface", L"subsurface", true}, {"sss-experimental", L"sss-experimental", false},
     {"metal", L"metal", true}, {"raster-metal", L"raster-metal", true},
-    {"gpu-profiler", L"gpu-profiler", false},
+    {"gpu-profiler", L"gpu-profiler", false}, {"coat", L"coat", true},
 };
-static_assert(std::size(settingsSections) == static_cast<unsigned>(Section::profiler) + 1);
+static_assert(std::size(settingsSections) == static_cast<unsigned>(Section::coat) + 1);
 
 void loadSection(SettingsSection& section, const wchar_t* key)
 {
@@ -267,7 +268,15 @@ constexpr unsigned transmissionComponent = 1u << transmissionTerm;
 constexpr unsigned subsurfaceTerm = 5;
 constexpr unsigned subsurfaceComponent = 1u << subsurfaceTerm;
 constexpr unsigned componentCount = subsurfaceTerm + 1;
-constexpr unsigned allLightingComponents = (1u << componentCount) - 1u;
+// Coat AOVs share the direct and indirect specular paths and their spp limits.
+constexpr unsigned directCoatTerm = componentCount;
+constexpr unsigned indirectCoatTerm = directCoatTerm + 1;
+constexpr unsigned lightingTermCount = indirectCoatTerm + 1;
+constexpr unsigned allLightingComponents = (1u << lightingTermCount) - 1u;
+constexpr unsigned sampleGroup(unsigned term)
+{
+    return term == directCoatTerm ? 1u : term == indirectCoatTerm ? 3u : term;
+}
 using SampleLimits = std::array<int, componentCount>;
 SampleLimits sampleLimits{16, 32, 256, 256, 256, 256};
 constexpr int cameraAaOptions[]{4, 16, 64};
@@ -280,6 +289,7 @@ constexpr unsigned diffuseComponents = 1u | 4u;
 constexpr unsigned specularComponents = 2u | 8u;
 bool diffuseEnabled = true;
 bool specularEnabled = true;
+bool coatEnabled = true;
 bool directFresnel = true;
 bool directDistribution = true;
 bool directVisibility = true;
@@ -291,6 +301,7 @@ using waltzkin::MetalScattering;
 MetalScattering metalScattering = MetalScattering::KullaConty;
 constexpr const char* metalScatteringIds[]{"kulla", "smith", "approx"};
 waltzkin::MetalFresnel metalFresnel = waltzkin::MetalFresnel::Exact;
+bool metalWidthLimit = false;
 bool interObjectBounces = false;
 enum class SubsurfaceExit { Diffuse, Refracted };
 struct SubsurfaceSettings {
@@ -313,10 +324,13 @@ bool exposureEnabled = true;
 float exposureEV = 0.0f;
 float knee = 0.8f;
 
+bool sceneHasCoat();
 unsigned visibleLightingComponents()
 {
     const unsigned enabledGroups = (diffuseEnabled ? diffuseComponents : 0u)
                                  | (specularEnabled ? specularComponents : 0u)
+                                 | (renderMode == RenderMode::PathTracing && coatEnabled && sceneHasCoat()
+                                    ? (1u << directCoatTerm) | (1u << indirectCoatTerm) : 0u)
                                  | (renderMode == RenderMode::PathTracing ? (transmissionComponent | subsurfaceComponent) : 0u);
     return lightingComponents & enabledGroups;
 }
@@ -466,6 +480,7 @@ bool rasterSupported();
 bool switchAssets(HWND window, const std::string& id);
 bool switchMaterial(HWND window, const std::string& id, int slot = -1);
 void switchMetalFresnel(HWND window, waltzkin::MetalFresnel mode);
+void switchMetalWidthLimit(HWND window, bool enabled);
 bool switchPreset(HWND window, const std::string& id);
 
 constexpr UINT_PTR profilerTimer = 43;
@@ -736,6 +751,7 @@ void pollAutomation(HWND window)
             lightingComponents = value;
             diffuseEnabled = true;
             specularEnabled = true;
+            coatEnabled = true;
         }
         else valid = false;
     } else if (action == "exposure") {
@@ -787,6 +803,10 @@ void pollAutomation(HWND window)
             switchMetalFresnel(window, mode == "exact" ? waltzkin::MetalFresnel::Exact
                                                        : waltzkin::MetalFresnel::Approximate);
         } else valid = false;
+    } else if (action == "metalwidthlimit") {
+        std::string value;
+        if ((args >> value) && (value == "0" || value == "1")) switchMetalWidthLimit(window, value == "1");
+        else valid = false;
     } else if (action == "metalms") {
         std::string mode;
         args >> mode;
@@ -974,6 +994,7 @@ struct MaterialPreset {
     std::vector<Assignment> slots{};
     int overrideIndex = -1;
     bool overrideAll = false;
+    int assignedIndex(size_t slot) const { return overrideAll ? overrideIndex : slots[slot].current; }
 };
 
 struct AssetSet {
@@ -988,7 +1009,40 @@ struct AssetSet {
 std::vector<AssetSet> assetSets;
 std::size_t activeAssets = 0;
 bool rasterSupported() { return assetSets[activeAssets].spheres->size() <= Viewport::maxSpheres; }
+bool sceneHasCoat()
+{
+    if (activeAssets >= assetSets.size()) return false;
+    const auto& spheres = *assetSets[activeAssets].spheres;
+    return std::any_of(spheres.begin(),spheres.end(),[](const Sphere& s) { return s.material.coat.has_value(); });
+}
 std::vector<std::filesystem::path> invalidAssetFiles;
+
+// Rendering threads retain their previous snapshot. Always start from the authored widths.
+void bindMaterials(AssetSet& model)
+{
+    auto objects = std::make_shared<std::vector<Sphere>>(*model.spheres);
+    for (size_t i = 0; i < objects->size(); ++i) {
+        auto& material = (*objects)[i].material;
+        material = materialLibrary[model.preset().assignedIndex(i)].value;
+        if (metalWidthLimit) waltzkin::limitMetalGgxWidth(material);
+    }
+    model.spheres = std::move(objects);
+}
+
+template<class Predicate>
+void refreshMetalMaterials(HWND window, Predicate affected)
+{
+    for (auto& model : assetSets) {
+        const auto& preset = model.preset();
+        for (size_t i = 0; i < preset.slots.size(); ++i) {
+            const auto& material = materialLibrary[preset.assignedIndex(i)].value;
+            if (!material.conductor || !affected(material)) continue;
+            bindMaterials(model);
+            if (window && &model == &assetSets[activeAssets]) redrawView(window);
+            break;
+        }
+    }
+}
 
 void switchMetalFresnel(HWND window, waltzkin::MetalFresnel mode)
 {
@@ -997,17 +1051,16 @@ void switchMetalFresnel(HWND window, waltzkin::MetalFresnel mode)
     for (auto& entry : materialLibrary) {
         if (auto& ior = entry.value.conductor) waltzkin::setMetalFresnel(*ior, mode);
     }
-    // Keep in-flight jobs immutable and preserve all preset and slot bindings.
-    for (auto& model : assetSets) {
-        if (std::none_of(model.spheres->begin(), model.spheres->end(),
-                         [](const Sphere& s) { return s.material.conductor.has_value(); })) continue;
-        auto objects = std::make_shared<std::vector<Sphere>>(*model.spheres);
-        for (auto& object : *objects) {
-            if (auto& ior = object.material.conductor) waltzkin::setMetalFresnel(*ior, mode);
-        }
-        model.spheres = std::move(objects);
-        if (&model == &assetSets[activeAssets]) redrawView(window);
-    }
+    refreshMetalMaterials(window, [](const waltzkin::Material&) { return true; });
+}
+
+void switchMetalWidthLimit(HWND window, bool enabled)
+{
+    if (metalWidthLimit == enabled) return;
+    metalWidthLimit = enabled;
+    refreshMetalMaterials(window, [](const waltzkin::Material& m) {
+        return m.anisotropy && m.anisotropy->alphaT > 1.f;
+    });
 }
 
 constexpr int overrideSlot = -1, resetSlots = -2;
@@ -1027,14 +1080,7 @@ bool editMaterial(AssetSet& model, int slot, int value)
         auto& a = preset.slots[slot];
         a.current = value < 0 ? a.initial : value;
     }
-    // Rendering threads retain their previous snapshot. Only bindings are copied.
-    auto objects = std::make_shared<std::vector<Sphere>>(*model.spheres);
-    for (size_t i = 0; i < objects->size(); ++i) {
-        const auto& a = preset.slots[i];
-        const int index = preset.overrideAll ? preset.overrideIndex : a.current;
-        (*objects)[i].material = materialLibrary[index].value;
-    }
-    model.spheres = std::move(objects);
+    bindMaterials(model);
     return true;
 }
 
@@ -1278,6 +1324,41 @@ waltzkin::Vec3 readVector(const jsonApi::JsonArray& values, float low, float hig
     return waltzkin::Vec3{channel(0), channel(1), channel(2)};
 }
 
+std::shared_ptr<const waltzkin::ScratchPattern> readScratches(const jsonApi::JsonObject& pattern, float ior)
+{
+    const double length = pattern.GetNamedNumber(L"maxLength");
+    const double width = pattern.GetNamedNumber(L"width");
+    const double density = pattern.GetNamedNumber(L"density");
+    const double seed = pattern.HasKey(L"seed") ? pattern.GetNamedNumber(L"seed") : 0;
+    const double r = pattern.GetNamedNumber(L"roughness");
+    const double amount = pattern.GetNamedNumber(L"anisotropy");
+    if (!(length >= .0001 && length <= 2 && width >= 1.e-6 && width <= length &&
+          density >= 0 && density <= 32 && seed >= 0 && seed <= UINT32_MAX && seed == std::floor(seed) &&
+          r >= 0 && r <= 1 && amount >= 0 && amount <= 1)) throw winrt::hresult_invalid_argument();
+    const auto ggx = waltzkin::prepareGgx(float(r),float(amount),0,ior);
+    return std::make_shared<waltzkin::ScratchPattern>(waltzkin::ScratchPattern{
+        float(length),float(width),float(density),std::uint32_t(seed),float(r),ggx});
+}
+
+std::optional<waltzkin::ClearCoat> readCoat(const jsonApi::JsonObject& coat)
+{
+    const auto number = [&](const wchar_t* key, double fallback) {
+        return coat.HasKey(key) ? coat.GetNamedNumber(key) : fallback;
+    };
+    const double weight = number(L"weight",1);
+    const double ior = number(L"ior",1.5);
+    const double roughness = number(L"roughness",.1);
+    const double anisotropy = number(L"anisotropy",0);
+    const double rotation = number(L"anisotropyRotationDegrees",0);
+    if (!(weight >= 0 && weight <= 1 && ior >= 1 && ior <= 3 && roughness >= 0 && roughness <= 1 &&
+          anisotropy >= 0 && anisotropy <= 1 && std::isfinite(rotation)))
+        throw winrt::hresult_invalid_argument();
+    auto scratches = coat.HasKey(L"scratches") ? readScratches(coat.GetNamedObject(L"scratches"),float(ior)) : nullptr;
+    if (float(weight) == 0 || float(ior) == 1) return std::nullopt;
+    const auto ggx = waltzkin::prepareGgx(float(roughness),float(anisotropy),float(std::remainder(rotation,180.0)),float(ior));
+    return waltzkin::ClearCoat{float(weight),float(ior),ggx,std::move(scratches)};
+}
+
 waltzkin::Material readMaterial(const jsonApi::JsonObject& definition, double roughness)
 {
     if (definition.HasKey(L"n") || definition.HasKey(L"k") || definition.HasKey(L"specularColor"))
@@ -1285,7 +1366,12 @@ waltzkin::Material readMaterial(const jsonApi::JsonObject& definition, double ro
     const double metallic = definition.GetNamedNumber(L"metallic", 0.0);
     const double ior = definition.GetNamedNumber(L"ior", 1.5);
     const double transmission = definition.GetNamedNumber(L"transmission", 0.0);
+    const double anisotropy = definition.HasKey(L"anisotropy") ? definition.GetNamedNumber(L"anisotropy") : 0;
+    const double rotation = definition.HasKey(L"anisotropyRotationDegrees")
+        ? definition.GetNamedNumber(L"anisotropyRotationDegrees") : 0;
     if (!(roughness >= 0 && roughness <= 1 &&
+          anisotropy >= 0 && anisotropy <= 1 && (anisotropy == 0 || metallic == 1) &&
+          std::isfinite(rotation) &&
           metallic >= 0 && metallic <= 1 && ior >= 1 && ior <= 3 &&
           transmission >= 0 && transmission <= 1 && (transmission == 0 || metallic == 0)))
         throw winrt::hresult_invalid_argument();
@@ -1309,6 +1395,16 @@ waltzkin::Material readMaterial(const jsonApi::JsonObject& definition, double ro
         material.absorption = {absorption(color.x), absorption(color.y), absorption(color.z)};
     }
     material.baseColor = readVector(definition.GetNamedArray(L"baseColor"), 0, 1);
+    if (definition.HasKey(L"scratches")) {
+        if (metallic != 0 || transmission != 0 || definition.HasKey(L"subsurface"))
+            throw winrt::hresult_invalid_argument();
+        material.scratches = readScratches(definition.GetNamedObject(L"scratches"),material.ior);
+    }
+    if (definition.HasKey(L"coat")) {
+        if (transmission != 0 || definition.HasKey(L"subsurface") || material.scratches)
+            throw winrt::hresult_invalid_argument();
+        material.coat = readCoat(definition.GetNamedObject(L"coat"));
+    }
     if (definition.HasKey(L"subsurface")) {
         if (material.thinWalled || transmission != 0 || metallic != 0)
             throw winrt::hresult_invalid_argument();
@@ -1331,6 +1427,8 @@ waltzkin::Material readMaterial(const jsonApi::JsonObject& definition, double ro
             ? readVector(definition.GetNamedArray(L"edgeTint"), 0, 1)
             : waltzkin::Vec3{1, 1, 1};
         material.conductor = waltzkin::conductorIorFromColors(material.baseColor, edgeTint);
+        waltzkin::setMetalAnisotropy(material,static_cast<float>(anisotropy),
+                                    static_cast<float>(std::remainder(rotation,180.0)));
     }
     return material;
 }
@@ -1413,7 +1511,9 @@ bool readMaterialPresets(const jsonApi::JsonObject& model, const MaterialPreset&
             set.presets.push_back(std::move(preset));
         }
     }
-    return initial.empty() || selectPreset(set, initial);
+    if (!initial.empty()) return selectPreset(set, initial);
+    bindMaterials(set);
+    return true;
 }
 
 std::optional<AssetSet> readAssetSet(const std::filesystem::path& path)
@@ -1459,7 +1559,6 @@ std::optional<AssetSet> readAssetSet(const std::filesystem::path& path)
                 const auto id = mapping.GetNamedString(winrt::to_hstring(label),fallback);
                 const int index = materialIndex(winrt::to_string(id));
                 if (index < 0) return std::nullopt;
-                shape.material = materialLibrary[index].value;
                 if (meshes && !meshIds[i].empty()) label = meshIds[i] + " / " + label;
                 if (!meshes && entry.HasKey(L"materialSlot"))
                     label = winrt::to_string(entry.GetNamedString(L"materialSlot"));
@@ -1701,7 +1800,7 @@ waltzkin::Vec3 selectBrdf(const waltzkin::Material& material, waltzkin::Vec3 n,
                           waltzkin::Vec3 wi, waltzkin::Vec3 wo, unsigned lobes,
                           MetalScattering scattering, std::uint32_t& rng)
 {
-    if (lobes == 1) return waltzkin::evaluateDiffuseBrdf(material, dot(n, wi), dot(n, wo));
+    if (lobes == 1) return waltzkin::evaluateDiffuseBrdf(material, n, wi, wo);
     const auto seed = scattering == MetalScattering::Smith && material.conductor && material.transmission == 0
         ? randomBits(rng) : 0u;
     return waltzkin::evaluateSpecularBrdf(material, n, wi, wo, scattering, seed);
@@ -1715,7 +1814,7 @@ unsigned directSpecularDebugMask()
 }
 
 struct Lighting {
-    std::array<waltzkin::Vec3, componentCount> terms{};
+    std::array<waltzkin::Vec3, lightingTermCount> terms{};
     // D on/off times four visibility variants, with Fresnel debug components.
     std::array<waltzkin::Vec3, 8> directSpecular{};
     std::array<waltzkin::Vec3, 8> directSpecularF0{};
@@ -1779,7 +1878,8 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
                       const Sphere& sphere, bool specular, int depth, std::uint32_t& rng,
                       bool allowBounces, bool castShadows, MetalScattering scattering, bool cacheDirect = false, unsigned active = allLightingComponents,
                       const IndirectSample* indirectSample = nullptr, bool includeDisk = true,
-                      snee::Sampler* sampler = nullptr, PathChannel channel = PathChannel::All);
+                      snee::Sampler* sampler = nullptr, PathChannel channel = PathChannel::All,
+                      const waltzkin::Material* resolved = nullptr);
 
 struct DielectricScatter {
     waltzkin::Vec3 direction;
@@ -2376,9 +2476,12 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
                       waltzkin::Vec3 position, waltzkin::Vec3 geometric, waltzkin::Vec3 shading, waltzkin::Vec3 wo,
                       const Sphere& sphere, bool specular, int depth, std::uint32_t& rng,
                       bool allowBounces, bool castShadows, MetalScattering scattering, bool cacheDirect, unsigned active,
-                      const IndirectSample* indirectSample, bool includeDisk, snee::Sampler* sampler, PathChannel channel)
+                      const IndirectSample* indirectSample, bool includeDisk, snee::Sampler* sampler, PathChannel channel,
+                      const waltzkin::Material* resolved)
 {
-    const auto& material = sphere.material;
+    std::optional<waltzkin::Material> scratch;
+    const auto& material = resolved ? *resolved : waltzkin::resolveScratches(
+        sphere.material,position,sphere.center,sphere.radius,shading,scratch);
     if (material.thinWalled && !roughDielectric(material))
         return traceThinSheet(lighting, spheres, sphere, position, geometric, wo, depth, rng,
                               allowBounces, castShadows, scattering, active, includeDisk, channel);
@@ -2386,6 +2489,13 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
         (material.transmission == 1.0f || random01(rng) < material.transmission));
     // Keep both sides of dielectric boundaries on the actual triangle.
     const auto normal = dielectricPath ? geometric : shading;
+    std::optional<waltzkin::GgxFrame> frame;
+    if (material.anisotropy) frame.emplace(normal,*material.anisotropy);
+    std::optional<waltzkin::GgxFrame> coatFrame;
+    if (material.coat) coatFrame.emplace(normal,material.coat->ggx);
+    const auto layer = [&](waltzkin::Vec3 wi) {
+        return coatFrame ? waltzkin::evaluateCoat(*material.coat,*coatFrame,wi,wo) : waltzkin::CoatResponse{};
+    };
     if (dielectricPath) {
         active &= ~5u;
         if (!roughDielectric(material)) active &= ~2u;
@@ -2415,7 +2525,14 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
     if (lit && hasEnergy(transmission)) {
 
         // L1000 HDRI stores 1000 cd/m^2 as 1. Apply the same scale to lux.
-        const float weight = directCosine / (static_cast<float>(sceneUnitLuminance) * axialCosine);
+        const auto coat = layer(directDirection);
+        const auto lux = product(directLight.illuminanceLux, transmission);
+        const float lightWeight = directCosine / (static_cast<float>(sceneUnitLuminance) * axialCosine);
+        if (coatFrame && (active & 2u)) {
+            const float scale = lightWeight*coat.specular;
+            color.terms[directCoatTerm] = {lux.x*scale,lux.y*scale,lux.z*scale};
+        }
+        const float weight = lightWeight*coat.baseScale;
         const float nv = std::clamp(dot(normal, wo), 0.0f, 1.0f);
         if (cacheDirect && (active & 2u) && nv > 0) {
             const auto l = directDirection;
@@ -2428,9 +2545,11 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
             const float a2 = roughness*roughness*roughness*roughness;
             const float nl = std::min(directCosine, 1.0f);
             const float denominator = 4.0f * nl * nv;
-            const float v = waltzkin::smithVisibilityValue(nl, nv, a2);
+            const float v = frame ? frame->visibility(l,wo) : waltzkin::smithVisibilityValue(nl, nv, a2);
             const float visibility[]{v, 1.0f / denominator, v * denominator, 1.0f};
-            const float distribution = waltzkin::ggxDistributionValue(nh, a2);
+            const float distribution = frame
+                ? frame->distribution({sum.x*inverseLength,sum.y*inverseLength,sum.z*inverseLength})
+                : waltzkin::ggxDistributionValue(nh, a2);
             for (unsigned i = 0; i < 8; ++i) {
                 const float scale = weight * visibility[i % 4] * (i < 4 ? distribution : 1.0f);
                 const waltzkin::Vec3 rgb{scale*transmission.x, scale*transmission.y, scale*transmission.z};
@@ -2442,7 +2561,6 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
         for (unsigned i = 0; i < 2; ++i) {
             if ((active & (1u << i)) == 0) continue;
             const auto brdf = selectBrdf(material, normal, directDirection, wo, 1u << i, scattering, rng);
-            const auto lux = product(directLight.illuminanceLux, transmission);
             color.terms[i] = {brdf.x * lux.x * weight, brdf.y * lux.y * weight,
                               brdf.z * lux.z * weight};
         }
@@ -2472,21 +2590,41 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
     const float nDotView = std::clamp(dot(normal, wo), 0.0f, 1.0f);
     const float environmentProbability = lighting.sky.hasImportanceDistribution() ? 0.5f : 0.0f;
     const bool sampleEnvironment = indirectSample ? indirectSample->environment : random01(rng) < environmentProbability;
+    // Partition the specular sample without spending an extra ray. Evaluate
+    // the same mixture PDF for every proposal, including environment samples.
+    const float coatProbability = coatFrame ? .5f*material.coat->weight : 0.f;
     waltzkin::Vec3 wi;
     float environmentPdf = 0.0f;
     if (sampleEnvironment) {
         wi = lighting.rotation.toWorld(lighting.sky.sampleDirection(u, azimuthSample, environmentPdf));
     } else {
-        const auto axis = std::abs(normal.y) < 0.99f
-            ? waltzkin::Vec3{0, 1, 0} : waltzkin::Vec3{1, 0, 0};
-        auto tangent = cross(axis, normal);
-        const float invLength = 1.0f / std::sqrt(dot(tangent, tangent));
-        tangent = {tangent.x * invLength, tangent.y * invLength, tangent.z * invLength};
-        const auto bitangent = cross(normal, tangent);
+        waltzkin::Vec3 tangent, bitangent;
+        const auto* proposal = frame ? &*frame : nullptr;
+        float sampleU = u;
+        if (specular && coatProbability > 0) {
+            if (u < coatProbability) {
+                proposal = &*coatFrame;
+                sampleU = u/coatProbability;
+            } else {
+                sampleU = (u-coatProbability)/(1-coatProbability);
+            }
+            sampleU = std::min(sampleU,1.f-0x1p-24f);
+        }
+        if (proposal) {
+            tangent = proposal->t;
+            bitangent = proposal->b;
+        } else {
+            const auto axis = std::abs(normal.y) < 0.99f
+                ? waltzkin::Vec3{0, 1, 0} : waltzkin::Vec3{1, 0, 0};
+            tangent = unitVector(cross(axis, normal));
+            bitangent = cross(normal, tangent);
+        }
         const float phi = 2.0f * pi * azimuthSample;
         waltzkin::Vec3 local;
         if (specular) {
-            local = waltzkin::sampleVisibleGgx({dot(tangent, wo), dot(bitangent, wo), nDotView}, alpha, u, phi);
+            local = waltzkin::sampleVisibleGgx({dot(tangent, wo), dot(bitangent, wo), nDotView},
+                                               proposal ? proposal->alphaT : alpha, proposal ? proposal->alphaB : alpha,
+                                               sampleU, phi);
         } else {
             const float radius = std::sqrt(u);
             local = {radius * std::cos(phi), radius * std::sin(phi), std::sqrt(1.0f-u)};
@@ -2509,8 +2647,10 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
     // VNDF divided by the reflection Jacobian. Algebraically cancel V dot H
     // and evaluate G1 / (4 * N dot V) without dividing by a grazing cosine.
     const float smithRoot = std::sqrt(alphaSquared + (1.0f-alphaSquared)*nDotView*nDotView);
-    const float ggxPdf = waltzkin::ggxDistributionValue(nDotH, alphaSquared) /
-                         (2.0f * (nDotView + smithRoot));
+    const waltzkin::Vec3 halfway{sum.x/length,sum.y/length,sum.z/length};
+    float ggxPdf = frame ? frame->reflectionPdf(halfway,wo)
+        : waltzkin::ggxDistributionValue(nDotH, alphaSquared) / (2.0f * (nDotView + smithRoot));
+    if (coatFrame) ggxPdf = (1-coatProbability)*ggxPdf + coatProbability*coatFrame->reflectionPdf(halfway,wo);
     const float brdfPdf = (active & 12u) == 4u ? cosine/pi
                         : (active & 12u) == 8u ? ggxPdf : 0.5f * (cosine/pi + ggxPdf);
 
@@ -2532,7 +2672,13 @@ Lighting traceSurface(const EnvironmentLighting& lighting, const std::vector<Sph
                        *hit, random01(rng) < 0.5f, depth - 1, rng, allowBounces, castShadows, scattering,
                        false, allLightingComponents, nullptr, false, nullptr, channel).sum(allLightingComponents)
         : lighting.sky.sample(lighting.rotation.toEnvironment(wi));
-    const float weight = cosine / pdf;
+    const auto coat = layer(wi);
+    const float pathWeight = cosine / pdf;
+    if (coatFrame && (active & 8u)) {
+        const float scale = pathWeight*coat.specular;
+        color.terms[indirectCoatTerm] = {radiance.x*scale,radiance.y*scale,radiance.z*scale};
+    }
+    const float weight = pathWeight*coat.baseScale;
     for (unsigned i = 0; i < 2; ++i) {
         if ((active & (4u << i)) == 0) continue;
         const auto brdf = selectBrdf(material, normal, wi, wo, 1u << i, scattering, rng);
@@ -2552,6 +2698,10 @@ Lighting sampleSurface(const EnvironmentLighting& lighting, const std::vector<Sp
 {
     Lighting sum{};
     const bool hasEnvironment = lighting.sky.hasImportanceDistribution();
+    // Paths sharing a camera ray hit the same point on the pattern.
+    std::optional<waltzkin::Material> scratch;
+    const auto& material = waltzkin::resolveScratches(
+        sphere.material,position,sphere.center,sphere.radius,shading,scratch);
     for (int sample = 0; sample < sampleCount; ++sample) {
         const auto index = static_cast<unsigned>(firstSample + sample);
         const bool progressiveSobol = sampleCount >= 4;
@@ -2565,7 +2715,7 @@ Lighting sampleSurface(const EnvironmentLighting& lighting, const std::vector<Sp
 #endif
         const auto color = traceSurface(lighting, spheres, position, normal, shading, wo, sphere,
                                         specular, maxBounces, rng, allowBounces, castShadows, scattering, true, active,
-                                        progressiveSobol ? &direction : nullptr, true, sampler);
+                                        progressiveSobol ? &direction : nullptr, true, sampler, PathChannel::All, &material);
 #ifdef WALTZKIN_SSS_EXIT_TEST
         if (recordBoundaryPath) {
             boundaryAudit = nullptr;
@@ -3135,6 +3285,13 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (raster && std::any_of(spheres.begin(), spheres.end(),
                         [](const Sphere& s) { return s.material.transmission > 0 || s.material.meanFreePath.x > 0; }))
                     ImGui::TextWrapped("Raster preview omits transmission and subsurface scattering.");
+                if (raster && std::any_of(spheres.begin(), spheres.end(),
+                        [](const Sphere& s) { return s.material.anisotropy.has_value(); }))
+                    ImGui::TextWrapped("Raster preview uses isotropic roughness for brushed metals.");
+                if (raster && std::any_of(spheres.begin(), spheres.end(),
+                        [](const Sphere& s) { return s.material.scratches != nullptr; }))
+                    ImGui::TextWrapped("Raster preview omits scratches.");
+                if (raster && sceneHasCoat()) ImGui::TextWrapped("Raster preview omits clear coat.");
                 bool shadows = shadowsEnabled;
                 if (ImGui::Checkbox("Shadows", &shadows)) setShadows(window, shadows);
                 ImGui::SameLine();
@@ -3220,7 +3377,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             const float checkboxRowIndent = ImGui::GetTreeNodeToLabelSpacing();
             const float checkboxInset = std::min(1.0f, ImGui::GetStyle().FramePadding.y);
             const auto checkboxHeader = [checkboxRowIndent, checkboxInset](Section item, const char* label, bool& enabled,
-                                                                        ImGuiTreeNodeFlags flags = 0) {
+                                                                        ImGuiTreeNodeFlags flags = 0, bool available = true) {
                 ImGui::PushID(label);
                 const ImGuiStyle& style = ImGui::GetStyle();
                 const ImVec2 rowStart = ImGui::GetCursorScreenPos();
@@ -3235,11 +3392,13 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(19, 35, 54, 255));
                 ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, IM_COL32(85, 96, 111, 255));
                 ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(104, 116, 132, 255));
+                ImGui::BeginDisabled(!available);
                 ImGui::Checkbox("##Enabled", &enabled);
                 ImGui::PopStyleColor(3);
                 ImGui::PopStyleVar();
                 ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
                 ImGui::TextUnformatted(label);
+                ImGui::EndDisabled();
                 ImGui::PopID();
                 return open;
             };
@@ -3330,6 +3489,12 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     }
                     if (metalScattering == MetalScattering::Approximate && ImGui::IsItemHovered())
                         ImGui::SetTooltip("Comparison only. Non-reciprocal fit for white edge tint.");
+                    bool limitWidth = metalWidthLimit;
+                    if (ImGui::Checkbox("Limit GGX width (Arnold-like)", &limitWidth))
+                        switchMetalWidthLimit(window, limitWidth);
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Cap the broad axis of anisotropic metals at 1.\n"
+                                          "Try Brushed Copper at roughness 0.9.");
                     ImGui::TreePop();
                 }
                 const int limits[]{16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
@@ -3502,6 +3667,17 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     ImGui::EndDisabled();
                     ImGui::Unindent(groupIndent);
                 }
+                const bool coatAvailable = !raster && sceneHasCoat();
+                if (checkboxHeader(Section::coat, "Coat", coatEnabled, ImGuiTreeNodeFlags_DefaultOpen, coatAvailable)) {
+                    ImGui::Indent(groupIndent);
+                    ImGui::BeginDisabled(!coatAvailable || !coatEnabled);
+                    alignLeaf();
+                    ImGui::CheckboxFlags("Direct##Coat", &lightingComponents, 1u << directCoatTerm);
+                    alignLeaf();
+                    ImGui::CheckboxFlags("Indirect##Coat", &lightingComponents, 1u << indirectCoatTerm);
+                    ImGui::EndDisabled();
+                    ImGui::Unindent(groupIndent);
+                }
                 ImGui::BeginDisabled(raster);
                 ImGui::SetCursorPosX(ImGui::GetCursorPosX() + checkboxRowIndent);
                 ImGui::CheckboxFlags("Transmission", &lightingComponents, transmissionComponent);
@@ -3512,6 +3688,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     lightingComponents = allLightingComponents;
                     diffuseEnabled = true;
                     specularEnabled = true;
+                    coatEnabled = true;
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("None")) lightingComponents = 0;
@@ -3660,7 +3837,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (pixel.coverage > 0.0f) {
                     for (unsigned term = 0; term < pixel.terms.size(); ++term) {
                         if ((visibleComponents & (1u << term)) == 0) continue;
-                        const int count = frame == displayed.get() ? frame->counts[term] : frame->samples;
+                        const int count = frame == displayed.get() ? frame->counts[sampleGroup(term)] : frame->samples;
                         const auto sum = pixel.sum(1u << term, debug);
                         color.x += sum.x / count;
                         color.y += sum.y / count;
@@ -3758,6 +3935,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                   << " sssrgb=" << subsurface.shareRgb
                   << " metalms=" << metalScatteringIds[static_cast<int>(metalScattering)]
                   << " metalfresnel=" << (metalFresnel == waltzkin::MetalFresnel::Exact ? "exact" : "approx")
+                  << " metalwidthlimit=" << metalWidthLimit
                   << " shadows=" << shadowsEnabled << " skybox=" << skyboxVisible
                   << " actualsize=" << actualSize
                   << " denoise=" << denoiseEnabled << " denoised=" << showDenoised

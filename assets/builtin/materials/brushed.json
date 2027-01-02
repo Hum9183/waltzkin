@@ -1,0 +1,18 @@
+{
+  "opticalData": "Johnson and Christy, 1972 (Au, Ag, Cu) and 1974 (Cr). RGB approximation sampled near 660, 549 and 451 nm. Roughness and anisotropy are comparison settings.",
+  "materials": {
+    "gold-35-iso": {"name": "Gold Isotropic", "metallic": 1, "baseColor": [0.962585375, 0.78691576, 0.408220334], "roughness": 0.35},
+    "silver-35-iso": {"name": "Silver Isotropic", "metallic": 1, "baseColor": [0.990565944, 0.982836296, 0.980346996], "roughness": 0.35},
+    "copper-35-iso": {"name": "Copper Isotropic", "metallic": 1, "baseColor": [0.943329674, 0.619450163, 0.539170892], "roughness": 0.35},
+    "chromium-35-iso": {"name": "Chromium Isotropic", "metallic": 1, "baseColor": [0.556730276, 0.554642121, 0.55509941], "roughness": 0.35},
+    "gold-35-0": {"name": "Gold 0 deg", "metallic": 1, "baseColor": [0.962585375, 0.78691576, 0.408220334], "roughness": 0.35, "anisotropy": 0.95, "anisotropyRotationDegrees": 0},
+    "silver-35-0": {"name": "Silver 0 deg", "metallic": 1, "baseColor": [0.990565944, 0.982836296, 0.980346996], "roughness": 0.35, "anisotropy": 0.95, "anisotropyRotationDegrees": 0},
+    "copper-35-0": {"name": "Copper 0 deg", "metallic": 1, "baseColor": [0.943329674, 0.619450163, 0.539170892], "roughness": 0.35, "anisotropy": 0.95, "anisotropyRotationDegrees": 0},
+    "chromium-35-0": {"name": "Chromium 0 deg", "metallic": 1, "baseColor": [0.556730276, 0.554642121, 0.55509941], "roughness": 0.35, "anisotropy": 0.95, "anisotropyRotationDegrees": 0},
+    "gold-35-90": {"name": "Gold 90 deg", "metallic": 1, "baseColor": [0.962585375, 0.78691576, 0.408220334], "roughness": 0.35, "anisotropy": 0.95, "anisotropyRotationDegrees": 90},
+    "silver-35-90": {"name": "Silver 90 deg", "metallic": 1, "baseColor": [0.990565944, 0.982836296, 0.980346996], "roughness": 0.35, "anisotropy": 0.95, "anisotropyRotationDegrees": 90},
+    "copper-35-90": {"name": "Copper 90 deg", "metallic": 1, "baseColor": [0.943329674, 0.619450163, 0.539170892], "roughness": 0.35, "anisotropy": 0.95, "anisotropyRotationDegrees": 90},
+    "chromium-35-90": {"name": "Chromium 90 deg", "metallic": 1, "baseColor": [0.556730276, 0.554642121, 0.55509941], "roughness": 0.35, "anisotropy": 0.95, "anisotropyRotationDegrees": 90},
+    "copper-90-0": {"name": "Copper 0 deg", "metallic": 1, "baseColor": [0.943329674, 0.619450163, 0.539170892], "roughness": 0.9, "anisotropy": 0.95, "anisotropyRotationDegrees": 0}
+  }
+}

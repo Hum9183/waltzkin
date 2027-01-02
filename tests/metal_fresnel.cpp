@@ -4,6 +4,7 @@
 #include <utility>
 
 namespace shader {
+using float3 = waltzkin::Vec3;
 using std::clamp;
 using std::sqrt;
 #include "../src/brdf.hlsli"

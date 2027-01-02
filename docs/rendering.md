@@ -47,6 +47,40 @@ CPU パストレーサーを、ラスタライズの近似精度を測るため�
 
 [Smith の角度検証](research/dragon.md#smith-の角度分布と相反性)は、リポジトリ直下で `./tests/smith_angles.cmd` を実行します。外部アセットは不要です。[テスト](../tests/smith_angles.cpp)は本体の BRDF を方向別に積分し、別実装で追跡した微小面からの脱出方向と比較します。光源と視線を交換したときの相反性も確認します。
 
+## 異方性GGXの単一散乱試験
+
+[数値積分と傷の向きの比較](research/anisotropic-ggx.md)はリポジトリ直下で実行します。外部素材は不要です。
+
+```powershell
+.\tests\anisotropic_ggx.cmd
+.\build\anisotropic_ggx.exe --scratches
+```
+
+1行目は[反射率と確率密度の検査](../tests/anisotropic_ggx.cpp)です。2行目は[曲面の試験](../tests/scratch_patch.h)で、左右に等方性・異方性を並べた13枚の BMP を実行ファイルと同じ `build/` に出力します。各行に光源角度と、同心円に沿う傷の面積比・等方性の光量比・異方性の光量比を表示します。
+
+### 金属の異方性と多重散乱
+
+通常版では [Brushed Metal](assets.md#金属の異方性) を選べます。[プリセットと白色炉の検査](../tests/brushed_furnace.h)には通常版のビルド済みオブジェクトを使います。ビルドが最新なら2行目だけで実行できます。再ビルドする場合は先にアプリを閉じてください。
+
+```powershell
+.\run.cmd --build-only
+.\tests\glass_furnace.cmd --brushed
+```
+
+Direct 行は光源の1サンプルに対する分布 D と直接鏡面反射の赤成分です。白色炉の isoLUT は単一散乱だけを異方性にした比較、Kulla は通常版の方位角対応、specOnly は間接鏡面反射のみをサンプリングした Kulla–Conty、Smith は微小面のランダムウォーク、Smith_SE は16組の平均の推定標準誤差です。[測定結果](research/anisotropic-ggx.md#通常版の金属)
+
+[Arnold との比較](research/anisotropic-ggx.md#異方性金属と-arnold)では、Kick と CPU パストレで昼光下の4材質を描画し、粗い銅で2軸の幅をどう扱うかを平面でも検査しました。**Path Tracing → Metal → Limit GGX width (Arnold-like)** は広い軸の幅を最大1に制限します（既定オフ）。白色炉の `limit` 列はオフが0、オンが1です。粗さ0.9で両方を検査し、材質の個別割り当てと一括上書き、Fresnel との併用、幅の復元も確認します。
+
+### 塗装面の傷
+
+通常版をビルドした後、リポジトリ直下で `.\tests\glass_furnace.cmd --paint` を実行します。外部の HDRI は不要です。[テスト](../tests/paint_furnace.h)は [Paint](assets.md#塗装面の傷) の材質指定、配置の一致、光源3方向での反射、Debug の直接鏡面反射の再合成、白色炉での拡散と鏡面の合計を検査します。[測定結果](research/anisotropic-ggx.md#通常版の塗装面)
+
+### クリアコート
+
+通常版をビルドした後、リポジトリ直下で `.\tests\glass_furnace.cmd --coat` を実行します。[テスト](../tests/coat_furnace.h)は外部素材を使わず、Paint の銅の材質と傷の分離、直接光の成分、相反性、白色炉での反射率、半球の中点積分と通常の重点サンプリングの一致を検査します。[測定結果と近似の範囲](research/anisotropic-ggx.md#クリアコート)
+
+[Arnold との比較](research/anisotropic-ggx.md#arnold-実測)は別の外部検証です。傷の直接反射は同じ交点で、昼光下の画像は別々のレンダリングで比較し、下地の減衰は平面で入射・出射方向を交換して測定しました。
+
 ## D3D12 の描画と同期
 
 [1080p の比較計測](guide.md#1080p-の比較計測)では [gpu_benchmark.h](../src/gpu_benchmark.h) が同一シーンの2方式を交互に描き、[集計スクリプト](../tests/gpu_benchmark.py)で時間差を求めます。[描画面積別の負荷](research/ps5-performance.md#d3d12-の1080p計測)に加え、[Depth Only と単色 PS](research/ps5-performance.md#depth-only-と単色ps)でシェーディングを省いたときの時間と VS・PS の実行回数を確認できます。
@@ -1094,5 +1128,12 @@ cmd /c "tests\glass_furnace.cmd --sss-angles"
 - [ ] PS5 実機で他の描画処理と共存させ、上記予算とフレーム全体の安定性を確認する。
 - [x] [静的メッシュのラスタ表示と自己影](research/dragon.md#ラスタの自己影)（2026-12-18）。[不透明面の頂点法線](research/dragon.md#頂点法線)、幾何法線、材質スロットをパストレと共有。自己反射をオフにしたラスタの環境反射には[同一メッシュ内の再反射](research/dragon.md#金の自己反射)が含まれない。
 - [x] [金属フレネルの角度比較とラスタの検証](research/metal-fresnel.md)（2026-12-18）。組み込みの金は約74°で青の反射率に最大0.199の差が残る。[軽量近似の候補](research/metal-fresnel.md#軽量近似の調査)も数値比較済み。[本体シェーダーの GPU 比較](research/metal-fresnel.md#本体シェーダーの計測)では Split-Sum、Precomputed 4、Filtered 16・64 を計測。[Dragon の試験](research/metal-fresnel.md#dragon-の試験)は専用の計測コードを使用。既定は Schlick を維持。
-- [ ] 車のクリアコートに付いた微細な洗車傷の反射を検証する。同じ傷の配置で、粗さだけを変える場合と、傷ごとに接線方向を指定する異方性 GGX を比較する。光源や視点を動かしたとき、ハイライトの周囲で弧状に光る傷の分布とちらつきをパストレとラスタで見比べる。
+- [x] [異方性 GGX の単一散乱を独立積分と比較し、直線の傷が弧状に光る条件を検証](research/anisotropic-ggx.md)（2026-12-31）。試験用の曲面で光源を13方向に変え、同じ配置の等方性と比較した。
+- [x] [金属の異方性をパストレの直接光・間接光・Debug に導入](research/anisotropic-ggx.md#通常版の金属)（2027-01-01）。法線と上方向から接線を作り、方位角対応の多重散乱補償と等方性テーブルを白色炉で比較した。
+- [x] [異方性金属を Arnold と同じ2軸の幅と向きで比較](research/anisotropic-ggx.md#異方性金属と-arnold)（2027-01-02）。4材質の球と銅の平面で比較し、[広い軸の幅を1に制限するオプション](research/anisotropic-ggx.md#粗さを上げたときの幅の上限)をパストレに追加した。既定オフ。
+- [ ] 異方性金属を静的メッシュで使う場合の UV 接線の連続性と、ラスタの直接反射・環境反射を評価する。
+- [x] [塗装面の傷を CPU パストレに実装](research/anisotropic-ggx.md#通常版の塗装面)（2027-01-01）。同じ傷の配置で等方性と異方性を比較し、光源3方向で円周に沿う傷の光量比を測定した。
+- [x] [不透明な下地と独立したクリアコートを CPU パストレに実装](research/anisotropic-ggx.md#クリアコート)（2027-01-01）。傷を上層だけに指定し、直接・間接反射を分離。白色炉での損失と数値積分との差を測定した。
+- [x] [同じ傷の配置・方向で Arnold の Coat と比較](research/anisotropic-ggx.md#arnold-実測)（2027-01-02）。GGX の幅を揃えると傷の直接反射はほぼ一致した。斜光時の下地の減衰には差が残る。
+- [ ] [塗装面の傷とクリアコート](research/anisotropic-ggx.md#通常版の塗装面)のラスタ対応と、視点移動時に画素より細い傷がちらつく問題を評価する。
 - [ ] Rough Glass の直接光サンプリングを改善する。Dragon の[固定2分岐の比較](research/dragon.md#固定2分岐の照明と構図による違い)では Eitai の900×900で等時間換算の前景ノイズが約7%減った。ほかの照明で優位を確認できず、初回集積も遅くなるため既定は1本を維持する。[256 spp と OIDN 後の検証](research/dragon.md#固定2分岐の長時間集積とデノイズ)でも、所要時間の中央値が近い条件での表示ノイズ差は約0.5%だった。[EARS](research/dragon.md#最初の内面に限定した-ears)・[適応サンプリング](research/dragon.md#画素単位の適応サンプリング)・[微小面法線の誘導](research/dragon.md#面列を固定した微小面法線の誘導)の検証結果も参照。

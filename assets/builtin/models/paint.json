@@ -1,0 +1,15 @@
+{
+  "name": "Paint",
+  "spheres": [
+    {"center": [0, 0, 0], "radius": 3.4, "materialSlot": "Surface"}
+  ],
+  "defaultMaterialPreset": "anisotropic",
+  "materialPresets": {
+    "clean": {"name": "No Scratches", "assignments": {"Surface": "paint.blue-8"}},
+    "isotropic": {"name": "Isotropic Scratches", "assignments": {"Surface": "paint.blue-iso-8"}},
+    "anisotropic": {"name": "Anisotropic Scratches", "assignments": {"Surface": "paint.blue-aniso-8"}},
+    "copper": {"name": "Bare Copper", "assignments": {"Surface": "metal.copper-50"}},
+    "copper_coat": {"name": "Copper, Clear Coat", "assignments": {"Surface": "paint.copper-coat-50"}},
+    "copper_scratches": {"name": "Copper, Scratched Coat", "assignments": {"Surface": "paint.copper-scratches-50"}}
+  }
+}

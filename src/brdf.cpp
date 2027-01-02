@@ -1,7 +1,10 @@
 #include "brdf.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <map>
+#include <mutex>
 
 namespace waltzkin {
 Vec3 vanDeHulstAlbedo(Vec3 baseColor)
@@ -48,10 +51,47 @@ float dot(float3 a, float3 b)
 
 } // namespace
 
+GgxFrame::GgxFrame(Vec3 normal, const AnisotropicGgx& ggx)
+    : n(normal), alphaT(ggx.alphaT), alphaB(ggx.alphaB)
+{
+    // Fixed longitude in the static model frame. Only the two poles need a fallback.
+    const float length = sqrt(n.x*n.x+n.z*n.z);
+    const Vec3 east = length > 0 ? Vec3{n.z/length,0,-n.x/length} : Vec3{1,0,0};
+    const Vec3 north{n.y*east.z, n.z*east.x-n.x*east.z, -n.y*east.x};
+    const float c = ggx.cosRotation, s = ggx.sinRotation;
+    t = {c*east.x+s*north.x, s*north.y, c*east.z+s*north.z};
+    b = {c*north.x-s*east.x, c*north.y, c*north.z-s*east.z};
+}
+
+Vec3 GgxFrame::local(Vec3 w) const
+{
+    return {dot(t,w),dot(b,w),dot(n,w)};
+}
+
+float GgxFrame::distribution(Vec3 h) const
+{
+    return anisotropicGgxDistribution(local(h),alphaT,alphaB);
+}
+
+float GgxFrame::visibility(Vec3 l, Vec3 v) const
+{
+    return anisotropicSmithVisibility(local(l),local(v),alphaT,alphaB);
+}
+
+float GgxFrame::reflectionPdf(Vec3 h, Vec3 v) const
+{
+    return anisotropicGgxReflectionPdf(distribution(h),local(v),alphaT,alphaB);
+}
+
 Vec3 sampleVisibleGgx(Vec3 view, float alpha, float u, float phi)
 {
+    return sampleVisibleGgx(view, alpha, alpha, u, phi);
+}
+
+Vec3 sampleVisibleGgx(Vec3 view, float alphaT, float alphaB, float u, float phi)
+{
     // Stretch the view to the unit hemisphere, then sample its visible projection.
-    Vec3 stretched{alpha * view.x, alpha * view.y, view.z};
+    Vec3 stretched{alphaT * view.x, alphaB * view.y, view.z};
     const float inverseLength = 1.0f / std::sqrt(dot(stretched, stretched));
     stretched = {stretched.x * inverseLength, stretched.y * inverseLength, stretched.z * inverseLength};
     const float xySquared = stretched.x * stretched.x + stretched.y * stretched.y;
@@ -67,12 +107,101 @@ Vec3 sampleVisibleGgx(Vec3 view, float alpha, float u, float phi)
     const float y = (1.0f - blend) * std::sqrt(std::max(0.0f, 1.0f - x*x)) + blend * diskY;
     const float z = std::sqrt(std::max(0.0f, 1.0f - x*x - y*y));
     Vec3 halfway{
-        alpha * (x*tangent.x + y*bitangent.x + z*stretched.x),
-        alpha * (x*tangent.y + y*bitangent.y + z*stretched.y),
+        alphaT * (x*tangent.x + y*bitangent.x + z*stretched.x),
+        alphaB * (x*tangent.y + y*bitangent.y + z*stretched.y),
         std::max(0.0f, y*bitangent.z + z*stretched.z)
     };
     const float inverseHalfwayLength = 1.0f / std::sqrt(dot(halfway, halfway));
     return {halfway.x * inverseHalfwayLength, halfway.y * inverseHalfwayLength, halfway.z * inverseHalfwayLength};
+}
+
+// Directional albedo. Mirror symmetry reduces the azimuth to
+// one quadrant. Tabulate by sqrt(N.V) to resolve the grazing limit.
+struct DirectionalEnergy {
+    static constexpr int rows = 48, columns = 16;
+    float e[rows+1][columns+1]{};
+    float average = 0;
+
+    DirectionalEnergy(float a, float b, float dielectricIor)
+    {
+        constexpr int count = 1024;
+        std::array<float,count> angles{};
+        for (int i = 0; i < count; ++i) {
+            float step = pi;
+            for (int k = i; k; k >>= 1, step *= 0.5f)
+                if (k & 1) angles[i] += step;
+        }
+        for (int j = 0; j <= columns; ++j) {
+            const float angle = (0.5f*pi*j)/columns;
+            const float x = std::cos(angle), y = std::sin(angle);
+            e[0][j] = 1;
+            double integral = 0;
+            for (int i = dielectricIor > 0 ? 0 : 1; i <= rows; ++i) {
+                const float z = float(i*i)/(rows*rows), r = sqrt(1-z*z);
+                const Vec3 v{r*x,r*y,z};
+                const float root = anisotropicSmithRoot(v,a,b);
+                double sum = 0;
+                for (int k = 0; k < count; ++k) {
+                    const auto h = sampleVisibleGgx(v,a,b,(k+0.5f)/count,angles[k]);
+                    const float d = 2*dot(v,h);
+                    const Vec3 l{d*h.x-v.x,d*h.y-v.y,d*h.z-v.z};
+                    if (l.z <= 0) continue;
+                    const float f = dielectricIor > 0 ? dielectricFresnel(clamp(d*0.5f,0.f,1.f),dielectricIor) : 1.f;
+                    sum += f*2*l.z*(z+root)*anisotropicSmithVisibility(l,v,a,b);
+                }
+                e[i][j] = clamp(float(sum/count),0.f,1.f);
+                if (!i) continue;
+                const double z0 = double((i-1)*(i-1))/(rows*rows);
+                integral += (z*z-z0*z0)*0.5*(e[i-1][j]+e[i][j]);
+            }
+            average += float(integral)*(j == 0 || j == columns ? 0.5f : 1.f)/columns;
+        }
+    }
+
+    float lookup(Vec3 w) const
+    {
+        const float row = sqrt(clamp(w.z,0.f,1.f))*rows;
+        const float col = std::min(float(columns),std::atan2(std::abs(w.y),std::abs(w.x))*(2*columns/pi));
+        const int i = std::min(int(row),rows-1), j = std::min(int(col),columns-1);
+        const auto interpolate = [&](int k) { return e[k][j]+(e[k][j+1]-e[k][j])*(col-j); };
+        const float low = interpolate(i);
+        return low+(interpolate(i+1)-low)*(row-i);
+    }
+};
+
+static std::shared_ptr<const DirectionalEnergy> directionalEnergy(float a, float b, float dielectricIor)
+{
+    // Metals use unit Fresnel. For a dielectric the IOR affects the integral.
+    static std::map<std::array<float,3>,std::weak_ptr<const DirectionalEnergy>> cache;
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& key = cache[{a,b,dielectricIor}];
+    auto lut = key.lock();
+    if (!lut) key = lut = std::make_shared<DirectionalEnergy>(a,b,dielectricIor);
+    return lut;
+}
+
+AnisotropicGgx prepareGgx(float roughness, float amount, float rotationDegrees, float dielectricIor)
+{
+    const float r = clamp(roughness,0.045f,1.f);
+    const float aspect = sqrt(1-0.9f*amount);
+    const float a = r*r/aspect, b = r*r*aspect;
+    const float angle = std::remainder(rotationDegrees,180.f)*pi/180;
+    return {a,b,std::cos(angle),std::sin(angle),directionalEnergy(a,b,dielectricIor)};
+}
+
+void setMetalAnisotropy(Material& material, float amount, float rotationDegrees)
+{
+    if (amount == 0) material.anisotropy.reset();
+    else material.anisotropy = prepareGgx(material.roughness,amount,rotationDegrees,0.f);
+}
+
+void limitMetalGgxWidth(Material& material)
+{
+    if (!material.conductor || !material.anisotropy || material.anisotropy->alphaT <= 1.f) return;
+    auto& ggx = *material.anisotropy;
+    ggx.alphaT = 1.f;
+    ggx.energy = directionalEnergy(ggx.alphaT,ggx.alphaB,0.f);
 }
 
 void setGgxEnergyTable(const std::vector<float>& lut, int size)
@@ -160,11 +289,16 @@ void setDielectricAlbedoTable(const std::vector<float>& lut, int size)
     dielectricAlbedoSize = size;
 }
 
-Vec3 evaluateDiffuseBrdf(const Material& material, float nDotI, float nDotO)
+Vec3 evaluateDiffuseBrdf(const Material& material, Vec3 normal, Vec3 wi, Vec3 wo)
 {
+    const float nDotI = dot(normal,wi), nDotO = dot(normal,wo);
     if (material.metallic == 1.0f || nDotI <= 0 || nDotO <= 0) return {};
     float weight = 1.0f / pi;
-    if (dielectricAlbedoSize != 0) {
+    if (material.anisotropy && material.anisotropy->energy) {
+        const GgxFrame frame(normal,*material.anisotropy);
+        const auto& energy = *material.anisotropy->energy;
+        weight = layeredDiffuseWeight(energy.lookup(frame.local(wi)),energy.lookup(frame.local(wo)),energy.average);
+    } else if (dielectricAlbedoSize != 0) {
         const float r = clamp(material.roughness, 0.045f, 1.0f);
         const float ior = clamp((material.ior - 1.0f) * 8.0f, 0.0f,
                                 static_cast<float>(dielectricAlbedoIorCount - 1));
@@ -214,7 +348,7 @@ FresnelComponents fresnelComponents(const Material& material, float halfCosine)
 // term is already in the BRDF. Connect orders >= 2 to the requested
 // light direction, returning f (the caller applies N.L exactly once).
 static Vec3 smithMultiple(const ConductorIor& ior, Vec3 normal, Vec3 view, Vec3 light,
-                          float alpha, std::uint32_t seed)
+                          float alpha, std::uint32_t seed, const GgxFrame* frame)
 {
     // Separate stream so path length cannot shift the outer MIS samples.
     std::uint64_t state = seed;
@@ -232,10 +366,15 @@ static Vec3 smithMultiple(const ConductorIor& ior, Vec3 normal, Vec3 view, Vec3 
                                                    : Vec3{0,-normal.z,normal.y});
     const Vec3 b{normal.y*t.z-normal.z*t.y, normal.z*t.x-normal.x*t.z, normal.x*t.y-normal.y*t.x};
     const auto local = [&](Vec3 w) { return Vec3{dot(t,w), dot(b,w), clamp(dot(normal,w),0.f,1.f)}; };
-    Vec3 v = local(view);
-    const Vec3 l = local(light);
+    Vec3 v = frame ? frame->local(view) : local(view);
+    const Vec3 l = frame ? frame->local(light) : local(light);
+    const float ax = frame ? frame->alphaT : alpha;
+    const float ay = frame ? frame->alphaB : alpha;
     const float a2 = alpha*alpha;
-    const float sinTerm = a2 * (1-l.z*l.z);
+    const auto lateralSquared = [&](Vec3 w) {
+        return frame ? ax*ax*w.x*w.x+ay*ay*w.y*w.y : a2*std::max(0.f,1-w.z*w.z);
+    };
+    const float sinTerm = lateralSquared(l);
     const double lambda = sinTerm / (2.0*l.z*(sqrt(l.z*l.z+sinTerm)+l.z));
     const auto reflectance = [&](float c) {
         c = clamp(c,0.f,1.f);
@@ -246,7 +385,7 @@ static Vec3 smithMultiple(const ConductorIor& ior, Vec3 normal, Vec3 view, Vec3 
     Vec3 result{}, throughput{1,1,1};
     double depth = 0; // -log(CDF(height)), zero above the microsurface
     for (unsigned order = 1; ; ++order) {
-        const float lateral = a2 * std::max(0.f,1-v.z*v.z);
+        const float lateral = lateralSquared(v);
         const float root = sqrt(v.z*v.z+lateral);
         const float area = v.z < 0 ? 0.5f*lateral/(root-v.z) : 0.5f*(root+v.z);
         if (area <= 0) break;
@@ -255,21 +394,21 @@ static Vec3 smithMultiple(const ConductorIor& ior, Vec3 normal, Vec3 view, Vec3 
         if (order > 1 && v.z+l.z > 0) {
             const auto h = unit({v.x+l.x,v.y+l.y,v.z+l.z});
             const float d = h.x*h.x+h.y*h.y+a2*h.z*h.z;
-            const float scale = static_cast<float>(a2*std::exp(-lambda*depth) /
-                                                    (4.0*pi*d*d*area*l.z));
+            const double density = frame ? anisotropicGgxDistribution(h,ax,ay) : a2/(double(pi)*d*d);
+            const float scale = static_cast<float>(density*std::exp(-lambda*depth)/(4.0*area*l.z));
             const auto f = reflectance(dot(v,h));
             result.x += throughput.x*f.x*scale;
             result.y += throughput.y*f.y*scale;
             result.z += throughput.z*f.z*scale;
         }
         // Spherical cap VNDF sampling also accepts directions below the horizon.
-        const auto s = unit({alpha*v.x,alpha*v.y,v.z});
+        const auto s = unit({ax*v.x,ay*v.y,v.z});
         const float height = (1+s.z)*uniform();
         if (height <= 0) break;
         const float z = height-s.z;
         const float radius = sqrt(std::max(0.f,1-z*z));
         const float phi = 2*pi*uniform();
-        const auto m = unit({alpha*(s.x+radius*std::cos(phi)),alpha*(s.y+radius*std::sin(phi)),height});
+        const auto m = unit({ax*(s.x+radius*std::cos(phi)),ay*(s.y+radius*std::sin(phi)),height});
         const float c = dot(v,m);
         if (c <= 0) break;
         const auto f = reflectance(c);
@@ -292,7 +431,10 @@ Vec3 evaluateSpecularBrdf(const Material& material, Vec3 normal, Vec3 wi, Vec3 w
     const Vec3 sum{wi.x + wo.x, wi.y + wo.y, wi.z + wo.z};
     const float invLength = 1.0f / sqrt(dot(sum, sum));
     const Vec3 h{sum.x * invLength, sum.y * invLength, sum.z * invLength};
-    const float scaleSingle = specularReflectionScale(material.roughness, ni, no, clamp(dot(normal, h), 0.0f, 1.0f));
+    std::optional<GgxFrame> frame;
+    if (material.anisotropy) frame.emplace(normal,*material.anisotropy);
+    const float scaleSingle = frame ? frame->distribution(h)*frame->visibility(wi,wo)
+        : specularReflectionScale(material.roughness, ni, no, clamp(dot(normal, h), 0.0f, 1.0f));
     const float cosine = clamp(dot(wi, h), 0.0f, 1.0f);
     const float dielectric = (1.0f - material.metallic) * dielectricFresnel(cosine, material.ior);
     const auto* conductor = material.conductor ? &*material.conductor : nullptr;
@@ -308,13 +450,16 @@ Vec3 evaluateSpecularBrdf(const Material& material, Vec3 normal, Vec3 wi, Vec3 w
     if (material.metallic == 0) return result;
     if (scattering == MetalScattering::Smith && conductor && material.transmission == 0) {
         const float roughness = clamp(material.roughness, 0.045f, 1.f);
-        const auto extra = smithMultiple(*conductor, normal, wo, wi, roughness*roughness, seed);
+        const auto extra = smithMultiple(*conductor, normal, wo, wi, roughness*roughness, seed,
+                                         frame ? &*frame : nullptr);
         return {result.x + material.metallic*extra.x, result.y + material.metallic*extra.y,
                 result.z + material.metallic*extra.z};
     }
-    if (energySize == 0) return result;
+    const auto* energy = frame ? material.anisotropy->energy.get() : nullptr;
+    if (!energy && energySize == 0) return result;
     const float r = clamp(material.roughness, 0.045f, 1.0f);
-    const float outgoing = sampleEnergy(ggxEnergy.data(), energySize, no, r, 0);
+    const float outgoing = energy ? energy->lookup(frame->local(wo)) :
+                                   sampleEnergy(ggxEnergy.data(), energySize, no, r, 0);
     if (scattering == MetalScattering::Approximate && conductor && material.transmission == 0) {
         // Non-reciprocal comparison fit for white edge tint. See docs/research/dragon.md.
         const float u = 1.0f - outgoing;
@@ -328,8 +473,9 @@ Vec3 evaluateSpecularBrdf(const Material& material, Vec3 normal, Vec3 wi, Vec3 w
         return {result.x + extra(material.baseColor.x), result.y + extra(material.baseColor.y),
                 result.z + extra(material.baseColor.z)};
     }
-    const float average = sampleEnergy(ggxEnergy.data(), energySize, 0.5f, r, 1);
-    const float incident = sampleEnergy(ggxEnergy.data(), energySize, ni, r, 0);
+    const float average = energy ? energy->average : sampleEnergy(ggxEnergy.data(), energySize, 0.5f, r, 1);
+    const float incident = energy ? energy->lookup(frame->local(wi)) :
+                                   sampleEnergy(ggxEnergy.data(), energySize, ni, r, 0);
     const float scale = material.metallic * multiscatterBrdf(incident, outgoing, average);
     const auto compensation = [&](float base, float averageFresnel) {
         return scale * (conductor ? multiscatterFromAverageFresnel(averageFresnel, average)
@@ -342,11 +488,31 @@ Vec3 evaluateSpecularBrdf(const Material& material, Vec3 normal, Vec3 wi, Vec3 w
     return result;
 }
 
+CoatResponse evaluateCoat(const ClearCoat& coat, const GgxFrame& frame, Vec3 wi, Vec3 wo)
+{
+    if (dot(frame.n,wi) <= 0 || dot(frame.n,wo) <= 0) return {};
+    // Kulla & Conty, SIGGRAPH 2017. Use the smaller available transmission
+    // in either direction so an arbitrary reflective base stays reciprocal.
+    const auto& energy = *coat.ggx.energy;
+    const float incident = energy.lookup(frame.local(wi));
+    const float outgoing = energy.lookup(frame.local(wo));
+    const Vec3 sum{wi.x+wo.x,wi.y+wo.y,wi.z+wo.z};
+    const float inv = 1.f/sqrt(dot(sum,sum));
+    const Vec3 h{sum.x*inv,sum.y*inv,sum.z*inv};
+    const float f = dielectricFresnel(clamp(.5f/inv,0.f,1.f),coat.ior);
+    return {1-coat.weight*std::max(incident,outgoing),
+            coat.weight*f*frame.distribution(h)*frame.visibility(wi,wo)};
+}
+
 Vec3 evaluateBrdf(const Material& material, Vec3 normal, Vec3 wi, Vec3 wo)
 {
-    const auto diffuse = evaluateDiffuseBrdf(material, dot(normal, wi), dot(normal, wo));
+    const auto diffuse = evaluateDiffuseBrdf(material, normal, wi, wo);
     const auto specular = evaluateSpecularBrdf(material, normal, wi, wo);
-    return {diffuse.x + specular.x, diffuse.y + specular.y, diffuse.z + specular.z};
+    const auto layer = material.coat
+        ? evaluateCoat(*material.coat,GgxFrame(normal,material.coat->ggx),wi,wo) : CoatResponse{};
+    return {layer.specular + layer.baseScale*(diffuse.x + specular.x),
+            layer.specular + layer.baseScale*(diffuse.y + specular.y),
+            layer.specular + layer.baseScale*(diffuse.z + specular.z)};
 }
 
 } // namespace waltzkin

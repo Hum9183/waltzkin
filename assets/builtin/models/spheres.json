@@ -50,6 +50,23 @@
         "Slot_12": "metal.chromium-90"
       }
     },
+    "brushed": {
+      "name": "Brushed Metal",
+      "assignments": {
+        "Slot_01": "brushed.gold-35-iso",
+        "Slot_02": "brushed.silver-35-iso",
+        "Slot_03": "brushed.copper-35-iso",
+        "Slot_04": "brushed.chromium-35-iso",
+        "Slot_05": "brushed.gold-35-0",
+        "Slot_06": "brushed.silver-35-0",
+        "Slot_07": "brushed.copper-35-0",
+        "Slot_08": "brushed.chromium-35-0",
+        "Slot_09": "brushed.gold-35-90",
+        "Slot_10": "brushed.silver-35-90",
+        "Slot_11": "brushed.copper-35-90",
+        "Slot_12": "brushed.chromium-35-90"
+      }
+    },
     "glass": {
       "name": "Glass",
       "assignments": {

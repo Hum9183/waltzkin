@@ -54,7 +54,14 @@ HDRIの変換結果、ラスタ用の事前積分済み環境光、BRDF LUTは `
 
 まず **Standard** で **Renderer → Raster preview** を切り替え、次に **Debug** で Specular の Indirect だけを残すと、環境光の近似による差を確認できます。
 
-**Renderer → Models** で Spheres、Sheet またはユーザーモデルを選ぶと初期材質が自動適用されます。Spheres は **Materials → Preset** で Standard、Metal、Glass、Colored Glass、Subsurface を切り替えられます。候補が1つのモデルでも Preset 欄は残り、選択中の名前をグレーアウトして表示します。照明は **Lighting** で選びます。起動中はモデルごとに選択中のプリセットを記憶します。材質変更で集積をリセットし、メッシュと BVH は再利用します。12球の既定の **Standard** は白・灰・黒・クローム、**Metal** は金・銀・銅・クロムです。この2種類の粗さは上から 0.1、0.5、0.9 です。Metal の色は実測データから算出しています。
+**Renderer → Models** で Spheres、Paint、Sheet またはユーザーモデルを選ぶと初期材質が自動適用されます。Spheres は **Materials → Preset** で Standard、Metal、Brushed Metal、Glass、Colored Glass、Subsurface を切り替えられます。候補が1つのモデルでも Preset 欄は残り、選択中の名前をグレーアウトして表示します。照明は **Lighting** で選びます。起動中はモデルごとに選択中のプリセットを記憶します。材質変更で集積をリセットし、メッシュと BVH は再利用します。12球の既定の **Standard** は白・灰・黒・クローム、**Metal** は金・銀・銅・クロムです。この2種類の粗さは上から 0.1、0.5、0.9 です。Metal の色は実測データから算出しています。
+
+**Brushed Metal** は Metal と同じ4列を Roughness 0.35 で比較します。上段は等方性、中段は異方性0.95・回転0°、下段は同じ異方性で90°です。パストレで **Debug → Specular** の Direct と Indirect を切り替えると、ハイライトと映り込みの伸び方を別々に確認できます。ラスタでは全段が等方性になります。[材質の指定方法](assets.md#金属の異方性)
+
+**Paint** は球を1個表示します。パストレで強い光の反射を画面中央に寄せ、画角を18°程度に絞って **Materials → Preset** を切り替えてください。細線の比較には Camera AA 16、Direct Specular 128 spp を推奨します。
+
+- 青い塗装面は **No Scratches**、**Isotropic Scratches**、**Anisotropic Scratches** の順で比較できます。後の2つは[傷の配置](assets.md#塗装面の傷)が共通です。
+- 銅は **Bare Copper**、**Copper, Clear Coat**、**Copper, Scratched Coat** で[コート](assets.md#クリアコート)の有無と傷を比較できます。**Debug → None** の後に **Coat** の Direct と Indirect を選ぶと上層の反射だけが見えます。**All** で戻せます。ラスタでは傷とコートを省略します。
 
 **Spheres → Subsurface** は左から Marble、Apple、Potato、Skin 1、上から粗さ 0.1、0.5、0.9 です。**Debug → Subsurface** で内部散乱した光を、**Transmission** で内部散乱せずに出た光を確認できます。**Inter-object bounces** がオフでも物体内部の散乱と、外に出て同じメッシュに再び当たる光の追跡は続きます。色別追跡では[結果に寄与しない再分岐](research/subsurface.md#色別追跡での再衝突)を自動で省きます。ラスタでは不透明な代替表示になります。
 
@@ -94,10 +101,12 @@ CPU パストレで **Sheet** を選ぶと、平面に Thin Glass が適用さ�
 - パストレ中に視点を動かすと、新しい視点の低解像度プレビューが表示されます。Skybox は操作中も GPU で表示領域の解像度で描画します。操作を止めると、球を外れたカメラレイの方向から Skybox の色を読み、球と同じカメラ AA で集積します。Skybox の表示切り替えには既存の集積を使います。
 - 静止時の Skybox は、画面の1ピクセルが覆う HDRI の範囲を使って、拡大時はバイキュービック、縮小時はバイリニアと mip 間補間で読みます。mip bias は 0 です。
 - **Post Process** の **Exposure** と **Soft Clip** は、見出しのチェックボックスで適用を切り替えます。Soft Clip は既定でオン、Knee は 0.8 です。**Camera EV**、**Stops**、**Multiplier** は同じ露出を連動して編集する欄です。**Reset** で現在の環境の基準露出と Soft Clip の既定値に戻します。
-- **Debug** では Diffuse と Specular の適用をそれぞれ切り替え、展開すると Direct と Indirect を個別に選べます。親をオフにすると子の設定を保持したままグレーアウトします。パストレでは Transmission と Subsurface も個別に表示できます。Direct Specular では D（微小面法線分布）、F（フレネル）、V（可視性）も確認できます。Post Process と Debug の変更では既存の集積を使います。
+- **Debug** では Diffuse、Specular、Coat を展開して Direct と Indirect を個別に選べます。親をオフにすると子の設定を保持したままグレーアウトします。パストレでは Transmission と Subsurface も個別に表示できます。Direct Specular の D（微小面法線分布）、F（フレネル）、V（可視性）は下地に作用します。Post Process と Debug の変更では既存の集積を使います。
+- **Coat** はコート材質を含むシーンのパストレで有効です。非表示にしても下地の減衰は残ります。コートを物理的に外した状態は **Bare Copper** などのコートなし材質で確認してください。上層の Direct と Indirect はそれぞれ Direct Specular と Indirect Specular のサンプル上限を共有します。
 
 - **Path Tracing → Metal → Fresnel** は不透明な金属の角度ごとの反射率を切り替えます。既定の **Exact** は複素屈折角を考慮します。**Approximate (Arnold-like)** は [Kick で測ったクロームの反射率](research/dragon.md#導体フレネルの切り分け)に近い簡略式です。どちらも同じ材質の複素 IOR を使います。標準設定と簡略式を比較するときは次の多重散乱設定を固定してください。
 - **Path Tracing → Metal → Multiple scattering** は不透明な金属の Direct / Indirect Specular に適用されます。既定は **Kulla-Conty** です。**Smith random walk** は GGX の単一散乱を解析的に評価し、微小面での2回目以降の反射を確率的に積分します。低 spp では輝点が残る場合があります。**Approximate (Arnold-like)** は白い edgeTint で測定した[比較用の経験式](research/dragon.md#金属補償項の一般化)です。相反性を満たしません。Fresnel は独立に選べます。検証時の簡略式と補償項を組み合わせるには両方を Approximate にします。球同士の反射設定とは独立です。ラスタとガラスの散乱モデルは変わりません。
+- **Path Tracing → Metal → Limit GGX width (Arnold-like)** は異方性金属の広い軸だけを最大1に制限します。既定はオフです。Fresnel と Multiple scattering は独立に切り替えられます。Brushed Metal の12球は粗さ0.35で上限に届きません。違いを見るには **Materials → Assignments** で1球に **Brushed → Copper 0 deg (Roughness 0.9)** を割り当ててください。[Arnold との比較結果](research/anisotropic-ggx.md#粗さを上げたときの幅の上限)
 
 ## デノイズ
 
@@ -173,6 +182,11 @@ Waltzkinのウィンドウを開いた状態で、リポジトリのルートか
 ```powershell
 .\control.ps1 status
 .\control.ps1 models spheres
+.\control.ps1 preset brushed
+.\control.ps1 assign "11 brushed.copper-90-0"
+.\control.ps1 metalwidthlimit 1
+.\control.ps1 metalwidthlimit 0
+.\control.ps1 materials reset
 .\control.ps1 preset metal
 .\control.ps1 assign "2 metal.gold-10"
 .\control.ps1 materials dielectric.gray-50
@@ -217,11 +231,11 @@ Waltzkinのウィンドウを開いた状態で、リポジトリのルートか
 .\control.ps1 samples '2 128'
 ```
 
-`mask` は16進数で、`0x01` は Direct Diffuse、`0x02` は Direct Specular、`0x04` は Indirect Diffuse、`0x08` は Indirect Specular、`0x10` は Transmission、`0x20` は Subsurface です。全成分は `0x3F` です。変更はパネルにも反映されます。コマンドは一つずつ実行し、応答を待ちます。
+`mask` は16進数で、`0x01` は Direct Diffuse、`0x02` は Direct Specular、`0x04` は Indirect Diffuse、`0x08` は Indirect Specular、`0x10` は Transmission、`0x20` は Subsurface、`0x40` は Direct Coat、`0x80` は Indirect Coat です。コートだけなら `mask c0`、全成分なら `mask ff` を指定します。コートのないシーンでは全成分の表示値は `3f` です。変更はパネルにも反映されます。コマンドは一つずつ実行し、応答を待ちます。
 
 `sssexit` は `diffuse` または `refracted` を指定します。`snee 1` と `ssscap 1` は `refracted` でのみ有効です。`status` の `snee` と `ssscap` は描画に使う値を返します。
 
-`samples` の引数は成分番号と上限を空白で区切った文字列です。成分番号は上の表記順に0〜5で、Transmission は4、Subsurface は5です。上の例では Indirect Diffuse の上限を128 sppに設定します。
+`samples` の引数は成分番号と上限を空白で区切った文字列です。成分番号は上の表記順に0〜5で、Transmission は4、Subsurface は5です。Direct Coat は1、Indirect Coat は3を共用します。上の例では Indirect Diffuse の上限を128 sppに設定します。
 
 `capture` は描画ウィンドウの画像を `build/viewport.bmp` に上書き保存します。CPUパストレでは引数で最低サンプル数を指定できます。コマンドと応答も `build/` 内だけでやり取りします。
 

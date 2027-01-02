@@ -1,0 +1,35 @@
+{
+  "materials": {
+    "blue-8": {
+      "name": "Blue Paint", "baseColor": [0.008, 0.028, 0.08], "roughness": 0.08, "ior": 1.5
+    },
+    "blue-iso-8": {
+      "name": "Blue Paint, Isotropic Scratches", "baseColor": [0.008, 0.028, 0.08], "roughness": 0.08, "ior": 1.5,
+      "scratches": {
+        "seed": 711, "maxLength": 0.022, "width": 0.00055, "density": 6,
+        "roughness": 0.245, "anisotropy": 0
+      }
+    },
+    "blue-aniso-8": {
+      "name": "Blue Paint, Anisotropic Scratches", "baseColor": [0.008, 0.028, 0.08], "roughness": 0.08, "ior": 1.5,
+      "scratches": {
+        "seed": 711, "maxLength": 0.022, "width": 0.00055, "density": 6,
+        "roughness": 0.245, "anisotropy": 1
+      }
+    },
+    "copper-coat-50": {
+      "name": "Copper, Clear Coat", "metallic": 1, "baseColor": [0.943329674, 0.619450163, 0.539170892], "roughness": 0.5,
+      "coat": {"weight": 1, "roughness": 0.08, "ior": 1.5}
+    },
+    "copper-scratches-50": {
+      "name": "Copper, Scratched Coat", "metallic": 1, "baseColor": [0.943329674, 0.619450163, 0.539170892], "roughness": 0.5,
+      "coat": {
+        "weight": 1, "roughness": 0.08, "ior": 1.5,
+        "scratches": {
+          "seed": 711, "maxLength": 0.022, "width": 0.00055, "density": 6,
+          "roughness": 0.245, "anisotropy": 1
+        }
+      }
+    }
+  }
+}
